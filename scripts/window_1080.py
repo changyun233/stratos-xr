@@ -82,7 +82,8 @@ def environment_keys(fields):
     return keys
 
 
-def shortcut(original, *, wsi=False, pace=False, memory_trace=False, four_images=False):
+def shortcut(original, *, wsi=False, pace=False, memory_trace=False, four_images=False,
+             blit_timing=False):
     rows = original.splitlines()
     required = {b"screenSize=1280x720", b"stratosWindow=1", b"mapMergeShim=1", b"container_id=4"}
     for item in required:
@@ -107,12 +108,17 @@ def shortcut(original, *, wsi=False, pace=False, memory_trace=False, four_images
         trace += b" VKD3D_WINDOW_PACE=1"
     if four_images:
         trace += b" " + SWAPCHAIN_IMAGES + b"=4"
+    if blit_timing:
+        if not wsi:
+            raise ValueError("Blit timestamps require WSI request tracking")
+        trace += b" VKD3D_WINDOW_BLIT_TIMING=1"
     launch_env = env
-    if memory_trace:
-        expected = b"VKD3D_CONFIG=no_upload_hvv"
+    expected = b"VKD3D_CONFIG=no_upload_hvv"
+    if memory_trace or blit_timing:
         if (expected not in fields or b"VKD3D_DEBUG=info" not in fields or
                 rb"VKD3D_LOG_FILE=C:\stratos-xr\msfs-vkd3d.log" not in fields):
             raise ValueError("Expected the existing private vkd3d budget and log settings")
+    if memory_trace:
         launch_env = re.sub(rb"(?<!\S)" + expected + rb"(?=\s|$)",
                             expected + b",log_memory_budget", env[8:])
         launch_env = b"envVars=" + launch_env
@@ -293,7 +299,7 @@ def tray_launcher(instance):
     return instance.replace(old, b"StratosTray.exe")
 
 
-def check_container_image_override():
+def check_container_overrides():
     def unique_fields(pairs):
         data = dict(pairs)
         if len(data) != len(pairs):
@@ -305,12 +311,14 @@ def check_container_image_override():
     config = json.loads(raw, object_pairs_hook=unique_fields)
     if not isinstance(config, dict) or config.get("id") != 4 or not isinstance(config.get("envVars"), str):
         raise ValueError("Expected the isolated container environment")
-    environment_keys(config["envVars"].encode().split())
+    keys = environment_keys(config["envVars"].encode().split())
+    if any(key.startswith(b"VKD3D_WINDOW_") for key in keys):
+        raise ValueError("Existing container diagnostic override")
 
 
 def launch(*, wsi=False, pace=False, control=False, sync_normal=False, conversion_trace=False,
            conversion_meta=False, memory_trace=False, gpu_color=False, fex_lifetime=False, steam_tray=False,
-           helper_mib=None, four_images=False):
+           helper_mib=None, four_images=False, blit_timing=False):
     if __package__:
         from .window_hwvideo import prepare
     else:
@@ -320,8 +328,8 @@ def launch(*, wsi=False, pace=False, control=False, sync_normal=False, conversio
     original = private("cat " + DESKTOP + "StratosView.desktop")
     if base != shortcut(original):
         raise ValueError("Benchmark shortcut changed")
-    if four_images:
-        check_container_image_override()
+    if four_images or blit_timing:
+        check_container_overrides()
     raw = private(f'cat "{CFG}"')
     if profile(raw) != raw:
         raise ValueError("Restore native resolution before starting")
@@ -330,7 +338,8 @@ def launch(*, wsi=False, pace=False, control=False, sync_normal=False, conversio
         target = f"{SYSTEM32}/{name}"
         private(LOCAL_PREFIX + f'test ! -L {target}; test "$(sha256sum {target} | cut -d" " -f1)" = {expected}')
     # Measurement flags live only in this launch's private hardware profile.
-    instance = shortcut(original, wsi=wsi, pace=pace, memory_trace=memory_trace, four_images=four_images)
+    instance = shortcut(original, wsi=wsi, pace=pace, memory_trace=memory_trace, four_images=four_images,
+                        blit_timing=blit_timing)
     if helper_mib is not None:
         instance = helper_profile(instance, helper_mib)
     if steam_tray:
@@ -412,7 +421,11 @@ if __name__ == "__main__":
                         help="log Vulkan heap sizes in the existing private vkd3d log for this run")
     parser.add_argument("--four-images", action="store_true",
                         help="request four vkd3d swapchain images for this launch")
+    parser.add_argument("--blit-timing", action="store_true",
+                        help="sample GPU timestamps every 31 presents in the private WSI log")
     args = parser.parse_args()
+    if args.blit_timing and (args.action != "launch" or not args.wsi):
+        parser.error("--blit-timing requires launch --wsi")
     if args.four_images and args.action != "launch":
         parser.error("--four-images only applies to launch")
     if args.action != "launch" and any((args.sync_normal, args.conversion_trace, args.conversion_meta,
@@ -426,7 +439,8 @@ if __name__ == "__main__":
             launch(wsi=args.wsi, pace=args.pace, control=args.control, sync_normal=args.sync_normal,
                    conversion_trace=args.conversion_trace, conversion_meta=args.conversion_meta,
                    memory_trace=args.memory_trace, gpu_color=args.gpu_color, fex_lifetime=args.fex_lifetime,
-                   steam_tray=args.steam_tray, helper_mib=args.helper_mib, four_images=args.four_images)
+                   steam_tray=args.steam_tray, helper_mib=args.helper_mib, four_images=args.four_images,
+                   blit_timing=args.blit_timing)
         elif args.action == "install":
             install(wsi=args.wsi, pace=args.pace, control=args.control,
                     fex_lifetime=args.fex_lifetime, helper_mib=args.helper_mib)

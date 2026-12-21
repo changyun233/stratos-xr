@@ -149,6 +149,28 @@ class Window1080ConfigTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 window.shortcut(invalid, memory_trace=True)
 
+    def test_blit_timing_only_uses_private_wsi_log(self):
+        options = rb"VKD3D_CONFIG=no_upload_hvv VKD3D_DEBUG=info VKD3D_LOG_FILE=C:\stratos-xr\msfs-vkd3d.log "
+        source = DESKTOP.replace(b"envVars=", b"envVars=" + options)
+        marker = b" VKD3D_WINDOW_BLIT_TIMING=1"
+        for memory in (False, True):
+            base = window.shortcut(source, wsi=True, pace=True, memory_trace=memory)
+            trial = window.shortcut(source, wsi=True, pace=True, memory_trace=memory, blit_timing=True)
+            self.assertEqual(trial.count(marker), 1)
+            self.assertEqual(trial.replace(marker, b""), base)
+        with self.assertRaises(ValueError):
+            window.shortcut(source, blit_timing=True)
+        for invalid in (DESKTOP, source.replace(b"DEBUG=info", b"DEBUG=warn"),
+                        source.replace(b"msfs-vkd3d", b"unrelated"),
+                        source.replace(b"envVars=", b"envVars=vkd3d_window_blit_timing=0 ")):
+            with self.assertRaises(ValueError):
+                window.shortcut(invalid, wsi=True, blit_timing=True)
+        for action in ("install", "launch", "restore", "probe"):
+            args = [sys.executable, "-B", window.__file__, action, "--blit-timing"]
+            result = subprocess.run(args, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("--blit-timing requires launch --wsi", result.stderr)
+
     def test_sync_changes_only_single_instance_driver_field(self):
         config = (b"version=adrenotools-Turnip_Gen8_V37;blacklistedExtensions=;maxDeviceMemory=0;"
                   b"adrenotoolsTurnip=1;frameSync=Never")
@@ -301,6 +323,7 @@ class Window1080InstallTest(unittest.TestCase):
         window.install()
         container = self.root / window.HOME / ".container"
         for settings in (b'{"id":4,"envVars":"VKD3D_SWAPCHAIN_IMAGES=3"}',
+                         b'{"id":4,"envVars":"VKD3D_WINDOW_BLIT_TIMING=1"}',
                          b'{"id":4,"envVars":"vkd3d_swapchain_images=4"}',
                          b'{"id":4,"envVars":"VKD3D_SWAPCHAIN_IMAGES=4 vkd3d_swapchain_images=3"}',
                          b'{"id":4,"envVars":"VKD3D_SWAPCHAIN_IMAGES=4","envVars":""}'):

@@ -124,6 +124,20 @@ python3 -B scripts/window_1080.py launch --wsi
 
 使用 `python3 -B scripts/window_wsi.py "$wsi_csv" "$start_ns" "$end_ns"` 汇总完整落入取样区间的记录。起止值用同一交换链的 Wine QPC 纳秒。各线程分开统计，跨界和关闭时写出的 partial 行不计入均值。用 [D3D12 清屏探针](../tools/probes/wsi-present.md) 单独核对图像回收与同步路径，不能代替真实游戏测量。
 
+### 图像数量与最终复制
+
+`launch --four-images` 只给本轮设置 `VKD3D_SWAPCHAIN_IMAGES=4`。从 vkd3d 本轮创建日志确认实际图像数、游戏分辨率和 DXGI BufferCount。切换这个参数时保持上次测量的 VSync 和窗口设置。可能增加显存、在途帧数和输入延迟，即使取图等待变短仍应复测真实帧间隔。
+
+另一次独立诊断可用 `launch --wsi --blit-timing`。保留所用诊断库和其余硬件视频选项，默认关闭此项。每 31 个请求采样一次，在原有图像槽复用点读取 GPU 时间戳，不另等 GPU 完成。需确认本轮日志已截断重建、只有一条受测交换链、相应呈现文件及 WSI 文件的进程号、链号和创建 tick 一致。存在多个来源时停止归因。GPU 日志本身仅包含请求号和时长。以下命令中 `stream` 为已经独立验证的三段编号。仅导出匹配的行。
+
+```sh
+grep -oE 'Window blit request [0-9]+: [0-9]+ GPU ns\.' "$private_log" > "$blit_log"
+python3 -B scripts/window_blit.py "$blit_log" "window-wsi-$stream.csv" \
+    --blit-source "$stream" --scene-json "$menu/scene.json" --scene-json "$map/scene.json"
+```
+
+保留每个场景的原始 Present CSV 和摘要。只统计同一完整队列时间桶内具有成功呈现的请求，单列缺失及边界覆盖。最终复制的采样时长不代表整帧 GPU 时长。
+
 ## 窗口加载期间的内存压力
 
 可在游戏进程创建后另开终端记录系统计数。每次使用独立日志，并与同轮启动记录配对。采样器在进程退出时结束。设备或连接中断时保留已写出的数据。
