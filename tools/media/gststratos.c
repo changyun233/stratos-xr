@@ -372,9 +372,23 @@ static void gst_stratos_class_init(GstStratosClass *klass)
     klass->finish = drain;
 }
 
+#ifdef STRATOS_CONVERSION_META
+#include "gst-conversion-meta.h"
+#endif
+
 static gboolean plugin_init(GstPlugin *plugin)
 {
+#ifdef STRATOS_CONVERSION_META
+    /* With a cached registry the decoder class may not be initialized yet. */
+    GST_DEBUG_CATEGORY_INIT(stratos_category, "stratoscodec", 0, "Android hardware AVC");
+    if (!gst_element_register(plugin, "stratosh264dec", GST_RANK_PRIMARY+1, gst_stratos_get_type()))
+        return FALSE;
+    if (plugin && gst_debug_category_get_threshold(stratos_category) >= GST_LEVEL_INFO)
+        meta_start(G_OBJECT(plugin));
+    return TRUE;
+#else
     return gst_element_register(plugin, "stratosh264dec", GST_RANK_PRIMARY+1, gst_stratos_get_type());
+#endif
 }
 GST_PLUGIN_DEFINE(GST_VERSION_MAJOR, GST_VERSION_MINOR, stratos, "Android hardware AVC decoder",
                   plugin_init, "0.1", "LGPL", PACKAGE, "https://github.com/changyun233/stratos-xr")

@@ -527,3 +527,44 @@ python3 scripts/window_wsi.py build/full/hw6-wsi.csv 21237820759000 212628207590
 单线程 13 帧全字节一致。八线程组中 GStreamer 单线程和 NEON 八线程的 33 帧一致，GStreamer 八线程与二者均有 33 帧不同，整组判失败。首张交替色度图 21761280 字节不同，首差在第 270 行第 0 列的蓝色通道，行号从 0 起。两组均无次序错误。峰值 RSS 分别为 116876 和 116204 KiB。独立候选未接入游戏。原始数据见本机 build/color-speed/hw6p8.txt 和 hw6p1.txt。
 
 03:20:33 开始加入 vkd3d 分配日志的试验。游戏在约 54 秒后退出，Steam 记录 0xc0000005，原有图形日志仍为 8778 字节，未观察到本次图形设备初始化或游戏交换链。云同步核对后正常退出客户端。此时不能归因于新日志选项。
+
+### 初始化期的页表扫描
+
+03:22:49 同配置重启，03:24:51 和 03:26:08 分别以 99 Hz 采集五秒。两个窗口主线程的 423 和 448 个样本中，分别有 380 和 416 个落在 Wine 的 ntdll.so，375 和 414 个集中在开源库的同一循环。实际映射的 Wine ELF 与 APK 附带库的 SHA-256 均为 `363d49bc29490391274b055145efb94522ca8d65968f7741d954d4d002b9eee2`。它已去掉内部调试符号，不能用最近的导出名代替静态函数。按构建中逐页转换及连续权限合并的控制流和上级调用点，与 [Wine 的 mprotect_range](external/Proton/wine/dlls/ntdll/unix/virtual.c#L2049) 一致。两段样本均经由相同的 set_vprot 和 set_protection 路径。此处仅归类 Wine 库代码，无法确认是谁反复提出提交请求，也不能认定省去循环就能解决卡死。
+
+03:26:31 仍只有 3 个线程，游戏匿名常驻 436 MiB，未创建窗口和对话框。请求 TERM 无效后，03:26:45 复核相同进程、启动时间、无窗口、无新图形日志后结束这次游戏。正常退出 Steam。没有游戏启动成绩。
+
+```sh
+for trace in build/window/hw8-{init,repeat}.pftrace; do
+    trace_processor query --format csv "$trace" -f build/window/hw8-init.sql
+    trace_processor query --format csv "$trace" -f build/window/hw8-parents.sql
+done
+```
+
+上述模块计数按线程筛选。调用点复核使用以下递归查询，仅记录该版开源 Wine 的相对位置。
+
+```sql
+WITH RECURSIVE stack(n,site) AS (
+SELECT 0,c.parent_id FROM perf_sample s JOIN thread t USING(utid)
+JOIN stack_profile_callsite c ON c.id=s.callsite_id JOIN stack_profile_frame f ON f.id=c.frame_id JOIN stack_profile_mapping m ON m.id=f.mapping
+WHERE t.tid=19571 AND m.name GLOB '*ntdll.so' AND f.rel_pc BETWEEN 0x83700 AND 0x839ff
+UNION ALL SELECT n+1,c.parent_id FROM stack JOIN stack_profile_callsite c ON c.id=stack.site WHERE n<5)
+SELECT n, CASE WHEN m.name GLOB '*ntdll.so' THEN printf('unix-0x%x', f.rel_pc)
+ WHEN lower(m.name) GLOB '*libarm64ecfex*' THEN 'FEX'
+ WHEN lower(m.name) GLOB '*ntdll.dll' THEN 'ntdll-PE' ELSE 'other' END kind, COUNT(*) AS hits FROM stack
+LEFT JOIN stack_profile_callsite c ON c.id=stack.site LEFT JOIN stack_profile_frame f ON f.id=c.frame_id
+LEFT JOIN stack_profile_mapping m ON m.id=f.mapping GROUP BY n,kind ORDER BY n,hits DESC LIMIT 13;
+```
+
+[独立 Wine 候选](patches/wine/virtual-set-vprot-uniform.patch)针对已写入同一保护字节的对齐多页，且要求主机页和 Wine 页同大、没有写监视。系统调用仍由原有 mprotect_exec 负责。用 `bash tests/test-wine-vprot-uniform.sh` 在固定 Wine 源码临时副本中做差分测试。尚未构建或替换头显运行库。
+
+### 4K Adreno 硬件颜色转换
+
+03:27 游戏、Steam 和 Wine 均已退出。使用[独立 Vulkan 计算探针](tools/media/color-vulkan/README.md)在 PICO 系统 Adreno 840 驱动（0x80357000）执行，非 Wine 的 Turnip 环境。两轮分别比对 13 和 93 帧，每帧全部 33177600 字节均与保留完整过滤的 NEON 参考一致。每轮前 3 帧不计时，原始记录位于本机 build/color-vulkan/vk10.txt、vk90.txt。
+
+| 计时帧数 | 上传 ms | 提交至完成 ms | 读回 ms | 合计 ms | 合计 CPU ms | GPU 时间戳差 ms | 峰值 RSS KiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 | 0.7943 | 2.1262 | 2.0538 | 4.9743 | 2.6232 | 1.0920 | 150120 |
+| 90 | 0.7670 | 2.3170 | 1.9172 | 5.0012 | 2.6035 | 1.3847 | 150188 |
+
+GPU 时间戳差包含于提交等待阶段。两轮参考单线程 NEON 墙钟为 11.3820 和 11.5712 毫秒。固定合成 NV12 输入，无视频解码。实机播放还需核对协商颜色、布局、映射驱动和同时渲染时的 GPU 竞争，未把独立成绩换算为游戏收益。

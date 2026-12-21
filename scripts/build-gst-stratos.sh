@@ -4,13 +4,18 @@ cd "$(dirname "$0")/.."
 out=${GST_STRATOS_BUILD:-$PWD/build/gst-stratos}
 trace=0
 if (( $# )); then
-    if [[ $# != 1 || $1 != --conversion-trace ]]; then
-        echo "Usage: $0 [--conversion-trace]" >&2
+    if [[ $# != 1 || ( $1 != --conversion-trace && $1 != --conversion-meta ) ]]; then
+        echo "Usage: $0 [--conversion-trace|--conversion-meta]" >&2
         exit 2
     fi
-    trace=1
     # Never inherit a production output directory for a diagnostic build.
-    out=$PWD/build/gst-stratos-review
+    if [[ $1 == --conversion-meta ]]; then
+        trace=2
+        out=$PWD/build/gst-stratos-meta
+    else
+        trace=1
+        out=$PWD/build/gst-stratos-review
+    fi
 fi
 image=${WINLATOR_IMAGEFS:-$PWD/build/wxr/app/src/main/assets/imagefs.tzst}
 ndk=${ANDROID_NDK_HOME:-$PWD/build/android-sdk/ndk/27.0.12077973}
@@ -22,7 +27,11 @@ plugins=(coreelements app typefindfunctions videoparsersbad videoconvertscale pl
 audio_plugins=(libav asf audioconvert audioresample audioparsers)
 args=()
 if (( trace )); then
-    args+=(-DSTRATOS_REVIEW_CONVERSION)
+    if (( trace == 2 )); then
+        args+=(-DSTRATOS_CONVERSION_META)
+    else
+        args+=(-DSTRATOS_REVIEW_CONVERSION)
+    fi
     libs+=(libgstbase-1.0.so.0.2601.0)
     audio_plugins=()
 fi

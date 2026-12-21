@@ -1,0 +1,13 @@
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -2088,6 +2088,10 @@
+         if (enable_write_exceptions && is_vprot_exec_write( vprot )) vprot |= VPROT_WRITEWATCH;
+         else if (use_kernel_writewatch && view->protect & VPROT_WRITEWATCH) vprot &= ~VPROT_WRITEWATCH;
+         set_page_vprot( base, size, vprot );
++        /* Each host page has the byte we just stored. Keep write-watch on its original path. */
++        if (size > page_size && host_page_size == page_size &&
++            !(((UINT_PTR)base | size) & page_mask) && !((view->protect | vprot) & VPROT_WRITEWATCH))
++            return !mprotect_exec( base, size, get_unix_prot( vprot ) );
+     }
+     return !mprotect_range( base, size, 0, 0 );
+ }

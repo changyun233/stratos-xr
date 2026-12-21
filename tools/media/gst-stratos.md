@@ -30,6 +30,30 @@ tests/test-gst-conversion.sh --leaks
 
 `passthrough=0` 且格式变化表示该次推送实际经过格式转换。`passthrough=1` 只说明该点透传。`stage=unobserved` 表示在限定路径内没有找到转换器。探针不跨队列、分支或独立的后续 MFT，也不会在无后续推送时报告。不能据此断定其他处理阶段的 CPU 占用或关联并发视频。
 
+## 独立转换器的协商信息
+
+~~~sh
+scripts/build-gst-stratos.sh --conversion-meta
+tests/test-gst-meta.sh
+tests/test-gst-meta.sh --leaks
+~~~
+
+`--conversion-meta` 和 `--conversion-trace` 是互斥的独立构建。前者固定输出 `build/gst-stratos-meta/profile/libgststratos.so`，保留原有高通硬解和 `hardware-output` 统计。沿用 `GST_DEBUG=stratoscodec:4`。只在插件加载时已开启该级别的进程内观察后续加入 GstBin 的 `videoconvert` 和 `videoconvertscale`，可覆盖与解码器不直接相连的管线。每次输入或输出 CAPS 协商后，首次输出才记录一条 `converter-meta`。首次输出前的重复协商合并为一次，记录最终状态。观察器不读取缓冲区、时间戳、对象名、文件路径或原始 caps。插件对象销毁时移除监听和未触发的探针。
+
+在独立调试容器中运行时，给 `scripts/window_1080.py launch` 和对应的 `scripts/window_capture.py` 都加上 `--conversion-meta`。两者会核对指定的构建，硬件视频和纯音频注册表校验照常执行。下一轮省略该参数可恢复常规硬件插件。
+
+下列为主机原始图像测试的消息示例。GStreamer 自带的日志前缀省略。
+
+~~~text
+converter-meta in=NV12 size_in=3840x2160 site_in=2 color_in=2,3,5,1 out=BGRA size_out=3840x2160 site_out=0 color_out=1,1,5,1 passthrough=0 config=0 threads=8 cpus=20
+~~~
+
+两端信息来自 GstVideoFilter 解析后的输入和输出。色度位置采用 GstVideoChromaSite，0 表示未知，1 表示 JPEG，2 表示 MPEG-2 水平共址，6 表示水平和垂直共址。颜色四元组依次为范围、矩阵、传递函数和原色。例如 `2,3,5,1` 表示限幅 BT.709。格式只输出白名单值或 `other`。枚举超界和大于 254 的计数记为 255。
+
+`threads` 表示配置请求数，0 表示自动选择。`config=1` 表示存在优先于元素属性的 converter-config，此时使用其中的线程选项，未指定则取 1。`cpus` 是 GLib 报告的可用处理器数。实际参与的线程还受转换器分块、任务池和透传状态影响。单独修改配置且无后续 CAPS 时不会产生新记录。启动前已建好的元素、未加入 GstBin 的元素、直接调用 GstVideoConverter 的代码也不可见。多路同配置视频无法只靠这些字段区分。
+
+主机测试覆盖独立原始管线、插件冷加载与缓存加载、颜色与色度配置、重复协商、敏感字段过滤、并发建拆管线及转换器比观察者存活更久的情况。`--leaks` 仅在主机的模拟生命周期测试中启用 GStreamer 对象检查。
+
 ## 独立进程
 
 把 `profile/` 的模块和 `gst-stratos-run.sh` 放入独立实验目录。提供可写私有临时目录，保留该 Wine 进程原来的库搜索路径。对自行管理 Binder 的 Android 应用进程，应沿用其 Binder 生命周期。独立 Wine 命令行进程可显式设置 `STRATOS_CODEC_BINDER=1`。下面的参数为占位路径。

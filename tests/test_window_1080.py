@@ -201,7 +201,9 @@ class Window1080InstallTest(unittest.TestCase):
                 window.launch(wsi=True)
                 self.assertIn(b" VKD3D_WINDOW_PRESENT=1 VKD3D_WINDOW_WSI=1\n", prepare.call_args.args[0])
                 window.launch(control=True)
-                prepare.assert_called_with(NATIVE_DESKTOP, conversion_trace=False)
+                prepare.assert_called_with(NATIVE_DESKTOP, conversion_trace=False, conversion_meta=False)
+                window.launch(control=True, conversion_meta=True)
+                prepare.assert_called_with(NATIVE_DESKTOP, conversion_trace=False, conversion_meta=True)
                 with self.assertRaises(subprocess.CalledProcessError):
                     window.launch()
             self.assertEqual(self.window_config.read_bytes(), NATIVE)
@@ -262,7 +264,7 @@ class Window1080InstallTest(unittest.TestCase):
             entry = "StratosHWtest.desktop"
             with patch("scripts.window_hwvideo.prepare", return_value=(entry, "StratosHWtest")) as prep:
                 window.launch()
-                prep.assert_called_once_with(NATIVE_DESKTOP, conversion_trace=False)
+                prep.assert_called_once_with(NATIVE_DESKTOP, conversion_trace=False, conversion_meta=False)
             start.assert_called_once_with(str(self.root / entry), "StratosHWtest")
         self.targets[media].write_bytes(self.builds[media])
         window.restore()

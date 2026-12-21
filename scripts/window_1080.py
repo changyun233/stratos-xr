@@ -238,7 +238,8 @@ def probe():
     raise ValueError("Media probe timed out")
 
 
-def launch(*, wsi=False, control=False, sync_normal=False, conversion_trace=False, memory_trace=False):
+def launch(*, wsi=False, control=False, sync_normal=False, conversion_trace=False,
+           conversion_meta=False, memory_trace=False):
     if __package__:
         from .window_hwvideo import prepare
     else:
@@ -264,7 +265,7 @@ grep -oE '"graphicsDriverConfig" *: *"[^"]*"' {HOME}/.container""").strip()
         if not match:
             raise ValueError("Missing or ambiguous container graphics configuration")
         instance = normal_sync(instance, match[1])
-    entry, name = prepare(instance, conversion_trace=conversion_trace)
+    entry, name = prepare(instance, conversion_trace=conversion_trace, conversion_meta=conversion_meta)
     directory = private(f"""
 test -d {SAVE} && test ! -L {SAVE} || exit 1
 for mark in finish ready; do
@@ -314,19 +315,23 @@ if __name__ == "__main__":
     timing.add_argument("--control", action="store_true", help="use the same WSI build without queue timing")
     parser.add_argument("--sync-normal", action="store_true",
                         help="launch once with the Winlator Normal frame sync policy")
-    parser.add_argument("--conversion-trace", action="store_true",
-                        help="use the hardware plugin with raw pixel format diagnostics")
+    video = parser.add_mutually_exclusive_group()
+    video.add_argument("--conversion-trace", action="store_true",
+                       help="report the first two converters downstream of the hardware decoder")
+    video.add_argument("--conversion-meta", action="store_true",
+                       help="report negotiated converter metadata across GStreamer bins")
     parser.add_argument("--memory-trace", action="store_true",
                         help="log Vulkan heap sizes in the existing private vkd3d log for this run")
     args = parser.parse_args()
-    if (args.sync_normal or args.conversion_trace or args.memory_trace) and args.action != "launch":
-        parser.error("--sync-normal, --conversion-trace and --memory-trace only apply to launch")
+    if (args.sync_normal or args.conversion_trace or args.conversion_meta or args.memory_trace) and args.action != "launch":
+        parser.error("sync, conversion and memory diagnostics only apply to launch")
     if (args.wsi or args.control) and args.action not in ("install", "launch"):
         parser.error("WSI options only apply to install and launch")
     try:
         if args.action == "launch":
             launch(wsi=args.wsi, control=args.control, sync_normal=args.sync_normal,
-                   conversion_trace=args.conversion_trace, memory_trace=args.memory_trace)
+                   conversion_trace=args.conversion_trace, conversion_meta=args.conversion_meta,
+                   memory_trace=args.memory_trace)
         elif args.action == "install":
             install(wsi=args.wsi, control=args.control)
         else:

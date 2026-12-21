@@ -62,11 +62,18 @@ class WindowCaptureTest(unittest.TestCase):
         self.assertFalse((self.folder / "result.json").exists())
 
     def test_conversion_review_checks_specific_plugin_at_both_boundaries(self):
+        self.check_diagnostic(trace=True, meta=False)
+
+    def test_converter_meta_checks_specific_plugin_at_both_boundaries(self):
+        self.check_diagnostic(trace=False, meta=True)
+
+    def check_diagnostic(self, *, trace, meta):
         self.read.side_effect = [self.first, self.cursor, self.end]
         self.export.return_value = self.trace(self.end + SECOND)
         with patch("scripts.window_hwvideo.hardware_plugin", return_value=b"diagnostic plugin") as plugin:
-            self.assertEqual(capture.capture(ANDROID_PID, NAME, self.scene, conversion_trace=True), 0)
-            plugin.assert_called_once_with(True)
+            self.assertEqual(capture.capture(ANDROID_PID, NAME, self.scene,
+                                             conversion_trace=trace, conversion_meta=meta), 0)
+            plugin.assert_called_once_with(trace, conversion_meta=meta)
         self.assertEqual(len(self.codec.call_args_list), 2)
         for checked in self.codec.call_args_list:
             self.assertEqual(checked.kwargs["expected_plugin_sha256"], capture.sha(b"diagnostic plugin"))

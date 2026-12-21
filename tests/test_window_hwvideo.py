@@ -27,6 +27,19 @@ class HardwareVideoProfile(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     hardware_plugin(not trace)
 
+    def test_converter_meta_is_opt_in_and_separate(self):
+        meta = b"converter-meta in=%s"
+        with patch("pathlib.Path.read_bytes", return_value=meta):
+            self.assertEqual(hardware_plugin(conversion_meta=True), meta)
+            for trace in (False, True):
+                with self.assertRaises(ValueError):
+                    hardware_plugin(trace)
+            with self.assertRaises(ValueError):
+                hardware_plugin(True, conversion_meta=True)
+        for binary in (b"default", b"raw-conversion stage=%s", b"raw-conversion stage=%s" + meta):
+            with patch("pathlib.Path.read_bytes", return_value=binary), self.assertRaises(ValueError):
+                hardware_plugin(conversion_meta=True)
+
     def test_reject_foreign_paths(self):
         for directory in ("/sdcard/hwavc.2GfVR1", self.directory.replace("-4", "-1"),
                           self.directory + "/../other", self.directory + " GST_DEBUG=6"):

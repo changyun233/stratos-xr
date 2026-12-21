@@ -88,7 +88,7 @@ def parse_point(line):
     return fps.parse_uint(fields[1], "timestamp_ns")
 
 
-def capture(pid, name, scene, *, conversion_trace=False):
+def capture(pid, name, scene, *, conversion_trace=False, conversion_meta=False):
     # Select the scene before starting. Never infer the start from a good frame rate.
     graphics = config_digest()
     token = identify(pid, name)
@@ -96,7 +96,9 @@ def capture(pid, name, scene, *, conversion_trace=False):
         from .window_hwvideo import hardware_plugin
     else:
         from window_hwvideo import hardware_plugin
-    plugin_sha = sha(hardware_plugin(True)) if conversion_trace else None
+    plugin_sha = None
+    if conversion_trace or conversion_meta:
+        plugin_sha = sha(hardware_plugin(conversion_trace, conversion_meta=conversion_meta))
     before = collect_codec_evidence(pid, device, expected_plugin_sha256=plugin_sha)
     if not before["verified"]:
         raise ValueError("No verified hardware video output: " + ", ".join(before["acceptance_issues"]))
@@ -157,10 +159,14 @@ if __name__ == "__main__":
     parser.add_argument("pid", type=int, help="Android PID of the game")
     parser.add_argument("name", help="Current Wine game swapchain CSV basename")
     parser.add_argument("scene", choices=fps.SCENES, help="Scene already verified in the headset")
-    parser.add_argument("--conversion-trace", action="store_true",
-                        help="require the matching hardware plugin with raw pixel format diagnostics")
+    video = parser.add_mutually_exclusive_group()
+    video.add_argument("--conversion-trace", action="store_true",
+                       help="require the matching hardware plugin with raw pixel format diagnostics")
+    video.add_argument("--conversion-meta", action="store_true",
+                       help="require the matching hardware plugin with bin-wide converter diagnostics")
     args = parser.parse_args()
     try:
-        sys.exit(capture(args.pid, args.name, args.scene, conversion_trace=args.conversion_trace))
+        sys.exit(capture(args.pid, args.name, args.scene, conversion_trace=args.conversion_trace,
+                         conversion_meta=args.conversion_meta))
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         parser.exit(2, f"No valid benchmark: {exc}\n")

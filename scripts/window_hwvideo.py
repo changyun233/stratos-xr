@@ -42,16 +42,23 @@ def render(base, directory, ranks):
     return base.replace(env, env + b" " + " ".join(k+"="+v for k, v in settings.items()).encode(), 1)
 
 
-def hardware_plugin(conversion_trace=False):
-    folder = ROOT / ("build/gst-stratos-review" if conversion_trace else "build/gst-stratos")
+def hardware_plugin(conversion_trace=False, *, conversion_meta=False):
+    if conversion_trace and conversion_meta:
+        raise ValueError("Choose one video conversion diagnostic")
+    folder = ROOT / "build/gst-stratos"
+    if conversion_trace:
+        folder = ROOT / "build/gst-stratos-review"
+    if conversion_meta:
+        folder = ROOT / "build/gst-stratos-meta"
     plugin = (folder / "profile/libgststratos.so").read_bytes()
-    if (b"raw-conversion stage=" in plugin) != conversion_trace:
+    if ((b"raw-conversion stage=" in plugin) != conversion_trace or
+            (b"converter-meta in=" in plugin) != conversion_meta):
         raise ValueError("Unexpected video conversion tracing configuration")
     return plugin
 
 
-def prepare(base, *, conversion_trace=False):
-    plugin = hardware_plugin(conversion_trace)
+def prepare(base, *, conversion_trace=False, conversion_meta=False):
+    plugin = hardware_plugin(conversion_trace, conversion_meta=conversion_meta)
     audio_dir = ROOT / "build/gst-audio-only"
     audio = (audio_dir / "libgststratosavaudio.so").read_bytes()
     audit = (audio_dir / "strict-check").read_bytes()
