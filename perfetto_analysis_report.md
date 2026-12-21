@@ -488,3 +488,42 @@ trace_processor query --format csv build/window/hw6-pools.pftrace -f build/windo
   tail -n+2 | tr -d '"' | addr2line -fe build/gst-stratos/sysroot/usr/lib/libgstvideo-1.0.so.0.2601.0 |
   awk 'NR%2' | sort | uniq -c | sort -nr
 ```
+
+### Normal 同步首次完整加载尝试
+
+03:11:50 首次记录到第四组挂载完成，本组 290.6248 秒。从第三组完成样本到这个样本的 289 秒中，主线程增加 164.144 个 CPU 秒、等待调度 76.711 秒。03:12:26 硬解审计通过，厂商组件已报告 11528 帧。03:12:29 的 WSI 记录末 28 秒完整桶内，应用 708 个请求，平均 1.4686 毫秒，队列 707 个请求，平均 2.6690 毫秒。均在加载画面和 SyncInterval 0 下测得。
+
+| 进程年龄 | 观察结果 |
+| --- | --- |
+| 583.55–584.60 秒 | 系统可用内存从 628.8 降至 304.6 MiB，GfxTotal 从 2017.9 升到 2650.6 MiB。直接扫描增加 3593 页。 |
+| 586–591 秒 | 五秒轮询中游戏匿名常驻从 2422 降至 732 MiB，VmSwap 从 3071 升至 4688 MiB。Steam 及网页进程匿名常驻从 220 降至 69 MiB。 |
+| 611–625 秒 | 可用内存最低约 293 MiB，五秒轮询另有 273 MiB 读数。GfxTotal 峰值约 3494 MiB。直接扫描增加 2335 页，文件 refault 增加 391532，系统换入 221350 页、换出 585595 页。 |
+| 628–665 秒 | 主线程 CPU 计时停在 333394 毫秒，游戏内报告 8913 帧。 |
+
+03:14:43.986 系统记录宿主窗口失焦，调度组由 top-app 变为 foreground。03:14:52.652 内核线程 32141 报告 `vkd3d_queue kgsl:restore gmem timeout`。WSI 的最后一个队列统计区间于设备时钟 21262.8141143 秒结束，三个请求中只有两个成功。vkd3d 日志从提交失败开始，多处返回 −4。截图停在 88% Loading world data。整机图形计数和进程状态同时变化，尚不能确认分配来源或失焦原因。此次没有看到 LMKD 杀进程。
+
+03:15:47 恢复原窗口和 top-app 后，主线程仍未推进。03:16:20 请求正常关闭无响应，03:17:03 发 TERM 后仍挂起。核对相同进程创建 tick、设备丢失和连续三秒停滞后，03:17:25 仅结束该次游戏进程。03:17:33 Steam 上传完成，正常退出客户端。未到主菜单，无启动或场景成绩。复核使用如下本机数据。
+
+```sh
+python3 build/pages/result.py build/pages/hw6.log
+python3 scripts/window_pressure.py build/full/hw6-pressure.log --boot-record build/full/hw6.json \
+  --watch build/pages/hw6.log --start 611 --end 625
+python3 scripts/window_wsi.py build/full/hw6-wsi.csv 21237820759000 21262820759000
+```
+
+### 4K 原始颜色转换的实机对照
+
+03:18 游戏、Steam 和 Wine 已退出。仅在隔离应用的私有目录运行[原始像素对照](tools/media/color-speed/README.md)，直接加载同一 GStreamer 1.26.1 库，不读取媒体、也不创建解码器。程序 SHA-256 为 90fbce6f8e365248cd9be9a4d6d1070334d393ca9a177d127a926e248e1521ff。下表使用 3840×2160、MPEG-2 色度位置、BT.709 限幅 NV12 至 BGRA 的固定合成输入。每次另有三帧只作预热与核对。
+
+| 参数 | 转换器 | 墙钟 ms/帧 | 进程 CPU ms/帧 |
+| --- | --- | ---: | ---: |
+| 30 8 | GStreamer 单线程 | 42.026 | 39.626 |
+| 30 8 | GStreamer 八线程 | 11.073 | 42.878 |
+| 30 8 | NEON 八线程 | 3.599 | 11.741 |
+| 10 1 | GStreamer 单线程第一组 | 43.250 | 41.767 |
+| 10 1 | GStreamer 单线程第二组 | 42.988 | 41.777 |
+| 10 1 | NEON 单线程 | 11.601 | 11.038 |
+
+单线程 13 帧全字节一致。八线程组中 GStreamer 单线程和 NEON 八线程的 33 帧一致，GStreamer 八线程与二者均有 33 帧不同，整组判失败。首张交替色度图 21761280 字节不同，首差在第 270 行第 0 列的蓝色通道，行号从 0 起。两组均无次序错误。峰值 RSS 分别为 116876 和 116204 KiB。独立候选未接入游戏。原始数据见本机 build/color-speed/hw6p8.txt 和 hw6p1.txt。
+
+03:20:33 开始加入 vkd3d 分配日志的试验。游戏在约 54 秒后退出，Steam 记录 0xc0000005，原有图形日志仍为 8778 字节，未观察到本次图形设备初始化或游戏交换链。云同步核对后正常退出客户端。此时不能归因于新日志选项。

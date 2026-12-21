@@ -62,7 +62,7 @@ def profile(data):
     return b"".join(lines)
 
 
-def shortcut(original, *, wsi=False):
+def shortcut(original, *, wsi=False, memory_trace=False):
     rows = original.splitlines()
     required = {b"screenSize=1280x720", b"stratosWindow=1", b"mapMergeShim=1", b"container_id=4"}
     for item in required:
@@ -82,8 +82,17 @@ def shortcut(original, *, wsi=False):
             or any(k.startswith(b"VKD3D_WINDOW_") for k in keys)):
         raise ValueError("Unexpected benchmark environment")
     trace = b" VKD3D_WINDOW_WSI=1" if wsi else b""
+    launch_env = env
+    if memory_trace:
+        expected = b"VKD3D_CONFIG=no_upload_hvv"
+        if (expected not in fields or b"VKD3D_DEBUG=info" not in fields or
+                rb"VKD3D_LOG_FILE=C:\stratos-xr\msfs-vkd3d.log" not in fields):
+            raise ValueError("Expected the existing private vkd3d budget and log settings")
+        launch_env = re.sub(rb"(?<!\S)" + expected + rb"(?=\s|$)",
+                            expected + b",log_memory_budget", env[8:])
+        launch_env = b"envVars=" + launch_env
     updates = {b"screenSize=1280x720": b"screenSize=1920x1080",
-               env: env + b" VKD3D_WINDOW_PRESENT=1" + trace}
+               env: launch_env + b" VKD3D_WINDOW_PRESENT=1" + trace}
     return b"".join(updates.get(line, line) + raw[len(line):]
                     for raw, line in zip(original.splitlines(keepends=True), rows))
 
@@ -229,7 +238,7 @@ def probe():
     raise ValueError("Media probe timed out")
 
 
-def launch(*, wsi=False, control=False, sync_normal=False, conversion_trace=False):
+def launch(*, wsi=False, control=False, sync_normal=False, conversion_trace=False, memory_trace=False):
     if __package__:
         from .window_hwvideo import prepare
     else:
@@ -247,7 +256,7 @@ def launch(*, wsi=False, control=False, sync_normal=False, conversion_trace=Fals
         target = f"{SYSTEM32}/{name}"
         private(LOCAL_PREFIX + f'test ! -L {target}; test "$(sha256sum {target} | cut -d" " -f1)" = {expected}')
     # Measurement flags live only in this launch's private hardware profile.
-    instance = shortcut(original, wsi=wsi)
+    instance = shortcut(original, wsi=wsi, memory_trace=memory_trace)
     if sync_normal:
         field = private(f"""test ! -L {HOME}/.container
 grep -oE '"graphicsDriverConfig" *: *"[^"]*"' {HOME}/.container""").strip()
@@ -307,15 +316,17 @@ if __name__ == "__main__":
                         help="launch once with the Winlator Normal frame sync policy")
     parser.add_argument("--conversion-trace", action="store_true",
                         help="use the hardware plugin with raw pixel format diagnostics")
+    parser.add_argument("--memory-trace", action="store_true",
+                        help="log Vulkan heap sizes in the existing private vkd3d log for this run")
     args = parser.parse_args()
-    if (args.sync_normal or args.conversion_trace) and args.action != "launch":
-        parser.error("--sync-normal and --conversion-trace only apply to launch")
+    if (args.sync_normal or args.conversion_trace or args.memory_trace) and args.action != "launch":
+        parser.error("--sync-normal, --conversion-trace and --memory-trace only apply to launch")
     if (args.wsi or args.control) and args.action not in ("install", "launch"):
         parser.error("WSI options only apply to install and launch")
     try:
         if args.action == "launch":
             launch(wsi=args.wsi, control=args.control, sync_normal=args.sync_normal,
-                   conversion_trace=args.conversion_trace)
+                   conversion_trace=args.conversion_trace, memory_trace=args.memory_trace)
         elif args.action == "install":
             install(wsi=args.wsi, control=args.control)
         else:

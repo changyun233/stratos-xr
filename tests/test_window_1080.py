@@ -104,6 +104,20 @@ class Window1080ConfigTest(unittest.TestCase):
             with self.subTest(flag=flag), self.assertRaises(ValueError):
                 window.shortcut(DESKTOP.replace(b"envVars=", b"envVars=VKD3D_WINDOW_" + flag + b"=1 "))
 
+    def test_memory_trace_changes_only_the_private_budget_flag(self):
+        budget = b"VKD3D_CONFIG=no_upload_hvv"
+        options = budget + rb" VKD3D_DEBUG=info VKD3D_LOG_FILE=C:\stratos-xr\msfs-vkd3d.log "
+        source = DESKTOP.replace(b"envVars=", b"envVars=" + options)
+        for wsi in (True, False):
+            original = window.shortcut(source, wsi=wsi)
+            self.assertEqual(window.shortcut(source, wsi=wsi, memory_trace=True),
+                             original.replace(budget, budget + b",log_memory_budget"))
+        for invalid in (DESKTOP, source.replace(budget, budget + b",log_memory_budget"),
+                        source.replace(budget, b"X" + budget), source.replace(budget, budget + b" " + budget),
+                        source.replace(b"DEBUG=info", b"DEBUG=warn"), source.replace(b"msfs-vkd3d", b"other")):
+            with self.assertRaises(ValueError):
+                window.shortcut(invalid, memory_trace=True)
+
     def test_sync_changes_only_single_instance_driver_field(self):
         config = (b"version=adrenotools-Turnip_Gen8_V37;blacklistedExtensions=;maxDeviceMemory=0;"
                   b"adrenotoolsTurnip=1;frameSync=Never")
