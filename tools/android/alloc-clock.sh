@@ -22,7 +22,16 @@ echo "$base" | grep -Eq "^clock-[0-9a-f]{16}$"
 test "${#base}" = 22
 for f in $base.req $base.res; do
     test -f "$f" && test ! -L "$f" && test "$(stat -c %h "$f")" = 1
-    readlink /proc/$tray/fd/* 2>/dev/null | grep -Fqx "$PWD/$f"
+    if ! readlink /proc/$tray/fd/* 2>/dev/null | grep -Fqx "$PWD/$f"; then
+        # Wine only duplicates the reply fd to the client on its first write.
+        # A new empty pair is already open on the unique local wineserver.
+        test "$f" = "$base.res" && test ! -s "$f" && test ! -s "$base.req" || exit 3
+        server=$(pidof wineserver)
+        case $server in ""|*[!0-9]*) exit 3;; esac
+        for endpoint in $base.req $base.res; do
+            readlink /proc/$server/fd/* 2>/dev/null | grep -Fqx "$PWD/$endpoint"
+        done
+    fi
 done
 n=$(stat -c %s "$base.req")
 id=$(stat -c "%d:%i" "$file")
