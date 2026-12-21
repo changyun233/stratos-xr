@@ -10,7 +10,7 @@ Usage: ./scripts/sync-submodules.sh [OPTIONS]
 Manage stratos-xr submodules without pulling ~20GB of unused desktop Proton sub-submodules.
 
 Options:
-  --base          Initialize/update top-level WinlatorXR (cmod_bionic) and Proton (proton_11.0) ONLY [default]
+  --base          Initialize/update WinlatorXR (with OpenXR-SDK & SDL2) and top-level Proton ONLY [default]
   --with-vkd3d    Also shallow-clone Proton's nested vkd3d-proton submodule (for Phase 2 AHB interop)
   --with-wine     Also shallow-clone Proton's nested wine submodule (for cross-compiling wineopenxr)
   --status        Show current submodule commit status and disk footprint
@@ -73,9 +73,9 @@ if [[ "$SHOW_STATUS_ONLY" -eq 1 ]]; then
     exit 0
 fi
 
-echo "[1/2] Syncing top-level submodules (non-recursive for Proton)..."
+echo "[1/2] Syncing WinlatorXR (with OpenXR-SDK & SDL2) and top-level Proton (non-recursive)..."
 git -C "$ROOT_DIR" submodule sync
-git -C "$ROOT_DIR" submodule update --init external/WinlatorXR
+git -C "$ROOT_DIR" submodule update --init --recursive external/WinlatorXR
 git -C "$ROOT_DIR" -c submodule.recurse=false submodule update --init external/Proton
 
 if [[ "$WITH_VKD3D" -eq 1 ]]; then

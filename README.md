@@ -23,6 +23,7 @@ MSFS 2024 (x86_64, DX12, Native OpenXR Quad-Views + FSR 2/3)
 
 ```text
 stratos-xr/
+├── AGENTS.md           # AI Coding Agent 开发规范（编译工具链、跨驱动 AHB 铁律、ABI 陷阱与子模块规则）
 ├── docs/
 │   └── PORTING_PLAN.md # 完整架构设计、源码差距分析、16GB 内存预算与四阶段实施路线图
 ├── external/
