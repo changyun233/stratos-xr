@@ -4,6 +4,12 @@ cd "$(dirname "$0")/.."
 export PATH="$PWD/build/fibers/toolchain/bin:$PATH"
 # Opt-in direct allocation pacing, with the regular successful Present probe.
 out=build/window-paced
+series=(turnip-rov window-present window-pace)
+if [[ $# != 0 ]]; then
+    [[ $# == 1 && $1 == --wsi ]] || { echo "Usage: $0 [--wsi]" >&2; exit 2; }
+    out=build/window-paced-wsi
+    series+=(window-wsi)
+fi
 src=$out/src
 upstream=external/Proton/vkd3d-proton
 revision=b5cecb26d2854208bb63d221357095168710c516
@@ -14,7 +20,7 @@ if [[ ! -e $upstream/.git || $(git -C "$upstream" rev-parse HEAD) != "$revision"
 fi
 mkdir -p "$src"
 rsync -a --checksum --exclude=.git --exclude=.wraplock "$upstream/" "$src/"
-for name in turnip-rov window-present window-pace; do
+for name in "${series[@]}"; do
     patch -d "$src" --batch --forward --fuzz=0 -p1 < "patches/vkd3d-proton/$name.patch"
 done
 # Instrumentation changes no shader generation. Match the baseline cache key.

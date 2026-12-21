@@ -633,3 +633,90 @@ python3 -B scripts/window_startup.py build/pages/hw9.log build/pages/hw11.log
 [查询](tools/xr/window_media_samples.sql)返回游戏共 1690 个样本，其中匿名 699、libgstvideo 461（9 个线程）、libc 414、ntdll 63、其余 53。主线程 311 个样本中 297 个为匿名映射。27.28% 为 libgstvideo 整库的样本占比，不能全部归为色彩转换，也不等于可节省的启动时间。hw11 运行原始 GStreamer 色彩转换组件，未装入新 GPU 色彩组件。
 
 03:46:44、03:53:58 通过本 UID 进程的 `/proc/PID/smaps_rollup` 汇总。7 个 Steam 进程的 PSS / SwapPss 由 3242.5 / 0.0 变为 379.7 / 2403.6 MiB，游戏由 446.2 / 0.0 变为 3052.7 / 1505.8 MiB。换出不等于实际回收量。03:54:33 取样 18% Loading packages content。03:55:03 首次观察到第四组完成，耗时 374.4094 秒。第三组至第四组观测点相隔 378 秒，主线程执行 217.880 秒、就绪等待 97.353 秒。03:55:32 分配节流只请求过 1 毫秒等待。此前的挂载变慢不能归为这项等待。
+
+03:56:02 窗口显示 50% Loading SimObjects (1229/1229)，03:57:06 显示 68% Loading world data。03:57:53 检查到截至日志偏移 45508 为止，较 18921 新增 64 次、合计 702596 KiB 成功申请。堆 0 最新使用量 994 MiB。共 54 次请求等待，累计 5719 毫秒。预算观测在 uptime 23781.38–23787.68 与 23831.74–23840.21 秒有缺口，后一处跨越分配峰值。缺口之外，uptime 23857.17 秒可用内存一度仅 296320 KiB。不能推断实际最低值，或据此证明节流可避免 LMKD。
+
+03:58:08 窗口显示 88% Loading world data。03:58:17 累计 57 次请求等待、6916 毫秒，未发现设备丢失。03:58:44 看到 Start，03:59:10 核对高亮后点击。此时 PICO 已将应用归入 foreground，首次被动窗口状态探针因前台保护中止。03:59:13 取样仍在 Start，03:59:22 已显示完整地球、Free Flight 和其他菜单按钮，游戏窗口响应 17 毫秒。以最后一张 Start 的截图请求前至确认菜单的回查时刻做保守界定，完整启动 781.52–792.27 秒。仅从确认 Start 到发出点击就经过至少 21.80 秒。没有扣除等待。03:59:28 将已恢复的 PICO 窗口从系统桌面切回前台，03:59:31 启动针对同一游戏窗口的只读状态探针。全程普通窗口，未启动飞行或 VR。
+
+```sh
+python3 -B scripts/window_budget.py build/full/hw11-budget.log build/full/hw11joined-pressure.log \
+    --boot-record build/full/hw11.json --expect-truncation 36031 4157
+python3 -B scripts/boot_compare.py build/full/host2.json build/full/hw11-complete.json
+```
+
+将设备时钟与 PICO CLI 空间截图请求区间对齐，发现 3 个较低的系统 MemAvailable 样本都落在采图或回查期间。不同采样源的时钟精度有限，不能据此确定截图的实际分配量。后续在加载峰值尽量减少采图。下表单位为 KiB，前后分别取请求前 2.1 秒内第一条及回查后 3 秒内最后一条。
+
+| 观察 | uptime 区间，秒 | 前 | 区间内低点 | 后 |
+| --- | --- | ---: | ---: | ---: |
+| 88% | 23856.06–23859.50 | 458596 | 296320 | 1393096 |
+| Start | 23895.10–23898.53 | 586012 | 168388 | 594028 |
+| Start 悬停 | 23906.35–23908.54 | 571716 | 236548 | 633936 |
+
+最低已见约 164 MiB。应用在这一轮活下来并不代表内存问题已经解决。
+
+### hw11 两场景复测与 60 秒节奏变化
+
+独立窗口，保持 1920×1080、TAA 100%、画质摘要 123de1a5…，使用 `--conversion-meta` 核验。地图为 Cessna 172 Skyhawk G1000 Cargo，实时天气、全球视野、无起降点，未开始飞行。两个窗口各持续 120 秒，按成功原生呈现的相邻间隔计数。游戏进程、画质和硬解核验均通过，性能未达标。
+
+| 场景 | 完整测试间隔数 | 平均 FPS | 最慢四分之一间隔数 / 总秒数 | 最慢四分之一 FPS | 1% low | 达到 36 FPS 的间隔数 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 主菜单 | 1345 | 11.200 | 337 / 33.7842360 | 9.975 | 9.894 | 0 |
+| 自由飞行地图 | 1491 | 12.415 | 373 / 37.4311167 | 9.965 | 9.875 | 1 |
+
+被动观测程序退出码 0。两段各有 120 个一秒桶具有完整状态覆盖，每次采样均前台、有焦点、未最小化。每秒桶中位数连续十秒落入 95–105 毫秒的首桶分别在第 21 和 35 秒。两侧最后输入年龄分别为 59944→60944、59164→60165 毫秒。分段诊断用间隔右端所在的半开区间，未包含验收使用的末尾跨界间隔。首段主菜单 354 个间隔平均 16.866 FPS，最慢四分之一 15.123。地图 640 个间隔平均 18.288 FPS，最慢四分之一 16.626。后段分别为 10.000 和 10.000 FPS。此时间关系可复现，不能单靠它确定限速实现位置。
+
+```sh
+base=build/benchmarks
+m=$base/main-menu-23961633075600
+f=$base/free-flight-map-24130040304400
+g=$(cat "$base/graphics-baseline.txt")
+python3 -B scripts/window_fps.py suite --main-menu "$m"/{*.csv,scene.json} \
+    --free-flight-map "$f"/{*.csv,scene.json} --expected-graphics-sha256 "$g"
+for d in "$m" "$f"; do
+    python3 -B scripts/window_idle.py "$d"/window*.csv build/full/hw11-idle.csv \
+        --scene-json "$d/scene.json" --expected-graphics-sha256 "$g" --wine-pid 1284 --idle-exit-code 0
+done
+```
+
+04:05:23 正式测试结束后采集静止地图，04:05:38 将指针移到 Back，04:05:48 再采活动地图。每次使用 configs/vr-perfetto.pbtxt 中 6 秒调度及 GPU 配置，均在普通窗口。通过目标游戏的 /proc/8385/task/*/comm 核对 ACE: Render Thr 为 9474，主线程 8385。
+
+```sql
+SELECT t.tid, t.name, round(sum(s.dur)*1e-6) ms FROM sched s JOIN thread t USING(utid)
+WHERE (t.name LIKE '%Render%' OR t.name LIKE '%WinMain%' OR t.tid=8385 OR t.name LIKE '%vkd3d%') AND s.dur>0 GROUP BY t.tid,t.name ORDER BY ms DESC LIMIT 15;
+```
+
+```sh
+trace_processor query --format csv build/window/hw11-map-active.pftrace -f build/window/hw11-tids.sql
+python3 -B scripts/window_trace.py --pid 8385 --render-tid 9474 --uid 10179 --other-uid 1000 \
+    --refresh-hz 60 build/full/hw11map-extended.csv build/window/hw11-map-{idle,active}.pftrace
+```
+
+| 片段 | 共同覆盖秒数 | 真实间隔数 | 平均 FPS | 主线程执行秒数 | 主线程睡眠秒数 | UID GPU 活跃秒数 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 静止 | 5.568 | 56 | 10.000 | 4.883 | 0.479 | 2.440 |
+| 活动 | 4.640 | 85 | 18.200 | 1.431 | 3.043 | 3.434 |
+
+活动片段主线程 83 次被 vkd3d_queue 唤醒，平均睡眠 29.92 ms，队列 84 次被 WSI 唤醒，平均 29.38 ms。两层睡眠重叠，不相加。UID 含应用其他进程。04:06:44 确认返回主菜单后请求正常关闭，游戏退出码 0，04:07:19 Steam 报告上传成功。私有图形日志最后一次请求的累计等待为 11922 毫秒。
+
+### 原始视频色彩过滤器与 FEX 生命周期候选
+
+04:08 空闲实机，使用[独立测试组件](tools/media/color-filter/README.md)及容器 Turnip 运行，未加载解码器。每帧检查 GPU 完成计数和 33177600 字节完整输出，均通过。每行都是冷启动测试进程，计入首次设备和计算管线创建，参考计算及字节比对单独计时。单位为毫秒/帧。
+
+| 协商属性 | 帧数 | GPU 路径墙钟 | GPU 路径 CPU | 参考墙钟 | 参考 CPU | 比对墙钟 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 自动 8 线程 | 10 | 13.906 | 7.769 | 7.829 | 32.724 | 1.943 |
+| 自动 8 线程 | 90 | 7.063 | 3.299 | 10.429 | 42.306 | 2.301 |
+| 单线程 | 10 | 12.721 | 8.467 | 102.009 | 97.213 | 2.463 |
+
+自动线程的参考为原始 Bionic libgstvideo，单线程参考为独立标量实现。二者不混用。短测 GPU 墙钟并未占优，90 帧测量中每帧进程 CPU 时间少 39.007 毫秒。该结果只针对原始像素，尚需结合同时渲染时的 GPU 竞争、额外内存和实际启动时长判断。
+
+```sh
+tools/media/color-filter/build.sh
+python3 -B scripts/window_color_test.py auto 10
+python3 -B scripts/window_color_test.py auto 90
+python3 -B scripts/window_color_test.py serial 10
+bash tests/test-fex-lifetime.sh
+bash scripts/build-window-fex.sh lifetime
+```
+
+FEX 独立候选仅在正常析构时回收块链接元数据池，避免隐式复制。以同一头文件运行宿主测试，7 个分配块的析构余额 200704→0 字节，64 次相继分配的峰值由 262144 降到 4096 字节，包含重复显式释放和复用。已编译独立 ARM64EC 版本，未计入 hw11 或 hw12 的游戏实测。

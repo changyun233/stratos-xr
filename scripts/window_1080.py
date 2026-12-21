@@ -22,6 +22,7 @@ done
 CFG = DRIVE + "/users/xuser/AppData/Roaming/Microsoft Flight Simulator 2024/UserCfg.opt"
 ENTRY = DESKTOP + "Stratos1080.desktop"
 PREVIOUS_MEDIA = "8f3aab19c57195bbd80d4010f638e5ce7f42b6b15c29345feab9fac3211462ed"
+PACE_WSI_SHA256 = "2a1be4935f3318211e4ee648484f3c3f9cf01b021f6b5f88091178806f97f276"
 PACE_SHA256 = "a4244e04d575e7f4c6b880cd79e8c498a01ad62e0da151f976096952b0b92e62"
 WSI_SHA256 = "c7a1579bfaec509f7464209b8263522bc0bd5cc7e5cdeb47e0db09caeabaa1d1"
 LIBS = {
@@ -84,9 +85,7 @@ def shortcut(original, *, wsi=False, pace=False, memory_trace=False):
         raise ValueError("Unexpected benchmark environment")
     trace = b" VKD3D_WINDOW_WSI=1" if wsi else b""
     if pace:
-        if wsi:
-            raise ValueError("Pacing and WSI use different DLLs")
-        trace = b" VKD3D_WINDOW_PACE=1"
+        trace += b" VKD3D_WINDOW_PACE=1"
     launch_env = env
     if memory_trace:
         expected = b"VKD3D_CONFIG=no_upload_hvv"
@@ -129,8 +128,6 @@ def normal_sync(desktop, driver_config):
 
 
 def alternate(name, *, diagnostic=False, pace=False):
-    if diagnostic and pace:
-        raise ValueError("Pacing and WSI use different DLLs")
     directory, original = LIBS[name]
     data = (ROOT / "build" / directory / name).read_bytes()
     digest = sha(data)
@@ -150,17 +147,17 @@ def alternate(name, *, diagnostic=False, pace=False):
     else:
         # Keep the stock and measured baseline DLLs recoverable even when
         # the diagnostic build directory has been removed.
-        accepted.update((WSI_SHA256, PACE_SHA256))
-        if pace:
-            data = (ROOT / "build/window-paced" / name).read_bytes()
-            if sha(data) != PACE_SHA256 or not data.startswith(b"MZ") or any(
-                    key not in data for key in (b"VKD3D_WINDOW_PRESENT", b"VKD3D_WINDOW_PACE")):
-                raise ValueError("Unrecognized allocation pacing build")
-        if diagnostic:
-            data = (ROOT / "build/window-wsi-diagnostic" / name).read_bytes()
-            if sha(data) != WSI_SHA256 or not data.startswith(b"MZ") or any(
-                    key not in data for key in (b"VKD3D_WINDOW_PRESENT", b"VKD3D_WINDOW_WSI")):
-                raise ValueError("Unrecognized WSI timing build")
+        accepted.update((WSI_SHA256, PACE_SHA256, PACE_WSI_SHA256))
+        if pace or diagnostic:
+            folder, expected = {
+                (True, True): ("window-paced-wsi", PACE_WSI_SHA256),
+                (True, False): ("window-paced", PACE_SHA256),
+                (False, True): ("window-wsi-diagnostic", WSI_SHA256),
+            }[pace, diagnostic]
+            data = (ROOT / "build" / folder / name).read_bytes()
+            if (sha(data) != expected or not data.startswith(b"MZ") or b"VKD3D_WINDOW_PRESENT" not in data or
+                    (b"VKD3D_WINDOW_PACE" in data) != pace or (b"VKD3D_WINDOW_WSI" in data) != diagnostic):
+                raise ValueError("Unrecognized diagnostic build for " + folder)
     return data, "|".join(sorted(accepted))
 
 
@@ -251,7 +248,7 @@ def probe():
 
 
 def launch(*, wsi=False, pace=False, control=False, sync_normal=False, conversion_trace=False,
-           conversion_meta=False, memory_trace=False):
+           conversion_meta=False, memory_trace=False, gpu_color=False):
     if __package__:
         from .window_hwvideo import prepare
     else:
@@ -277,7 +274,8 @@ grep -oE '"graphicsDriverConfig" *: *"[^"]*"' {HOME}/.container""").strip()
         if not match:
             raise ValueError("Missing or ambiguous container graphics configuration")
         instance = normal_sync(instance, match[1])
-    entry, name = prepare(instance, conversion_trace=conversion_trace, conversion_meta=conversion_meta)
+    entry, name = prepare(instance, conversion_trace=conversion_trace, conversion_meta=conversion_meta,
+                          **({"gpu_color": True} if gpu_color else {}))
     directory = private(f"""
 test -d {SAVE} && test ! -L {SAVE} || exit 1
 for mark in finish ready; do
@@ -324,10 +322,12 @@ if __name__ == "__main__":
     parser.add_argument("action", choices=actions)
     timing = parser.add_mutually_exclusive_group()
     timing.add_argument("--wsi", action="store_true", help="use the pinned WSI build and measure queue waits")
-    timing.add_argument("--pace", action="store_true", help="pace a bounded startup burst of graphics allocations")
+    parser.add_argument("--pace", action="store_true", help="pace a bounded startup burst of graphics allocations")
     timing.add_argument("--control", action="store_true", help="use the same WSI build without queue timing")
     parser.add_argument("--sync-normal", action="store_true",
                         help="launch once with the Winlator Normal frame sync policy")
+    parser.add_argument("--gpu-color", action="store_true",
+                        help="use the verified Adreno raw color filter in a new private profile")
     video = parser.add_mutually_exclusive_group()
     video.add_argument("--conversion-trace", action="store_true",
                        help="report the first two converters downstream of the hardware decoder")
@@ -336,7 +336,8 @@ if __name__ == "__main__":
     parser.add_argument("--memory-trace", action="store_true",
                         help="log Vulkan heap sizes in the existing private vkd3d log for this run")
     args = parser.parse_args()
-    if (args.sync_normal or args.conversion_trace or args.conversion_meta or args.memory_trace) and args.action != "launch":
+    if args.action != "launch" and any((args.sync_normal, args.conversion_trace, args.conversion_meta,
+                                        args.memory_trace, args.gpu_color)):
         parser.error("sync, conversion and memory diagnostics only apply to launch")
     if (args.wsi or args.control or args.pace) and args.action not in ("install", "launch"):
         parser.error("DLL options only apply to install and launch")
@@ -344,7 +345,7 @@ if __name__ == "__main__":
         if args.action == "launch":
             launch(wsi=args.wsi, pace=args.pace, control=args.control, sync_normal=args.sync_normal,
                    conversion_trace=args.conversion_trace, conversion_meta=args.conversion_meta,
-                   memory_trace=args.memory_trace)
+                   memory_trace=args.memory_trace, gpu_color=args.gpu_color)
         elif args.action == "install":
             install(wsi=args.wsi, pace=args.pace, control=args.control)
         else:

@@ -49,6 +49,24 @@ class WindowCodecEvidenceTest(unittest.TestCase):
         device = Mock(side_effect=outputs)
         return evidence.collect_codec_evidence(PID, device, **HASHES), device
 
+    def test_color_filter_option_requires_its_own_environment_and_checks(self):
+        gpu = environment().replace(b"stratoscodec:4", b"stratoscodec:4,videoconvertscale:4")
+        color = "f" * 64
+        device = Mock(side_effect=[gpu, runtime(), gpu])
+        data = evidence.collect_codec_evidence(PID, device, expected_color_sha256=color, **HASHES)
+        self.assertTrue(data["verified"])
+        self.assertEqual(data["gpu_color_sha256"], color)
+        check = device.call_args_list[1].args[0]
+        for field in ("libgstvideoconvertscale.so", color, "stratos_raw_color", "Adreno color",
+                      "libgststratos.so", "libgststratosavaudio.so", "strict_audit", "unsafe_maps"):
+            self.assertIn(field, check)
+        self.assertFalse(evidence.compare_codec_evidence(data, data))
+        self.assertTrue(evidence.compare_codec_evidence(data, codec_snapshot()))
+        for env, expected in ((gpu, None), (environment(), color), (gpu, "invalid")):
+            device = Mock(side_effect=[env, runtime(), env])
+            result = evidence.collect_codec_evidence(PID, device, expected_color_sha256=expected, **HASHES)
+            self.assertFalse(result["verified"])
+
     def test_requires_actual_profile_registry_mapping_and_hardware_frames(self):
         report, device = self.collect([environment(), runtime(), environment()])
         self.assertTrue(report["verified"])

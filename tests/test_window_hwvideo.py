@@ -40,6 +40,22 @@ class HardwareVideoProfile(unittest.TestCase):
             with patch("pathlib.Path.read_bytes", return_value=binary), self.assertRaises(ValueError):
                 hardware_plugin(conversion_meta=True)
 
+    def test_color_filter_pinned_to_tested_module(self):
+        from scripts import window_hwvideo as hw
+        blob = (b"\x7fELF\x02\x01".ljust(18, b"\0") + b"\xb7\x00Adreno color 3840x2160 "
+                b"stratos-gpu-frames gst_plugin_videoconvertscale_get_desc")
+        with patch.object(hw, "COLOR_SHA256", hw.sha(blob)):
+            with patch("pathlib.Path.read_bytes", return_value=blob):
+                self.assertEqual(hw.color_filter(), blob)
+            with patch("pathlib.Path.read_bytes", return_value=blob + b"foreign"), self.assertRaises(ValueError):
+                hw.color_filter()
+        with patch.object(hw, "COLOR_SHA256", hw.sha(blob[:30])), \
+                patch("pathlib.Path.read_bytes", return_value=blob[:30]), self.assertRaises(ValueError):
+            hw.color_filter()
+        baseline = render(self.base, self.directory, self.ranks)
+        self.assertEqual(render(self.base, self.directory, self.ranks, gpu_color=True),
+                         baseline.replace(b"stratoscodec:4 ", b"stratoscodec:4,videoconvertscale:4 "))
+
     def test_reject_foreign_paths(self):
         for directory in ("/sdcard/hwavc.2GfVR1", self.directory.replace("-4", "-1"),
                           self.directory + "/../other", self.directory + " GST_DEBUG=6"):

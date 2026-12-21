@@ -17,7 +17,20 @@ MODULES = ("coreelements app typefindfunctions videoparsersbad videoconvertscale
 AREA = re.compile(r"hwavc\.[a-zA-Z0-9]{6}")
 
 
-def render(base, directory, ranks):
+# Populated only after the standalone filter passes on the target device.
+COLOR_SHA256 = "3cedef072c42a06455839ec8ae951a9f3506fa8e420cc08ab290c057633ddd31"
+
+
+def color_filter():
+    binary = (ROOT / "build/color-filter/auto/libgstvideoconvertscale.so").read_bytes()
+    if (sha(binary) != COLOR_SHA256 or binary[:6] != b"\x7fELF\x02\x01" or binary[18:20] != b"\xb7\x00"
+            or not all(marker in binary for marker in (b"Adreno color 3840x2160", b"stratos-gpu-frames",
+                                                        b"gst_plugin_videoconvertscale_get_desc"))):
+        raise ValueError("Unverified raw GPU color filter")
+    return binary
+
+
+def render(base, directory, ranks, *, gpu_color=False):
     if not re.fullmatch(r"/data/(?:user/0|data)/com\.winlator\.cmod/files/imagefs/home/xuser-4/hwavc\.[a-zA-Z0-9]{6}", directory):
         raise ValueError("Unexpected hardware video profile path")
     if ranks != RANKS:
@@ -31,7 +44,7 @@ def render(base, directory, ranks):
         "STRATOS_CODEC_BINDER": "1",
         "GST_REGISTRY_FORK": "no",
         "GST_PLUGIN_FEATURE_RANK": ranks,
-        "GST_DEBUG": "stratoscodec:4",
+        "GST_DEBUG": "stratoscodec:4,videoconvertscale:4" if gpu_color else "stratoscodec:4",
         "GST_DEBUG_FILE": directory + "/video-%p.log",
         "GST_DEBUG_NO_COLOR": "1",
     }
@@ -57,7 +70,8 @@ def hardware_plugin(conversion_trace=False, *, conversion_meta=False):
     return plugin
 
 
-def prepare(base, *, conversion_trace=False, conversion_meta=False):
+def prepare(base, *, conversion_trace=False, conversion_meta=False, gpu_color=False):
+    color = color_filter() if gpu_color else None
     plugin = hardware_plugin(conversion_trace, conversion_meta=conversion_meta)
     audio_dir = ROOT / "build/gst-audio-only"
     audio = (audio_dir / "libgststratosavaudio.so").read_bytes()
@@ -73,6 +87,14 @@ def prepare(base, *, conversion_trace=False, conversion_meta=False):
     stage(work + "/plugins/libgststratos.so", plugin)
     stage(work + "/plugins/libgststratosavaudio.so", audio)
     stage(work + "/audit", audit)
+    modules = MODULES.split()
+    check_color = ""
+    if color is not None:
+        modules.remove("videoconvertscale")
+        target = "plugins/libgstvideoconvertscale.so"
+        stage(work + "/" + target, color)
+        check_color = f'''test -f {target} && test ! -L {target} || exit 1
+test "$(sha256sum {target} | cut -d' ' -f1)" = {sha(color)}'''
     result = private(f"""
 image=$PWD/files/imagefs
 cd {work}
@@ -80,7 +102,8 @@ test "$(sha256sum plugins/libgststratos.so | cut -d' ' -f1)" = {sha(plugin)}
 test "$(sha256sum plugins/libgststratosavaudio.so | cut -d' ' -f1)" = {sha(audio)}
 test "$(sha256sum audit | cut -d' ' -f1)" = {sha(audit)}
 chmod 700 audit
-for m in {MODULES}; do
+{check_color}
+for m in {" ".join(modules)}; do
     f="$image/usr/lib/gstreamer-1.0/libgst$m.so"
     test -f "$f"
     ln -s "$f" plugins/
@@ -95,7 +118,7 @@ pwd
 echo "$GST_PLUGIN_FEATURE_RANK"
 """).decode("ascii").splitlines()
     directory, ranks = result
-    entry = render(base, directory, ranks)
+    entry = render(base, directory, ranks, gpu_color=gpu_color)
     name = "StratosHW" + parent.split(".")[1]
     path = DESKTOP + name + ".desktop"
     stage(path, entry)

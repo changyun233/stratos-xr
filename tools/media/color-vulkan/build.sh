@@ -17,7 +17,7 @@ words = [f"0x{w:08x}u" for w, in struct.iter_unpack("<I", (out / "color.spv").re
 rows = [", ".join(words[i:i + 8]) for i in range(0, len(words), 8)]
 (out / "shader.h").write_text("static const uint32_t shader[] = {\n" + ",\n".join(rows) + "\n};\n")
 PY
-"$cc" -std=c11 -O3 -Wall -Wextra -Werror -I"$out" color.c -lvulkan \
+"$cc" -std=c11 -O3 -Wall -Wextra -Werror -DSTRATOS_GPU_BENCH -I"$out" color.c gpu.c -lvulkan \
     -Wl,-z,defs,-z,relro,-z,now,-z,max-page-size=16384 -o "$out/color-vulkan"
 "${CXX:-c++}" -std=c++17 -O2 -Wall -Wextra -Werror test-math.cpp -o "$out/test-math"
 "$out/test-math"

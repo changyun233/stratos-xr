@@ -45,7 +45,7 @@ test -n "$ticks"
 """
 
 
-def _environment(pid, device):
+def _environment(pid, device, *, gpu_color=False):
     keys = "|".join(sorted(ENV))
     # Keep NUL as the only record boundary. Never return unrelated values from
     # the process environment, including account/session data.
@@ -75,7 +75,8 @@ test "$(start_ticks)" = "$ticks"
     if not PROFILE.fullmatch(profile) or plugin_path != profile + "/plugins":
         raise ValueError("Game process has no private hardware video profile")
     required = {
-        "STRATOS_CODEC_BINDER": "1", "GST_REGISTRY_FORK": "no", "GST_DEBUG": "stratoscodec:4",
+        "STRATOS_CODEC_BINDER": "1", "GST_REGISTRY_FORK": "no",
+        "GST_DEBUG": "stratoscodec:4,videoconvertscale:4" if gpu_color else "stratoscodec:4",
         "GST_DEBUG_FILE": profile + "/video-%p.log", "GST_DEBUG_NO_COLOR": "1",
     }
     for suffix in ("", "_1_0"):
@@ -101,9 +102,44 @@ def _digest(expected, path):
     return expected
 
 
-def _runtime(pid, ticks, profile, env, hashes, device):
+def _color_check(pid, color):
+    if not DIGEST.fullmatch(color):
+        raise ValueError("Invalid raw color filter digest")
+    # Match the exact regular file, its mapping and successful conversion
+    # messages from this process. Retain only numeric counts from the log.
+    return fr"""
+filter="$work/plugins/libgstvideoconvertscale.so"
+test -f "$filter" && test ! -L "$filter" || exit 1
+test "$(digest "$filter")" = {color}
+inode=$(stat -c %i "$filter")
+canonical=$(readlink -f "$filter")
+awk -v expected="$canonical" -v ino="$inode" '
+    $6 ~ /\/libgstvideoconvertscale[.]so$/ {{
+        gsub("^/data/user/0/", "/data/data/", $6)
+        gsub("^/data/user/0/", "/data/data/", expected)
+        if (NF != 6 || $5 != ino || $6 != expected) bad=1
+        else found=1
+    }}
+    END {{ exit (bad || !found) }}' /proc/{pid}/maps
+test -f "$work/video-{pid}.log" && test ! -L "$work/video-{pid}.log" || exit 1
+awk -v pid={pid} '
+    $2 == pid && /[[:space:]]videoconvertscale[[:space:]]/ {{
+        if (/Adreno color conversion unavailable/) failed=1
+        if (/raw-color[.]h:[0-9]+:stratos_raw_color:.*Adreno color 3840x2160 NV12 BGRA frames=[1-9][0-9]*$/) ok=1
+    }}
+    END {{ exit (failed || !ok) }}' "$work/video-{pid}.log"
+"""
+
+
+def _runtime(pid, ticks, profile, env, hashes, device, *, color=None):
     assignment = shlex.join([key + "=" + value for key, value in env.items() if not key.startswith("GST_DEBUG")])
-    modules = "|".join("libgst" + name + ".so" for name in sorted(PLUGINS - {"stratos", "stratosavaudio"}))
+    local = {"stratos", "stratosavaudio"}
+    color_check = ""
+    if color is not None:
+        local.add("videoconvertscale")
+        color_check = _color_check(pid, color)
+    files = "|".join("libgst" + name + ".so" for name in sorted(local))
+    modules = "|".join("libgst" + name + ".so" for name in sorted(PLUGINS - local))
     plugin, audio, audit = hashes
     return device(_guard(pid) + fr"""
 test "$ticks" = {ticks}
@@ -116,7 +152,7 @@ empty=$(ls -A "$work/empty")
 test -z "$empty"
 for entry in "$work/plugins"/*; do
     case "${{entry##*/}}" in
-        libgststratos.so|libgststratosavaudio.so) test -f "$entry" && test ! -L "$entry" || exit 1 ;;
+        {files}) test -f "$entry" && test ! -L "$entry" || exit 1 ;;
         {modules})
             actual=$(readlink "$entry")
             target="$image/usr/lib/gstreamer-1.0/${{entry##*/}}"
@@ -125,6 +161,7 @@ for entry in "$work/plugins"/*; do
     esac
 done
 digest() {{ sha256sum "$1" | cut -d' ' -f1; }}
+{color_check}
 test "$(digest "$work/plugins/libgststratos.so")" = {plugin}
 test "$(digest "$work/plugins/libgststratosavaudio.so")" = {audio}
 test -f "$work/audit" && test ! -L "$work/audit" || exit 1
@@ -215,7 +252,7 @@ def _parse_runtime(raw, profile):
 
 
 def collect_codec_evidence(pid, device, *, expected_plugin_sha256=None, expected_audio_sha256=None,
-                           expected_audit_sha256=None):
+                           expected_audit_sha256=None, expected_color_sha256=None):
     """Return sanitized evidence for one live game process; never export its full environment or log."""
     try:
         if type(pid) is not int or pid < 1:
@@ -223,9 +260,15 @@ def collect_codec_evidence(pid, device, *, expected_plugin_sha256=None, expected
         hashes = (_digest(expected_plugin_sha256, ROOT / "build/gst-stratos/profile/libgststratos.so"),
                   _digest(expected_audio_sha256, ROOT / "build/gst-audio-only/libgststratosavaudio.so"),
                   _digest(expected_audit_sha256, ROOT / "build/gst-audio-only/strict-check"))
-        ticks, profile, env = _environment(pid, device)
-        result = _parse_runtime(_runtime(pid, ticks, profile, env, hashes, device), profile)
-        if _environment(pid, device) != (ticks, profile, env):
+        gpu = expected_color_sha256 is not None
+        if gpu and not _matches(DIGEST, expected_color_sha256):
+            raise ValueError("Invalid raw color filter digest")
+        ticks, profile, env = _environment(pid, device, gpu_color=gpu)
+        result = _parse_runtime(_runtime(pid, ticks, profile, env, hashes, device,
+                                        color=expected_color_sha256), profile)
+        if gpu:
+            result["gpu_color_sha256"] = expected_color_sha256
+        if _environment(pid, device, gpu_color=gpu) != (ticks, profile, env):
             result["acceptance_issues"].append("Game process or codec environment changed during verification")
         return {"verified": not result["acceptance_issues"], "scope": "wine-gstreamer", "pid": pid, "start_ticks": int(ticks),
                 "profile": profile.rsplit("/", 1)[-1], "hardware_plugin_sha256": hashes[0],
@@ -265,6 +308,8 @@ def _snapshot_issues(evidence, label):
     }
     for key in ("hardware_plugin_sha256", "audio_plugin_sha256", "audit_sha256", "registry_sha256", "log_head_sha256"):
         checks[key] = _matches(DIGEST, evidence.get(key))
+    if "gpu_color_sha256" in evidence:
+        checks["gpu_color_sha256"] = _matches(DIGEST, evidence.get("gpu_color_sha256"))
     for key in ("registry_identity", "log_identity"):
         checks[key] = _matches(IDENTITY, evidence.get(key))
     for key in ("log_size", "hardware_output_records", "hardware_frames_reported"):
@@ -289,6 +334,8 @@ def compare_codec_evidence(before, after, *, expected_pid=None):
         issues.append("Hardware video evidence does not match the measured Android PID")
     keys = ("pid", "start_ticks", "profile", "hardware_plugin_sha256", "audio_plugin_sha256", "audit_sha256",
             "plugin_inode", "registry_identity", "registry_sha256", "log_identity", "log_head_sha256")
+    if before.get("gpu_color_sha256") != after.get("gpu_color_sha256"):
+        issues.append("Raw color filter changed during measurement")
     if any(before[key] != after[key] for key in keys):
         issues.append("Game process, codec profile, registry or log was replaced during measurement")
     if any(after[key] < before[key] for key in ("log_size", "hardware_output_records", "hardware_frames_reported")):

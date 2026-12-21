@@ -220,6 +220,28 @@ class Window1080InstallTest(unittest.TestCase):
             window.restore()
             self.assert_dlls(self.stocks)
 
+    def test_pace_with_wsi_and_matching_control(self):
+        name = "d3d12core.dll"
+        binary = self.root / "build/window-paced-wsi" / name
+        binary.parent.mkdir()
+        candidate = self.alternates[name] + b"VKD3D_WINDOW_WSI\0VKD3D_WINDOW_PACE\0"
+        binary.write_bytes(candidate)
+        with patch.object(window, "PACE_WSI_SHA256", fex.sha(candidate)):
+            window.install(pace=True, wsi=True)
+            self.assert_dlls(self.alternates | {name: candidate})
+            self.assertEqual(self.entry.read_bytes(), NATIVE_DESKTOP)
+            with patch("scripts.window_hwvideo.prepare", return_value=("temp", "probe")) as prepare, \
+                    patch.object(window, "start_shortcut"):
+                window.launch(pace=True, wsi=True, gpu_color=True)
+                self.assertIn(b" VKD3D_WINDOW_WSI=1 VKD3D_WINDOW_PACE=1\n", prepare.call_args.args[0])
+                self.assertTrue(prepare.call_args.kwargs["gpu_color"])
+                window.launch(pace=True, control=True)
+                self.assertNotIn(b" VKD3D_WINDOW_WSI=", prepare.call_args.args[0])
+                self.assertIn(b" VKD3D_WINDOW_PACE=1", prepare.call_args.args[0])
+            window.install()
+            self.assert_dlls(self.alternates)
+            self.assertEqual(self.window_config.read_bytes(), NATIVE)
+
     def test_pace_opt_in_only_and_reversible(self):
         name = "d3d12core.dll"
         binary = self.root / "build/window-paced" / name
@@ -227,8 +249,6 @@ class Window1080InstallTest(unittest.TestCase):
         candidate = self.alternates[name] + b"VKD3D_WINDOW_PACE\0"
         binary.write_bytes(candidate)
         with patch.object(window, "PACE_SHA256", fex.sha(candidate)):
-            with self.assertRaises(ValueError):
-                window.install(pace=True, control=True)
             window.install(pace=True)
             self.assert_dlls(self.alternates | {name: candidate})
             self.assertEqual(self.entry.read_bytes(), NATIVE_DESKTOP)

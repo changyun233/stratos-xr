@@ -46,6 +46,13 @@ void convert_four(uint word_x, uint row)
     uint far_y = near_y;
     if (row > 0u && row + 1u < rows)
         far_y = ((row & 1u) != 0u) ? near_y + 1u : near_y - 1u;
+#ifdef STRATOS_GST_8
+    /* GStreamer 1.26.1, 2160 lines and exactly 8 workers. The first
+     * partition starts at -1. Each later partition starts on an even
+     * row, so its two chroma contributors address the same NV12 row. */
+    if (row >= 270u)
+        far_y = near_y;
+#endif
     uint a = (rows + near_y) * stride + word_x;
     uint b = (rows + far_y) * stride + word_x;
     uint av = input_words[a], bv = input_words[b];

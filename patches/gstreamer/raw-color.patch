@@ -1,0 +1,129 @@
+--- a/gst/videoconvertscale/gstvideoconvertscale.c
++++ b/gst/videoconvertscale/gstvideoconvertscale.c
+@@ -81,6 +81,7 @@
+ #include <gst/video/video.h>
+
+ #include "gstvideoconvertscale.h"
++#include "gpu.h"
+
+ typedef struct
+ {
+@@ -103,6 +104,9 @@
+   gdouble alpha_value;
+
+   GstVideoConverter *convert;
++  StratosGpu *gpu;
++  gboolean gpu_disabled;
++  guint64 gpu_frames;
+
+   GstStructure *converter_config;
+   gboolean converter_config_changed;
+@@ -161,6 +165,7 @@
+   PROP_GAMMA_MODE,
+   PROP_PRIMARIES_MODE,
+   PROP_CONVERTER_CONFIG,
++  PROP_STRATOS_GPU_FRAMES,
+ };
+
+ #undef GST_VIDEO_SIZE_RANGE
+@@ -277,6 +282,16 @@
+   return TRUE;
+ }
+
++static gboolean
++stratos_stop (GstBaseTransform * trans)
++{
++  GstVideoConvertScalePrivate *priv = PRIV (trans);
++  GstBaseTransformClass *parent = GST_BASE_TRANSFORM_CLASS (parent_class);
++
++  g_clear_pointer (&priv->gpu, stratos_gpu_free);
++  return !parent->stop || parent->stop (trans);
++}
++
+ static void
+ gst_video_convert_scale_class_init (GstVideoConvertScaleClass * klass)
+ {
+@@ -295,6 +310,10 @@
+       (GObjectFinalizeFunc) gst_video_convert_scale_finalize;
+   gobject_class->set_property = gst_video_convert_scale_set_property;
+   gobject_class->get_property = gst_video_convert_scale_get_property;
++  g_object_class_install_property (gobject_class, PROP_STRATOS_GPU_FRAMES,
++      g_param_spec_uint64 ("stratos-gpu-frames", "Hardware color conversions",
++          "Completed Adreno color conversions", 0, G_MAXUINT64, 0,
++          G_PARAM_READABLE | G_PARAM_STATIC_STRINGS));
+
+   g_object_class_install_property (gobject_class, PROP_METHOD,
+       g_param_spec_enum ("method", "method", "method",
+@@ -400,6 +419,7 @@
+   _scale_quark = gst_video_meta_transform_scale_get_quark ();
+
+   gst_type_mark_as_plugin_api (GST_TYPE_VIDEO_SCALE_METHOD, 0);
++  trans_class->stop = GST_DEBUG_FUNCPTR (stratos_stop);
+   trans_class->transform_caps =
+       GST_DEBUG_FUNCPTR (gst_video_convert_scale_transform_caps);
+   trans_class->fixate_caps =
+@@ -451,6 +471,8 @@
+ {
+   GstVideoConvertScalePrivate *priv = PRIV (self);
+
++  if (priv->gpu)
++    stratos_gpu_free (priv->gpu);
+   if (priv->convert)
+     gst_video_converter_free (priv->convert);
+
+@@ -588,6 +610,9 @@
+       break;
+     case PROP_DITHER_QUANTIZATION:
+       g_value_set_uint (value, priv->dither_quantization);
++      break;
++    case PROP_STRATOS_GPU_FRAMES:
++      g_value_set_uint64 (value, priv->gpu_frames);
+       break;
+     case PROP_CONVERTER_CONFIG:
+       g_value_set_boxed (value, priv->converter_config);
+@@ -767,6 +792,8 @@
+   return gst_structure_copy (priv->converter_config);
+ }
+
++#include "raw-color.h"
++
+ static gboolean
+ gst_video_convert_scale_set_info (GstVideoFilter * filter, GstCaps * in,
+     GstVideoInfo * in_info, GstCaps * out, GstVideoInfo * out_info)
+@@ -777,6 +804,11 @@
+   GstVideoInfo tmp_info;
+   GstStructure *options;
+
++  if (priv->gpu) {
++    stratos_gpu_free (priv->gpu);
++    priv->gpu = NULL;
++  }
++  priv->gpu_disabled = TRUE;
+   if (priv->convert) {
+     gst_video_converter_free (priv->convert);
+     priv->convert = NULL;
+@@ -950,6 +982,8 @@
+         priv->primaries_mode, GST_VIDEO_CONVERTER_OPT_THREADS, G_TYPE_UINT,
+         priv->n_threads, NULL);
+
++    priv->gpu_disabled = !(stratos_match_frames (in_info, out_info)
++        && stratos_match_options (options));
+   build_converter:
+     priv->convert = gst_video_converter_new (in_info, out_info, options);
+     if (priv->convert == NULL)
+@@ -1853,9 +1887,12 @@
+         gst_video_converter_new (&filter->in_info, &filter->out_info, options);
+
+     priv->converter_config_changed = FALSE;
+-  }
+-
+-  gst_video_converter_frame (priv->convert, in_frame, out_frame);
++    priv->gpu_disabled = TRUE;
++    g_clear_pointer (&priv->gpu, stratos_gpu_free);
++  }
++
++  if (!stratos_raw_color (filter, priv, in_frame, out_frame))
++    gst_video_converter_frame (priv->convert, in_frame, out_frame);
+
+   return ret;
+ }

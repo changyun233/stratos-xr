@@ -10,6 +10,10 @@ tools/media/color-vulkan/build.sh
 
 脚本用 `glslc` 生成 Vulkan 1.0 SPIR-V，用 `spirv-val` 验证后嵌入 ELF。主机另将同一份着色器整数运算与相邻 `color-speed/kernel.h` 的标量参考进行 4 个完整 4K 帧的字节比对。该步骤只验证运算和边界。设备执行时由 Android AArch64 的已检查 NEON 参考重新验证实际 GPU 输出。此前独立 GStreamer 1.26.1 单线程实测证据见 `build/color-speed/hw6p1.txt`。
 
+复用时包含 `gpu.h`，编译 `gpu.c` 时加入 `-Ibuild/color-vulkan` 以读取生成的 `shader.h`，并链接 `-lvulkan`。`stratos_gpu_convert` 接受独立的 Y、UV 和 BGRA 指针及字节 stride，支持各平面的行填充。基准专用宏 `STRATOS_GPU_BENCH` 启用分段计时和 GPU 时间戳。
+
+转换提交后用 10 秒超时等待 fence。释放时若仍有未确认完成的提交，会以 1 秒超时再次等待。如果仍无法确认提交已完成或设备已丢失，Vulkan 对象和映射保留至进程退出，该模块会拒绝创建后续上下文。
+
 从已获授权的空闲设备私有目录运行。示例为 3 帧预热后计时 10 帧。
 
 ```sh
