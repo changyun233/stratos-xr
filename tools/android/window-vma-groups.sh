@@ -19,6 +19,9 @@ groups() {
         if (inode == "0" && dev ~ /^0+:0+$/ &&
             (name == "" || name ~ /^\[(anon:|anon_|heap\])/ || name ~ /^\[stack(:[0-9]+)?\]$/)) {
             if (name == "[anon:FEXMemJIT]") return "fex_jit_named"
+            if (name == "[anon:FEXMem_OpDispatcher]") return "fex_ir_scratch_named"
+            if (name == "[anon:FEXMem_Frontend]") return "fex_decode_scratch_named"
+            if (name == "[anon:FEXMem_CPUBackend]") return "fex_asm_scratch_named"
             if (name ~ /^\[anon:FEXMem_(BlockLinks|Lookup|Lookup_L1)\]$/) return "fex_lookup_named"
             return "anon"
         }
@@ -31,7 +34,7 @@ groups() {
         return "file_other"
     }
     function bucket(sz,    i) {
-        if (sz == 4 || sz == 16380 || sz == 16384 || sz == 32764 || sz == 32768 ||
+        if (sz == 4 || sz == 8192 || sz == 16380 || sz == 16384 || sz == 32764 || sz == 32768 ||
             sz == 65532 || sz == 65536 || sz == 131068 || sz == 131072 || sz == 278528) return sz
         if (sz < 1024) return "lt1024"
         if (sz < 4096) return "1024-4095"
@@ -58,7 +61,7 @@ groups() {
             return
         }
         if (start == end || size < 1) { bad = 1; return }
-        anon = (kind == "anon" || kind == "fex_jit_named" || kind == "fex_lookup_named")
+        anon = (kind == "anon" || kind ~ /^fex_(jit|lookup|ir_scratch|decode_scratch|asm_scratch)_named$/)
         guard = anon && perms == "---p" && size == 4 && ("Rss:" in metric) && metric["Rss:"] == 0
         key = kind SUBSEP perms SUBSEP (anon ? bucket(size) : "all")
         if (previous_end == start) {

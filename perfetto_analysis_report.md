@@ -1234,3 +1234,16 @@ adb shell -T run-as com.winlator.cmod sh -s 13740 3681970 <tools/android/window-
 awk '$3!="total" && $1!="role" {k=$1" "$3" "$4; a[k]+=$11; b[k]+=$12}
     END {for(k in a) if(a[k]+b[k]>48000) print k,a[k],b[k]}' build/full/hw32-mount-groups.tsv
 ```
+
+07:39:54 硬解证据为 9431 帧。第三组 7.1719 秒，第四组 262.2850 秒，约于年龄 106 / 367 秒首见完成。07:40:28 截图为 SimObjects 37%，07:41:17 世界数据 59%。07:41:30–37 复测 VMA，新增对精确 8192 KiB 及三个命名 FEX 工作区的分类。未见可归因的命名工作区。游戏 54 个精确 8192 KiB 私有读写匿名区合计 PSS / SwapPss 为 8824 / 13228 KiB。游戏所有匿名私有读写页 SwapPss 升至 1850952 KiB，增加 748948 KiB，六个辅助进程同类页只增加 4264 KiB。快照不是原子测量，匿名段不能直接归因到任何一个 DLL。
+
+07:42:57 PICO 系统前台恢复一次，07:43:08 重回 foreground。07:43:13.978 以 LOW_MEMORY 退出，系统日志为 critical pressure，oom_score_adj 102。完整游戏进程到退出约 546 秒，未观察到主菜单。BOOTTIME 37186.87–37363.94 秒，去除 37238.22–37242.61 的监控中断后累计换入 / 换出 992749 / 2422257 页，最低可用约 385 MiB，GfxTotal 峰 3972 MiB。只读启动监视器另外在年龄 296–309、478 至重连间有缺段。退出后队列文件可读 16249 个帧标记，其中 16191 个提交覆盖完整，所有批次共跳过 488 个，缺少读回 0 个。最后可读帧号 16250，未作为任何目标场景。
+
+```sh
+adb shell -T run-as com.winlator.cmod sh -s 13740 3681970 <tools/android/window-vma-groups.sh >build/full/hw32-world-groups.tsv
+python3 -B scripts/window_gpu_queue.py build/full/hw32final-gpu-queue.csv
+awk 'NR>1 && $1>=37186.7 && $1<=37363.94 {if(!m){m=$2; a=$11; b=$12}
+    if(prev&&$1-prev>2.5){skipi+=$11-i;skipo+=$12-o}prev=$1
+    if($2<m)m=$2; if($6>g)g=$6; i=$11; o=$12}
+    END{print i-a-skipi, o-b-skipo, m/1024, g/1024}' build/full/hw32-pressure.log
+```
