@@ -115,6 +115,27 @@ Winlator 的 `XrFpsOverlay` 统计前台 X11 窗口重绘，超过两秒没有�
 
 如果系统键盘已弹出，但游戏接收不到输入，执行 `./scripts/live-probe.sh window` 查看来宾窗口。若返回 `desktop=shell` 和 `inputDesktop=default`，可执行 `./scripts/live-probe.sh focus`。此工具由 `./scripts/build-probe.sh` 构建，仅在找到可响应的 MSFS 窗口时切换 Wine 桌面并恢复窗口焦点，不发送按键。复查应显示 `inputDesktop=shell`。这个检查只能验证输入目标，不能判断游戏是否加载完成。
 
+### 无线 ADB 和空间截图
+
+主机用 [PICO CLI](https://developer.picoxr.com/document/pico-cli/quickstart-common/) 1.0.0，已在 Linux x86_64 上验证。可安装到用户目录 `npm install --global --prefix "$HOME/.local" @picoxr/pico-cli@1.0.0`。USB 与无线同时连接时，以下命令用 `ANDROID_SERIAL` 明确指定无线目标。仅在可信局域网调试。
+
+```bash
+# 先用 USB 序列号查头显当前地址，替换下文的 <headset-ip>。
+adb -s "$serial" shell ip -4 addr show wlan0
+adb -s "$serial" tcpip 5555
+export ANDROID_SERIAL='<headset-ip>:5555'
+adb connect "$ANDROID_SERIAL"
+adb -s "$ANDROID_SERIAL" shell getprop ro.product.model
+
+# 空间截图可能包含周围环境。仅在需要时采集，保存在被 Git 忽略的目录。
+umask 077
+mkdir -p build/pico-tools
+pico-cli capture screenshot --spatial --device "$ANDROID_SERIAL" --size 1920x1080 \
+    --out "build/pico-tools/view-$(date +%s).png"
+```
+
+本机在 PICO OS 6.3.3 上调用 Android `screencap` 失败，指定 Winlator 的 `--layer-id` 返回 -1010。使用[官方空间截图命令](https://developer.picoxr.com/document/pico-cli/command-reference/)后能直接看到游戏内的 Continue / Safe Mode 提示。测试结束且已接回 USB 时，`adb -s "$ANDROID_SERIAL" usb` 可以将 adbd 切回 USB 模式。
+
 ### 游戏代码缓存试验
 
 在已按本文配置好的轻量容器中，使用更新的 APK 和 FEX 2610 执行以下命令。此选项只改变转译缓存，不改变该容器的 Xbox 登录支持。
