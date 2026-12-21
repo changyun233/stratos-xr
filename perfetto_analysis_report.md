@@ -151,3 +151,9 @@ trace_processor query build/xr/msfs-flat.pftrace -f tools/xr/pressure.sql
 | mount-warm.pftrace | 22:10:49 | 71 / 90 |
 
 两次挂载采样中均可见 ConstrainedRAPass、CompileCode 和 GenerateIR。22:11:10 采集的 warm-pressure.pftrace 经 [pressure.sql](tools/xr/pressure.sql) 查询，5.790 秒内系统换入 37174 页，换出 138151 页。5.962 秒调度窗口内 kswapd0 运行 1.670 秒，主线程运行 2.174 秒，可运行但等待调度约 2.764 秒。渲染线程运行 3.613 秒。该采样期间主线程只在 CPU 0–3 上运行。稍后读到进程可用范围在 foreground 的 0–3 和 top-app 的 0–5 间切换。未改系统调度或内存策略。
+
+### 启动诊断补充
+
+22:16 临时在测试快捷方式中使用 `TU_DEBUG=noconform,sysmem`，只切换 Turnip 渲染模式。第一次 Steam 已自动登录但没有创建游戏。客户端正常退出后，将网页的 Cache、GPUCache 和 Code Cache 移到同一容器的私有备份目录，保留账户数据。22:19:51 创建游戏进程。已通过进程环境确认 sysmem 生效，未更改系统驱动。
+
+22:22:49 Android 的焦点在 XServerDisplayActivity 上，Wine 输入桌面却为 Default，AceApp 在 shell。22:23:19 用 `scripts/live-probe.sh focus` 恢复并复查。该独立探针的导入表包含 SwitchDesktop 和 SetForegroundWindow，不包含 SendInput。22:24:15 SurfaceFlinger 列出最近 127 次提交，跨度 2.833 秒。这是窗口提交频率，不能证明画面内容或实际游戏帧率。截至 22:27:03 同一进程只完成两组 VFS 命令，游戏报告仍为 BOOT_INIT，未发现本轮 VKD3D 设备丢失。此结果不计入大型挂载或菜单耗时。sysmem 没有作为默认设置提交。

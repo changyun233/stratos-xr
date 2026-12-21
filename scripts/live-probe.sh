@@ -4,12 +4,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 case "${1:-window}" in
     window) exe=StratosWindow.exe; report=window.txt ;;
+    focus) exe=StratosFocus.exe; report=window.txt ;;
     toggle-vr) exe=StratosToggleVR.exe; report=window.txt ;;
     mirror-small) exe=StratosMirror.exe; report=mirror.txt ;;
     mirror-restore) exe=StratosRestore.exe; report=mirror.txt ;;
     sm67) exe=StratosSM67.exe; report=sm67.txt ;;
     progress) exe= ;;
-    *) echo 'Usage: scripts/live-probe.sh [window|sm67|progress|toggle-vr|mirror-small|mirror-restore] [SERIAL]' >&2; exit 2 ;;
+    *) echo 'Usage: scripts/live-probe.sh [window|focus|sm67|progress|toggle-vr|mirror-small|mirror-restore] [SERIAL]' >&2; exit 2 ;;
 esac
 serial=${2:-$(adb get-serialno)}
 device=(adb -s "$serial")
@@ -130,6 +131,7 @@ env LD_LIBRARY_PATH="$dir/usr/lib:/system/lib64" \
     VKD3D_SHADER_MODEL=6_7 VKD3D_DEBUG=info TU_DEBUG=noconform \
     "$proton/bin/wine" "C:\\stratos-xr\\$2" >"$base/$3.log" 2>&1 || result=$?
 cat "$base/$3"
+if test "$2" = StratosFocus.exe; then grep -qx gameFocused=yes "$base/$3" || exit 1; fi
 if test "$2" = StratosToggleVR.exe; then grep -q '^Ctrl+Tab sent' "$base/$3" || exit 1; fi
 test -s "$base/$3"
 exit "$result"

@@ -1,11 +1,11 @@
-// Read-only unless built with STRATOS_VR_TOGGLE. Never read login fields.
+// Read-only by default. Focus mode cannot send keystrokes. Never read login fields.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <tlhelp32.h>
 #include <shlwapi.h>
 
-#ifdef STRATOS_VR_TOGGLE
-static BOOL toggled;
+#if defined(STRATOS_VR_TOGGLE) || defined(STRATOS_FOCUS)
+static BOOL handled;
 static BOOL defaultInput;
 static HDESK gameDesktop;
 #endif
@@ -56,8 +56,8 @@ static BOOL CALLBACK inspect(HWND hwnd, LPARAM unused)
                   responded ? "responded" : "no_reply", GetTickCount() - start,
                   error, IsIconic(hwnd));
         line(buf);
-#ifdef STRATOS_VR_TOGGLE
-        if (!toggled && responded && IsWindowEnabled(hwnd) && !IsIconic(hwnd)) {
+#if defined(STRATOS_VR_TOGGLE) || defined(STRATOS_FOCUS)
+        if (!handled && responded && IsWindowEnabled(hwnd) && !IsIconic(hwnd)) {
             // Wine may leave keyboard focus on Default after a cold start.
             // Only activate this prefix's named desktop containing AceApp.
             if (defaultInput && gameDesktop) {
@@ -72,12 +72,16 @@ static BOOL CALLBACK inspect(HWND hwnd, LPARAM unused)
                 for (int i = 0; i < 20 && hwnd != GetForegroundWindow(); ++i) Sleep(50);
             }
             if (hwnd == GetForegroundWindow() && IsWindowEnabled(hwnd) && !IsIconic(hwnd)) {
+#ifdef STRATOS_FOCUS
+                handled = TRUE;
+                line("gameFocused=yes\n");
+#else
                 INPUT keys[4] = {0};
                 for (int i = 0; i < 4; ++i) keys[i].type = INPUT_KEYBOARD;
                 keys[0].ki.wVk = keys[3].ki.wVk = VK_CONTROL;
                 keys[1].ki.wVk = keys[2].ki.wVk = VK_TAB;
                 keys[2].ki.dwFlags = keys[3].ki.dwFlags = KEYEVENTF_KEYUP;
-                toggled = TRUE;
+                handled = TRUE;
                 // A busy game can poll key state only once per long frame.
                 UINT down = SendInput(2, keys, sizeof(INPUT));
                 if (down) Sleep(180);
@@ -90,6 +94,7 @@ static BOOL CALLBACK inspect(HWND hwnd, LPARAM unused)
                     wsprintfA(buf, "keyEvents=%u error=%lu\n", down + up, err);
                     line(buf);
                 }
+#endif
             }
         }
 #endif
@@ -110,7 +115,7 @@ void mainCRTStartup(void)
                          NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (report == INVALID_HANDLE_VALUE) ExitProcess(1);
     DWORD access = DESKTOP_READOBJECTS | DESKTOP_ENUMERATE | DESKTOP_CREATEWINDOW | DESKTOP_WRITEOBJECTS;
-#ifdef STRATOS_VR_TOGGLE
+#if defined(STRATOS_VR_TOGGLE) || defined(STRATOS_FOCUS)
     access |= DESKTOP_SWITCHDESKTOP;
 #endif
     HDESK desktop = OpenDesktopW(L"shell", 0, FALSE, access);
@@ -124,7 +129,7 @@ void mainCRTStartup(void)
         else line("inputDesktop=other\n");
     }
     if (input) CloseDesktop(input);
-#ifdef STRATOS_VR_TOGGLE
+#if defined(STRATOS_VR_TOGGLE) || defined(STRATOS_FOCUS)
     if (!desktop || GetThreadDesktop(GetCurrentThreadId()) != desktop) ExitProcess(3);
     if (lstrcmpiW(inputName, L"shell") && lstrcmpiW(inputName, L"Default")) ExitProcess(4);
     gameDesktop = desktop;

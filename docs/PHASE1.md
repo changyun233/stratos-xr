@@ -113,6 +113,8 @@ Winlator 的 `XrFpsOverlay` 统计前台 X11 窗口重绘，超过两秒没有�
 2. 从 Winlator 菜单选择「PICO 键盘」也能打开系统输入法。输入只转成来宾键盘事件，支持的字符取决于 Android 虚拟键盘映射。
 3. 在真机上，系统窗口大小为 1920×1080，游戏窗口为 1280×720。用户确认可移动、可见系统环境和按钮。测试点击按钮后，`dumpsys input_method` 显示 `PicoIME` 和 `mInputShown=true`，收起后为 false。此轮 Steam 自动登录，没有再次输入微软凭据。
 
+如果系统键盘已弹出，但游戏接收不到输入，执行 `./scripts/live-probe.sh window` 查看来宾窗口。若返回 `desktop=shell` 和 `inputDesktop=default`，可执行 `./scripts/live-probe.sh focus`。此工具由 `./scripts/build-probe.sh` 构建，仅在找到可响应的 MSFS 窗口时切换 Wine 桌面并恢复窗口焦点，不发送按键。复查应显示 `inputDesktop=shell`。这个检查只能验证输入目标，不能判断游戏是否加载完成。
+
 ### 游戏代码缓存试验
 
 在已按本文配置好的轻量容器中，使用更新的 APK 和 FEX 2610 执行以下命令。此选项只改变转译缓存，不改变该容器的 Xbox 登录支持。
