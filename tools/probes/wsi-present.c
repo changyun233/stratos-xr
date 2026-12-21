@@ -216,16 +216,27 @@ int main(int argc, char **argv)
 {
     struct probe p = {.count=3,.sync=0};
     UINT seconds = 12;
+    BOOL shell = FALSE;
     for (int i=1;i<argc;i+=2) {
         if (i+1 < argc) {
             if (!strcmp(argv[i],"--sync") && parse_value(argv[i+1],0,1,&p.sync)) continue;
             if (!strcmp(argv[i],"--seconds") && parse_value(argv[i+1],3,120,&seconds)) continue;
             if (!strcmp(argv[i],"--buffers") && parse_value(argv[i+1],2,4,&p.count)) continue;
+            if (!strcmp(argv[i],"--desktop") && !strcmp(argv[i+1],"shell")) { shell = TRUE; continue; }
         }
-        fputs("Usage: StratosWsiProbe.exe [--sync 0|1] [--seconds 3..120] [--buffers 2..4]\n",stderr);
+        fputs("Usage: StratosWsiProbe.exe [--sync 0|1] [--seconds 3..120] [--buffers 2..4] [--desktop shell]\n",stderr);
         return 2;
     }
     setvbuf(stdout,NULL,_IONBF,0);
+    /* Wine clients launched outside Winlator may inherit an empty desktop. */
+    if (shell) {
+        HDESK desk = OpenDesktopW(L"shell",0,FALSE,DESKTOP_READOBJECTS | DESKTOP_ENUMERATE |
+                                  DESKTOP_WRITEOBJECTS | DESKTOP_CREATEWINDOW);
+        if (!desk || !SetThreadDesktop(desk)) {
+            fprintf(stderr,"wsi-probe shell unavailable error=%lu\n",(unsigned long)GetLastError());
+            return 1;
+        }
+    }
     if (!QueryPerformanceFrequency(&p.frequency) || p.frequency.QuadPart <= 0) return 1;
     printf("wsi-probe pid=%lu size=%ux%u sync=%u dxgi_buffers=%u warmup_s=2 sample_s=%u\n",
            (unsigned long)GetCurrentProcessId(),WIDTH,HEIGHT,p.sync,p.count,seconds);

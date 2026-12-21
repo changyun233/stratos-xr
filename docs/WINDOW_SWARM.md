@@ -96,3 +96,15 @@ python3 -B scripts/window_1080.py launch --wsi
 同一计时 DLL 可单独试验 Winlator 的 Normal 同步策略。安装继续用 `install --wsi`，只在启动命令后追加 `--sync-normal`。该选项要求容器原本为 Turnip 且 frameSync=Never，复制现有图形驱动配置，仅在该轮生成的硬解快捷方式中切换 frameSync。缺失字段、重复选项或已有同名覆盖时拒绝启动。下一次省略选项即可继续使用原策略。验证时检查实际进程中的 WRAPPER_DISABLE_PRESENT_WAIT、MESA_VK_WSI_PRESENT_MODE 和设备创建日志，确认扩展确实可用。
 
 使用 `python3 -B scripts/window_wsi.py "$wsi_csv" "$start_ns" "$end_ns"` 汇总完整落入取样区间的记录。起止值用同一交换链的 Wine QPC 纳秒。各线程分开统计，跨界和关闭时写出的 partial 行不计入均值。用 [D3D12 清屏探针](../tools/probes/wsi-present.md) 单独核对图像回收与同步路径，不能代替真实游戏测量。
+
+## 窗口加载期间的内存压力
+
+可在游戏进程创建后另开终端记录系统计数。每次使用独立日志，并与同轮启动记录配对。采样器在进程退出时结束。设备或连接中断时保留已写出的数据。
+
+```sh
+adb shell -T sh -s "$android_pid" < tools/android/watch-window-pressure.sh > build/benchmarks/pressure-1.log
+python3 -B scripts/window_pressure.py build/benchmarks/pressure-1.log \
+  --boot-record build/benchmarks/pico-1.json --start 165 --end 280
+```
+
+时间默认用启动记录中的进程年龄，单位为秒。若只提供压力日志，用设备启动以来的秒数。可用 `--watch` 加入同轮 watch-boot.sh 的进程内存上下文，该日志只粗略对时。不把其他进程的内存计入游戏。系统计数覆盖整台设备，包括图形服务和其他应用。保留原始计数单位，内存读数用 KiB，不能将不同计数相加当作本次游戏独占的回收量。输出单列缺失、计数重置、超过 2.5 秒的采样间隙和不完整末行。观察到采样低谷不能证明发生杀进程，需结合 lmkd 事件核对。

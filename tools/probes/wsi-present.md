@@ -29,3 +29,5 @@ python3 scripts/check-wsi-probe.py never.log "$PRESENT_CSV"
 将 PRESENT_CSV 设为本轮实际的 window-present 文件名。匹配的 window-wsi 文件需在同目录。比较 queue 的 early_acquire、late_acquire、queue_present，app 的 request_done、latency_handle、done_timeouts，waiter 的 wait_present、wait_blit，以及对应角色的 limit_sleep/spin。各线程的时间允许重叠。再对照 allocator_wait_ns 排除探针复用分配器的等待。角色中的模式桶是 vkd3d 所选模式，下层 Mesa 仍可能覆盖。功能位或设备初始化日志才可确认 presentWait 实际启用。
 
 这个探针测轻载清屏的呈现链，未模拟游戏逐帧 CPU 工作、复杂 GPU 渲染或游戏特有的 DXGI flags。图像尺寸、像素格式、窗口焦点、Winlator flip/copy、外部限帧或热状态的差异均可改变结果。成功提交计数不能证明每帧都被物理面板显示。主机离线检查只验证格式、统计和拒绝不完整记录；PICO 的真实等待分解需要实际运行。
+
+若从应用外部启动独立 Wine 进程，使用 `--desktop shell` 加入该前缀已有的 Winlator 窗口桌面。外部启动的探针不继承按游戏名设置的 Wine 库加载顺序。在已安装独立图形栈的调试前缀里，只给探针命令添加 `WINEDLLOVERRIDES='dxgi,d3d12,d3d12core=n,b'`。核对实际加载的三个 native 模块和驱动路径。已有 Winlator 会话提供的 ADRENOTOOLS_HOOKS_PATH、ADRENOTOOLS_DRIVER_PATH、ADRENOTOOLS_DRIVER_NAME、VK_ICD_FILENAMES、DXVK_CONFIG 需要保留。勿复制包含账号信息的完整环境。与本轮游戏对照时使用 `--buffers 2`。

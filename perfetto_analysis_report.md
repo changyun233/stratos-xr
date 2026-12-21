@@ -434,3 +434,57 @@ python3 -B scripts/window_fps.py suite \
 02:52:32 的 `build/window/hw5-mount.pftrace` 复用 pressure.sql、decoder.sql 及按线程名聚合的调度查询。有效调度跨度 5417.8 毫秒，渲染线程运行 3830.8 毫秒，主线程运行 2988.3 毫秒、等待调度 1295.2 毫秒。七个 pool 线程累计约 4.96 个 CPU 秒。与视频转换的关联仍待验证。全机换入 3160 页，换出 0 页，应用 GPU 活跃 0.912 秒，GPU 记录覆盖 5.568 秒。
 
 02:53:33 拉取的 WSI 完整行中，启动视频请求 4424 至 5478 共 1055 个，SyncInterval 为 0，vkd3d 选择 immediate。应用从提交到等待完成平均 2.5141 毫秒，队列提前获取图像平均每请求 0.0303 毫秒，queue_present 1.1471 毫秒，限速睡眠与自旋分别 0.2942 和 0.2053 毫秒，无超时。底层仍有 Mesa mailbox 覆盖。不同阶段的等待单独核对。
+
+02:56:37 完成第四组挂载，耗时 329.3610 秒，较 264.2258 秒的上一轮多 65.1352 秒。两组之间主线程增加 193.746 个 CPU 秒，等待调度 83.614 秒。硬件日志显示 7457 帧 EOS 后重开 3840×2160 的同一厂商解码器，最后一条定期记录为下一轮第 7005 帧。02:58:57 的窗口显示 68% Loading world data。终止前最后 11 秒内，游戏匿名常驻增加 454 MiB，Steam 和网页进程合计仅增加 6 MiB。最后存活样本可用 483 MiB，SwapFree 11765 MiB。02:58:58.722 系统 lowmemorykiller 明确因直接回收和 47% thrashing 终止 com.winlator.cmod。03:00 前复查到同次 vkd3d 的 pending command list 日志，无法推定它导致了系统回收。未证明视频循环或 WSI 计时引发了这次内存峰值。此轮启动未完成。
+
+### 独立 1080p 交换链对照
+
+在专用 Wine 会话中运行[清屏探针](tools/probes/wsi-present.md)。应用共用同一 1920×1080 普通窗口环境，每组单独创建 Wine 进程、DXGI 设备、2 个后缓冲、3 张 Vulkan 图像，统一 mailbox 覆盖和 72 FPS 限制。2 秒预热，12 秒稳态。设备运行前校准了 Wine 桌面、AdrenoTools 的驱动路径及每进程的 DXVK 和 vkd3d 原生库选择。先前误用了 builtin DXGI 的运行在创建工厂时即失败，不参与对照。
+
+| SyncInterval | wrapper 模式 | 平均 FPS | 慢 25% FPS | 队列回调 ms/请求 | 应用等待位置及 ms/请求 |
+| --- | --- | ---: | ---: | ---: | --- |
+| 0 | Never | 72.009 | 68.099 | 13.422 | request_done 13.473 |
+| 0 | Normal | 72.007 | 68.317 | 1.554 | latency_handle 13.455 |
+| 1 | Never | 72.006 | 68.012 | 13.365 | request_done 13.426 |
+| 1 | Normal | 72.005 | 68.226 | 1.581 | latency_handle 13.487 |
+
+四次各有 865 个成功稳态请求，稳态分配器等待次数均为零。Normal 的两轮日志都确认启用 KHR_present_wait，SyncInterval 0 时 waiter 仍走 wait_blit，SyncInterval 1 时使用 wait_present。队列更早返回，限速工作转移到 waiter，实际吞吐不变。仅验证呈现链路，不用于游戏验收。可在本机对 build/wsi-probe 下的 s0-m1-run5、s0-m0-run1、s1-m1-run1、s1-m0-run1 分别运行检查器复核。
+
+```bash
+python3 scripts/window_trace.py --pid 20542 --render-tid 21292 --uid 10179 --other-uid 1000 \
+  --refresh-hz 60 build/full/hw3map-extended.csv build/window/{hw3-menu,hw3-map,hw3-map-active}.pftrace
+```
+
+以上命令使用 [GPU 周期](tools/xr/window_gpu_periods.sql)与[线程状态](tools/xr/window_thread_states.sql)查询重现前述地图和菜单诊断。使用现代 trace_processor 时显式要求 CSV 输出，避免代理模式默认返回 Markdown 并截断数据。
+
+### 真实 4K 硬解后的 CPU 色彩转换
+
+03:04:26 创建进程 31430，本轮使用独立的 Normal 帧同步快捷方式，附带只记录格式的硬解探针。加载的 DLL 确认 KHR_present_wait 启用，仍为 2 个来宾缓冲和 3 张 Vulkan 图像。03:06:30 看到上次异常退出提示，核对 Continue 高亮后于 03:06:50 正常继续，认证 22/22，第三组挂载 6.1658 秒。此次启动包含异常提示等待，另列。硬解插件报告 3840×2160 的 NV12，采样时第一和第二级各 119 条同尺寸 NV12 透传记录。首级色彩标识记为 unset，不能仅按此标识推断完整转换的矩阵。
+
+03:07:04 对同一游戏进程采集五秒 99 Hz 的 linux.perf。按当次 /proc 线程名核对，pool-0 至 pool-6 为线程 32742 至 32748。样本 353 个，其中 348 个落在 libgstvideo，4 个在 libc，1 个在 libglib。只分析与设备哈希匹配的开源 libgstvideo，SHA-256 为 `f533625da2962f8231248b4da15ba70fb6274de45d6d79053456119a4036a239`。这说明后续存在实际 CPU 颜色处理，不能由透传节点推断全链路无转换，也未由这些叶样本确定是哪个媒体转换实例发起的工作。
+
+| 开源视频函数 | 叶样本数 |
+| --- | ---: |
+| video_orc_convert_AYUV_ARGB | 162 |
+| video_chroma_up_h2_cs_u8 | 76 |
+| video_orc_chroma_up_v2_u8 | 64 |
+| video_orc_unpack_NV12 | 29 |
+| video_orc_pack_BGRA | 12 |
+| 其余 | 5 |
+
+本轮在库符号表下聚合地址，查询仅选上述七个线程的开源库帧。
+
+```sql
+SELECT printf('0x%x', f.rel_pc) addr
+FROM perf_sample s JOIN thread t USING(utid)
+JOIN stack_profile_callsite c ON c.id=s.callsite_id
+JOIN stack_profile_frame f ON f.id=c.frame_id
+JOIN stack_profile_mapping m ON m.id=f.mapping
+WHERE m.name GLOB '*libgstvideo-1.0.so.0.2601.0' AND t.tid BETWEEN 32742 AND 32748;
+```
+
+```sh
+trace_processor query --format csv build/window/hw6-pools.pftrace -f build/window/hw6-colors.sql |
+  tail -n+2 | tr -d '"' | addr2line -fe build/gst-stratos/sysroot/usr/lib/libgstvideo-1.0.so.0.2601.0 |
+  awk 'NR%2' | sort | uniq -c | sort -nr
+```
