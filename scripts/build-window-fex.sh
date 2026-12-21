@@ -3,10 +3,16 @@
 set -euo pipefail
 cd "$(dirname "$0")/../build/fibers"
 src=$(readlink -f current/fex-src)
+flags=()
 case ${1:-reuse} in
     reuse) patch=window-debug-buffer.patch; link=window-current ;;
     view) patch=arm64ec-foz-view.patch; link=view-current ;;
-    *) echo 'Usage: scripts/build-window-fex.sh [reuse|view]' >&2; exit 2 ;;
+    view-tuned)
+        patch=arm64ec-foz-view.patch; link=view-tuned-current
+        # Schedule the emulator for Oryon. Do not change the target ISA.
+        flags=(-DCMAKE_C_FLAGS=-mtune=oryon-1 -DCMAKE_CXX_FLAGS=-mtune=oryon-1)
+        ;;
+    *) echo 'Usage: scripts/build-window-fex.sh [reuse|view|view-tuned]' >&2; exit 2 ;;
 esac
 patch=$PWD/../../patches/fex/$patch
 if [[ ! -f "$src/Source/Windows/ARM64EC/Module.cpp" ]] ||
@@ -22,6 +28,10 @@ git -C "$out/fex-src" apply "$patch"
 cd "$out"
 cmake -G Ninja -S fex-src -B fexbuild -DCMAKE_TOOLCHAIN_FILE="$out/fex-src/Data/CMake/toolchain_mingw.cmake" \
     -DMINGW_TRIPLE=arm64ec-w64-mingw32 -DCMAKE_BUILD_TYPE=Release -DENABLE_LTO=False -DBUILD_TESTING=OFF \
-    -DENABLE_ASSERTIONS=OFF -DBUILD_FEXCONFIG=OFF -DTUNE_CPU=generic -DTUNE_ARCH=generic
+    -DENABLE_ASSERTIONS=OFF -DBUILD_FEXCONFIG=OFF -DTUNE_CPU=generic -DTUNE_ARCH=generic "${flags[@]}"
 ninja -j"${JOBS:-8}" -C fexbuild arm64ecfex
+if [[ $link == view-tuned-current ]]; then
+    grep -q -- '-mtune=oryon-1' fexbuild/build.ninja
+fi
+printf 'Wine builtin DLL\0' | cmp -n 17 -i 0:64 - fexbuild/Bin/libarm64ecfex.dll
 ln -sfnT "${out##*/}" "../$link"

@@ -48,6 +48,27 @@ class WindowFexTest(unittest.TestCase):
                 fex.runtime(action)
             self.assertEqual(self.target.read_bytes(), b"changed")
 
+    def test_tuned_probe_keeps_view_and_original_separate(self):
+        view = self.binary[:81] + b"SetSnapshotMapper"
+        tuned = view + b"Tuned"
+        for name, data in (("view-current", view), ("view-tuned-current", tuned)):
+            lib = self.root / "build/fibers" / name / fex.BINARY
+            lib.parent.mkdir(parents=True)
+            lib.write_bytes(data)
+        fex.runtime("install-view")
+        with self.assertRaises(subprocess.CalledProcessError):
+            fex.runtime("install-tuned")
+        self.assertEqual(self.target.read_bytes(), view)
+        fex.runtime("restore")
+        fex.runtime("install-tuned")
+        self.assertEqual(self.target.read_bytes(), tuned)
+        with self.assertRaises(subprocess.CalledProcessError):
+            fex.check_build("view")
+        fex.runtime("restore")
+        self.assertEqual(self.target.read_bytes(), b"test")
+        fex.runtime("install-view")
+        fex.check_build("view")
+
     def test_profile(self):
         self.assertEqual(fex.variant(self.desktop), self.desktop.replace(b"fex-window", b"fex-reuse"))
         for marker in (b"stratosWindow=1", b"mapMergeShim=1", b"libstratos_pages.so", b"fex-window"):

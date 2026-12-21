@@ -71,3 +71,9 @@ python3 -B scripts/boot_compare.py build/benchmarks/host-1.json build/benchmarks
 ```
 
 只有头显总用时上界不超过主机总用时下界的两倍才通过。两个区间跨过阈值或缺少就绪证据时，结果为 `unverified`。扣除人工等待的比值只用于诊断。详见[设备记录](../perfetto_analysis_report.md#原生-1080p-普通窗口)和[解码开销对照](WINDOW_MEDIA.md)。
+
+## FEX 调度候选
+
+`scripts/build-window-fex.sh view-tuned` 从同一份只读缓存映射补丁构建独立 DLL。与 `view` 一样用 Release、通用 ISA 和默认的非 LTO 链接。仅在编译模拟器 C/C++ 时加 `-mtune=oryon-1`，不指定新的指令集。用 LLVM-MinGW 23.1.2 编译后两个文件均包含 Wine 标记，25 个导出名和序号相同。测试过的 ARM64EC ThinLTO 构建在链接时缺少带前缀的 EC 符号，未部署。
+
+仅在已退出游戏、Steam 和 Wine 的独立调试容器中，先用 `scripts/window_fex.py restore` 恢复有校验记录的原始 DLL，再用 `scripts/window_fex.py install-tuned` 选择候选。单独运行[整数栅格化探针](../tools/probes/geometry-probe.md)，然后退出探针会话，执行 `restore` 和 `install-view` 回到正式测量版。调试容器的游戏启动器仍要求完全匹配已验证的 view 文件。微基准不能代替真实游戏帧率和启动记录。

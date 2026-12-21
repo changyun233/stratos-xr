@@ -62,8 +62,11 @@ mv -f "$tmp" "$t"
 """)
         return
     baseline = sha((ROOT / "build/fibers/current" / BINARY).read_bytes())
-    view = action == "install-view"
-    build = BUILDS["view" if view else "reuse"]
+    view = action in ("install-view", "install-tuned")
+    # The tuned binary is for isolated probes. Normal shortcuts still require
+    # the exact view or reuse build until the comparison is complete.
+    build = {"install-view": BUILDS["view"], "install-tuned": "view-tuned-current",
+             "install": BUILDS["reuse"]}[action]
     new = (ROOT / "build/fibers" / build / BINARY).read_bytes()
     marker = b"SetSnapshotMapper" if view else b"FEX_REUSEDEBUGBUFFER\0"
     if sha(new) == baseline or new[64:81] != b"Wine builtin DLL\0" or marker not in new:
@@ -235,7 +238,7 @@ awk '/stratos-xr\\/{directory_name}\\/.*[.]foz/ {{if ($2 !~ /^r--/) exit 1; ++n}
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["install", "install-view", "restore", *BUILDS,
+    parser.add_argument("action", choices=["install", "install-view", "install-tuned", "restore", *BUILDS,
                                           "probe-on", "probe-off", "probe-view", "probe-limit"])
     args = parser.parse_args()
     try:
