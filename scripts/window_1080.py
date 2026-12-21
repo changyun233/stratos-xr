@@ -82,8 +82,17 @@ def environment_keys(fields):
     return keys
 
 
+def check_turnip_options(fields):
+    for field in fields:
+        key, _, value = field.upper().partition(b"=")
+        if key == b"TU_AUTOTUNE_ALGO":
+            raise ValueError("Existing Turnip algorithm override")
+        if key == b"TU_DEBUG" and set(value.split(b",")) - {b"NOCONFORM", b""}:
+            raise ValueError("Conflicting Turnip debug configuration")
+
+
 def shortcut(original, *, wsi=False, pace=False, memory_trace=False, four_images=False,
-             blit_timing=False):
+             blit_timing=False, profiled=False):
     rows = original.splitlines()
     required = {b"screenSize=1280x720", b"stratosWindow=1", b"mapMergeShim=1", b"container_id=4"}
     for item in required:
@@ -108,6 +117,9 @@ def shortcut(original, *, wsi=False, pace=False, memory_trace=False, four_images
         trace += b" VKD3D_WINDOW_PACE=1"
     if four_images:
         trace += b" " + SWAPCHAIN_IMAGES + b"=4"
+    if profiled:
+        check_turnip_options(fields)
+        trace += b" TU_AUTOTUNE_ALGO=profiled"
     if blit_timing:
         if not wsi:
             raise ValueError("Blit timestamps require WSI request tracking")
@@ -299,7 +311,7 @@ def tray_launcher(instance):
     return instance.replace(old, b"StratosTray.exe")
 
 
-def check_container_overrides():
+def check_container_overrides(*, profiled=False):
     def unique_fields(pairs):
         data = dict(pairs)
         if len(data) != len(pairs):
@@ -311,14 +323,20 @@ def check_container_overrides():
     config = json.loads(raw, object_pairs_hook=unique_fields)
     if not isinstance(config, dict) or config.get("id") != 4 or not isinstance(config.get("envVars"), str):
         raise ValueError("Expected the isolated container environment")
-    keys = environment_keys(config["envVars"].encode().split())
+    fields = config["envVars"].encode().split()
+    keys = environment_keys(fields)
     if any(key.startswith(b"VKD3D_WINDOW_") for key in keys):
         raise ValueError("Existing container diagnostic override")
+    if profiled:
+        check_turnip_options(fields)
+        driver = config.get("graphicsDriverConfig")
+        if not isinstance(driver, str) or driver.split(";").count("adrenotoolsTurnip=1") != 1:
+            raise ValueError("Expected the Turnip graphics driver")
 
 
 def launch(*, wsi=False, pace=False, control=False, sync_normal=False, conversion_trace=False,
            conversion_meta=False, memory_trace=False, gpu_color=False, fex_lifetime=False, steam_tray=False,
-           helper_mib=None, four_images=False, blit_timing=False):
+           helper_mib=None, four_images=False, blit_timing=False, profiled=False):
     if __package__:
         from .window_hwvideo import prepare
     else:
@@ -328,8 +346,8 @@ def launch(*, wsi=False, pace=False, control=False, sync_normal=False, conversio
     original = private("cat " + DESKTOP + "StratosView.desktop")
     if base != shortcut(original):
         raise ValueError("Benchmark shortcut changed")
-    if four_images or blit_timing:
-        check_container_overrides()
+    if four_images or blit_timing or profiled:
+        check_container_overrides(profiled=profiled)
     raw = private(f'cat "{CFG}"')
     if profile(raw) != raw:
         raise ValueError("Restore native resolution before starting")
@@ -339,7 +357,7 @@ def launch(*, wsi=False, pace=False, control=False, sync_normal=False, conversio
         private(LOCAL_PREFIX + f'test ! -L {target}; test "$(sha256sum {target} | cut -d" " -f1)" = {expected}')
     # Measurement flags live only in this launch's private hardware profile.
     instance = shortcut(original, wsi=wsi, pace=pace, memory_trace=memory_trace, four_images=four_images,
-                        blit_timing=blit_timing)
+                        blit_timing=blit_timing, profiled=profiled)
     if helper_mib is not None:
         instance = helper_profile(instance, helper_mib)
     if steam_tray:
@@ -423,7 +441,11 @@ if __name__ == "__main__":
                         help="request four vkd3d swapchain images for this launch")
     parser.add_argument("--blit-timing", action="store_true",
                         help="sample GPU timestamps every 31 presents in the private WSI log")
+    parser.add_argument("--turnip-profiled", action="store_true",
+                        help="use the profiled Turnip autotune algorithm for this launch")
     args = parser.parse_args()
+    if args.turnip_profiled and args.action != "launch":
+        parser.error("--turnip-profiled only applies to launch")
     if args.blit_timing and (args.action != "launch" or not args.wsi):
         parser.error("--blit-timing requires launch --wsi")
     if args.four_images and args.action != "launch":
@@ -440,7 +462,7 @@ if __name__ == "__main__":
                    conversion_trace=args.conversion_trace, conversion_meta=args.conversion_meta,
                    memory_trace=args.memory_trace, gpu_color=args.gpu_color, fex_lifetime=args.fex_lifetime,
                    steam_tray=args.steam_tray, helper_mib=args.helper_mib, four_images=args.four_images,
-                   blit_timing=args.blit_timing)
+                   blit_timing=args.blit_timing, profiled=args.turnip_profiled)
         elif args.action == "install":
             install(wsi=args.wsi, pace=args.pace, control=args.control,
                     fex_lifetime=args.fex_lifetime, helper_mib=args.helper_mib)

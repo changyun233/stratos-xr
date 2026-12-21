@@ -298,6 +298,31 @@ class Window1080InstallTest(unittest.TestCase):
             self.assertEqual(prepare.call_count, 1)
         self.assertEqual(self.window_config.read_bytes(), NATIVE)
 
+    def test_profiled_turnip_never_overrides_a_selected_algorithm_or_mode(self):
+        window.install()
+        container = self.root / window.HOME / ".container"
+        settings = (b'{"id":4,"envVars":"TU_DEBUG=noconform",'
+                    b'"graphicsDriverConfig":"version=Turnip;adrenotoolsTurnip=1;frameSync=Never"}')
+        container.write_bytes(settings)
+        with patch("scripts.window_hwvideo.prepare", return_value=("temp", "probe")) as prepare, \
+                patch.object(window, "start_shortcut"):
+            window.launch(profiled=True)
+            self.assertEqual(prepare.call_args.args[0],
+                             NATIVE_DESKTOP.replace(b"PRESENT=1\n", b"PRESENT=1 TU_AUTOTUNE_ALGO=profiled\n"))
+            self.assertEqual(container.read_bytes(), settings)
+            self.assertEqual(self.entry.read_bytes(), NATIVE_DESKTOP)
+            for override in (b"TU_DEBUG=sysmem", b"TU_DEBUG=noconform,gmem", b"tu_autotune_algo=bandwidth"):
+                with self.subTest(override=override):
+                    container.write_bytes(settings.replace(b"TU_DEBUG=noconform", override))
+                    with self.assertRaises(ValueError):
+                        window.launch(profiled=True)
+                    with self.assertRaises(ValueError):
+                        window.shortcut(DESKTOP.replace(b"envVars=", b"envVars=" + override + b" "), profiled=True)
+            container.write_bytes(settings.replace(b"Turnip=1", b"Turnip=0"))
+            with self.assertRaises(ValueError):
+                window.launch(profiled=True)
+            self.assertEqual(prepare.call_count, 1)
+
     def test_four_images_only_changes_the_private_launch_profile(self):
         window.install()
         container = self.root / window.HOME / ".container"

@@ -126,6 +126,8 @@ python3 -B scripts/window_1080.py launch --wsi
 
 ### 图像数量与最终复制
 
+单独的 `launch --turnip-profiled` 在本次临时启动入口设置 `TU_AUTOTUNE_ALGO=profiled`。[Mesa 的 Turnip 文档](https://docs.mesa3d.org/drivers/freedreno.html#autotune)说明该算法依据渲染通道实测时间在 GMEM 和系统内存之间选择，可能加大帧时波动。启用前检查具体驱动支持此选项、没有其他渲染模式覆盖。保留相同分辨率、渲染比例和硬解器，比较 GPU 工作周期和最慢四分之一原生帧。进程中存在该变量不能单独证明算法已参与选择。省略参数即回到原设置。
+
 `launch --four-images` 只给本轮设置 `VKD3D_SWAPCHAIN_IMAGES=4`。从 vkd3d 本轮创建日志确认实际图像数、游戏分辨率和 DXGI BufferCount。切换这个参数时保持上次测量的 VSync 和窗口设置。可能增加显存、在途帧数和输入延迟，即使取图等待变短仍应复测真实帧间隔。
 
 另一次独立诊断可用 `launch --wsi --blit-timing`。保留所用诊断库和其余硬件视频选项，默认关闭此项。每 31 个请求采样一次，在原有图像槽复用点读取 GPU 时间戳，不另等 GPU 完成。需确认本轮日志已截断重建、只有一条受测交换链、相应呈现文件及 WSI 文件的进程号、链号和创建 tick 一致。存在多个来源时停止归因。GPU 日志本身仅包含请求号和时长。以下命令中 `stream` 为已经独立验证的三段编号。仅导出匹配的行。

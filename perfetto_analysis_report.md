@@ -849,3 +849,31 @@ python3 -B scripts/window_budget.py build/full/hw14-{budget,pressure}.log \
 ```
 
 05:04:37 从主菜单请求正常退出，退出码 0，05:05:03 Steam 报告云同步完成。托盘客户端退出码 0，剩余 Wine 服务经核实为空闲后关闭。
+
+### hw15 和 hw16 交换链图像数对照
+
+保持 hw140 的游戏图形选项、分配节流、FEX lifetime、硬件 AVC、GPU 颜色转换、WSI 计时和托盘启动。单独给本次进程设置 `VKD3D_SWAPCHAIN_IMAGES=4`。hw15 约 54 秒退出，Steam 于 05:08:06 报告退出码 −1073741819，旧 vkd3d 日志仍为 120994 字节，系统可用内存约 3.45 GiB。尚未证实进入图形初始化。05:08:08 确认同步完成，客户端正常关闭。
+
+hw16 重试创建 Android PID 21824、Wine PID 1400，进程创建时钟 28161.05 秒。原图形日志截断重建后，两次创建记录均返回 4 张 Vulkan 图像。DXGI 仍为 1920×1080、BufferCount 2。进程中观察到 TU_DEBUG=noconform、MESA_VK_WSI_PRESENT_MODE=mailbox、WRAPPER_DISABLE_PRESENT_WAIT=1、VKD3D_FRAME_RATE=72。后续表内的呈现模式为 vkd3d 请求的模式。05:11:27 时间窗已出现 2% 注册资源包。核验独立硬解注册及插件身份成功，同一游戏进程报告 c2.qti.avc.decoder 输出 724 帧，05:11:43 Adreno 报告已转换至少 1080 帧 3840×2160 NV12 到同尺寸 BGRA。05:14:33 高通解码累计报告 7392 帧。05:14:39 看到 14% 正在激活资源包。
+
+分别在 05:11:14、05:12:00 和 05:13:39 附近开始采集五秒 linux.perf，目标仅为该游戏进程，频率 99 Hz。以本次自编译 ARM64EC 模块节表核对匿名映射的布局。唯一符合代码段大小的映射起点为 0x6ffc411000，长度 0x227000，前方一页为只读，随后只读、数据及 TLS 段边界与本轮 PE 布局吻合。位置和布局只用作本轮近似归因。主线程有效叶样本中位于该范围的数量分别为 4/143、291/383 和 298/380。对应 ConstrainedRAPass::Run 近邻符号为 1、35 和 48 个样本。第一次挂载采样中 gstvideo 库只有整个进程 1406 个样本中的 2 个。单凭编译函数名无法估计磁盘命中率，成功加载缓存也会使用部分相同的调用路径。
+
+```sh
+python3 -B scripts/window_1080.py install --fex-lifetime --pace --wsi
+python3 -B scripts/window_1080.py launch --four-images --steam-tray --fex-lifetime --pace --wsi \
+    --gpu-color --memory-trace --conversion-meta
+sed 's/8385/21824/g' tools/xr/window_media_samples.sql >build/window/hw16-media.sql
+trace_processor query --format csv build/window/hw16-mount.pftrace -f build/window/hw16-media.sql
+python3 -B scripts/fex_samples.py build/fibers/lifetime-current/fexbuild/Bin/libarm64ecfex.dll \
+    21824 0x6ffc411000 build/window/hw16-{auth,mount,middle}.pftrace
+```
+
+第三组耗时 7.4123 秒，第四组 272.2681 秒。观测到两次完成的时刻分别为进程年龄 105 和 374 秒，两次间隔内主线程运行 173.144 秒、就绪等待 54.476 秒。05:12:45 附近，6 个 WebHelper 的 PSS/SwapPss 为 425188/1934576 KiB，05:15:42 附近为 396440/1972128 KiB。监控会话收到终止信号，进程未变，按相同 PID 和启动时钟重连。进程轮询在年龄 422 至 442 秒间有缺口。系统压力采样在 BOOTTIME 28587.01 至 28599.69 秒缺 12.68 秒，不插值。05:17:45 看到 68% Loading world data。此时同口径取样 `hw16-world.pftrace`，主线程 420 个有效叶样本中仅 35 个在前述 FEX 范围，27 个近邻 ExitFunctionEC。不能据此推断匿名代码的来源。
+
+BOOTTIME 28654.67 至 28709.58，系统换入 610093 页、换出 1534708 页，图形内存计数增加 1818772 KiB。可用内存最低样本 222720 KiB，约 217.5 MiB。05:18:58 加载时 PICO 活动一度变为 foreground，受控焦点恢复至 top-app。05:18:59.382 lowmemorykiller 以 critical pressure 终止应用，oom_score_adj 为 0，系统退出记录 LOW_MEMORY。最后预算记录 2506 MiB，估算使用 2164 MiB，不能拿这个差值代表全机可用空间。未测得主菜单、地图或完整启动时长。实验没有证实四图会导致或改善此次压力，下一轮省略该选项。
+
+```sh
+python3 -B scripts/window_startup.py build/pages/hw16.log
+python3 -B scripts/window_budget.py build/full/hw16-{budget,pressure}.log \
+    --boot-record build/full/hw16.json --expect-truncation 120994 479
+```
