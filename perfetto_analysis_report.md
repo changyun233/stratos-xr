@@ -616,3 +616,20 @@ WHERE t.tid=24574 GROUP BY kind ORDER BY hits DESC;
 | 90 | 0.8195 | 7.2783 | 1.8266 | 9.9243 | 2.6545 | 2.5563 | 136360 |
 
 90 帧 NEON 参考耗时 11.3290 ms，CPU 10.9581 ms。GPU 时间戳只能解释一部分提交等待。此对照为独立原始像素运算，未解码视频，未将其计入任何游戏帧率。
+
+### hw10、hw11 的启动和原始视频处理
+
+03:42:25 启动 hw10。Steam 在 03:43:22 记录游戏退出码 0xc0000005，上一轮图形日志的 36031 字节保持不变，未看到本轮媒体日志。无法评估图形分配节流。03:43:24 Steam 完成同步。
+
+03:46:09 同参数重启 hw11，使用 `install --pace` 和 `launch --pace --memory-trace --conversion-meta`。启动 52 秒附近图形日志重建，分配节流初始化标志、1920×1080 交换链和游戏窗口均已核对。03:47:30 窗口认证 3/22。03:47:36 观察到调度组变成 foreground 且游戏大量换出。03:48:08 从系统 Dock 或桌面恢复当前任务后，为 top-app、CPU 0–5。03:48:17 看见异常启动对话框，03:48:33 在核对按钮高亮后选 Continue，认证 22/22。此轮保留实际耗时，但单独归为有异常提示的一轮。
+
+03:50:33 严格注册表及实际插件核验通过，`c2.qti.avc.decoder` 的 185 条记录累计 5559 帧。进程 GStreamer 诊断确认两次 3840×2160 NV12 透传和一处同尺寸 NV12 → BGRA，输入 site 2、color 2,3,5,1，输出 site 0、color 1,1,7,1，config 0、threads 0、cpus 8。协商诊断按元素统计，不能关联不同管线的每一帧。03:50:45 对 PID 8385 以 99 Hz 采样 5 秒，配置同 hw9。仅保留属于该进程的叶帧样本。
+
+```sh
+trace_processor query --format csv build/window/hw11-raw.pftrace -f tools/xr/window_media_samples.sql
+python3 -B scripts/window_startup.py build/pages/hw9.log build/pages/hw11.log
+```
+
+[查询](tools/xr/window_media_samples.sql)返回游戏共 1690 个样本，其中匿名 699、libgstvideo 461（9 个线程）、libc 414、ntdll 63、其余 53。主线程 311 个样本中 297 个为匿名映射。27.28% 为 libgstvideo 整库的样本占比，不能全部归为色彩转换，也不等于可节省的启动时间。hw11 运行原始 GStreamer 色彩转换组件，未装入新 GPU 色彩组件。
+
+03:46:44、03:53:58 通过本 UID 进程的 `/proc/PID/smaps_rollup` 汇总。7 个 Steam 进程的 PSS / SwapPss 由 3242.5 / 0.0 变为 379.7 / 2403.6 MiB，游戏由 446.2 / 0.0 变为 3052.7 / 1505.8 MiB。换出不等于实际回收量。03:54:33 取样 18% Loading packages content。03:55:03 首次观察到第四组完成，耗时 374.4094 秒。第三组至第四组观测点相隔 378 秒，主线程执行 217.880 秒、就绪等待 97.353 秒。03:55:32 分配节流只请求过 1 毫秒等待。此前的挂载变慢不能归为这项等待。
