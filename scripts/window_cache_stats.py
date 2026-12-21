@@ -16,6 +16,7 @@ import argparse
 import json
 from pathlib import Path
 import re
+import shlex
 import struct
 import subprocess
 
@@ -52,6 +53,19 @@ def delta(before, after):
     return result
 
 
+def timed_device(command):
+    # Only adb shell can read the PICO uptime. The app UID alone reads its page.
+    if __package__:
+        from .window_pages import APP, CHECK
+    else:
+        from window_pages import APP, CHECK
+    reader = shlex.join(["run-as", APP, "sh", "-ec", CHECK + command])
+    clock = "cut -d' ' -f1 /proc/uptime"
+    raw = subprocess.check_output(["adb", "shell", "-T", f"{clock} && {reader} && {clock}"], timeout=20)
+    start, inode, rest = raw.split(b"\n", 2)
+    return inode + b" " + start + b"\n" + rest
+
+
 def capture(pid, ticks, device):
     if any(type(x) is not int or x <= 0 for x in (pid, ticks)):
         raise ValueError("Expected a live process and creation tick")
@@ -75,9 +89,8 @@ fd=/proc/$$/fd/3
 test "$(stat -Lc %s "$fd")" = 4096
 inode=$(stat -Lc %i "$fd")
 awk -v ino="$inode" '$5==ino && $2=="rw-s" && $6~/\\/window-cache-stats-v1[.]bin$/ {{ok=1}} END{{exit !ok}}' /proc/{pid}/maps
-echo "$inode $(cut -d' ' -f1 /proc/uptime)"
+echo "$inode"
 cat <&3
-echo "$(cut -d' ' -f1 /proc/uptime)"
 check_process
 test "$(stat -c %i "$page")" = "$inode"
 """)
@@ -120,11 +133,7 @@ def main():
     args = parser.parse_args()
     try:
         if args.capture:
-            if __package__:
-                from .window_capture import device
-            else:
-                from window_capture import device
-            result = capture(*args.capture, device)
+            result = capture(*args.capture, timed_device)
         else:
             result = compare(*(json.loads(f.read_text()) for f in args.delta))
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:

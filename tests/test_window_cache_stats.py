@@ -5,15 +5,28 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if __name__ == "__main__":
     sys.path.insert(0, str(ROOT))
 
-from scripts.window_cache_stats import KEYS, HEADER, ROW, decode, delta, capture, compare
+from scripts.window_cache_stats import KEYS, HEADER, ROW, decode, delta, capture, compare, timed_device
 
 
 class WindowCacheStatsTest(unittest.TestCase):
+    def test_clock_brackets_the_app_reader(self):
+        data = (HEADER.pack(b"FXCACHE1", 1, len(KEYS)) + b"\n\n").ljust(4096, b"\0")
+        with patch("subprocess.check_output", return_value=b"20.12\n301\n" + data + b"20.22\n") as read:
+            snap = capture(12, 34, timed_device)
+        command = read.call_args.args[0][-1]
+        self.assertEqual(command.count("/proc/uptime"), 2)
+        self.assertLess(command.index("/proc/uptime"), command.index("run-as"))
+        self.assertLess(command.index("cat <&3"), command.rindex("/proc/uptime"))
+        self.assertEqual(snap["uptime_cs"], [2012, 2022])
+        self.assertEqual(snap["inode"], 301)
+        self.assertEqual(snap["counters"]["CompileRequest"]["unclassified"], 2570)
+
     def test_process_bound_snapshots(self):
         data = bytearray(4096)
         HEADER.pack_into(data, 0, b"FXCACHE1", 1, len(KEYS))
