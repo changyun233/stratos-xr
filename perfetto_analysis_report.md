@@ -1007,3 +1007,50 @@ python3 -B scripts/window_cache_stats.py --delta build/full/hw21-{mount,mounted}
 ### hw22 链接索引计数首次启动
 
 移除 Turnip profiled 和 GPU 时长查询，使用[独立链接索引计数版](docs/WINDOW_TRANSLATION_MEMORY.md#通用链接索引分配统计)。进程 2411，创建 tick 3174397，年龄约 13 和 48 秒时，分配请求累计均为 724952 字节，无整表清除。06:10:30 记录游戏异常退出 −1073741819，06:10:31 同步成功。核对 DLL 摘要和同 inode 计数页，最后计数 732904 字节，整表清除仍为 0。缓存计数和 hw18 退出时一致。没有本次进入游戏窗口的证据，不能推断后续阶段。
+
+### hw23 实机链接索引统计及两场景对照
+
+沿用 hw22 配置，进程 7078、创建 tick 3191985、Wine PID 1396。首次新图形日志确认 1920×1080 及 3 张图像。06:13:48 首次媒体审计尚未取得硬解证据，06:13:53 画面认证 20/22。06:14:00 再次验证硬解成功，厂商组件为 c2.qti.avc.decoder，已有 339 帧记录。第三组 7.8511 秒，第四组 210.8647 秒。第三至第四组完成的首个样本分别为进程年龄约 108 和 319 秒，进程主线程实际运行增加 133.294 秒，就绪等待增加 45.677 秒。主机进程监视在年龄 256 至 266 秒之间中断，独立的一秒系统压力记录没有超过 2.5 秒的空档。
+
+106.33 至 321.74 秒的扩展计数差分共 6861 次磁盘查询，全部命中并安装，另完成 2050551 次编译。实际编译数量比 hw19 和 hw21 都少。统计版有额外原子操作，不能由这次时长认定补丁加速。该段共有 278 次整表清除，清除时表内节点合计 2351859 个。到 321.74 秒，按累计量估测的存活表内已废弃分配为 529400 字节，进程峰值 9586256 字节。原有分配器析构已收回大部分，未部署额外的整表回收候选。
+
+06:17:21 从同 UID 的游戏 smaps 按匿名私有、无权限或可读写、按 VMA 整段大小匹配。127 个线程，9090 段映射。272 MiB 候选 71 段，PSS / SwapPss 合计 44776 / 5324 KiB。16 MiB 候选 4 段，对应 508 / 1000 KiB。这一尺寸过滤无法准确识别分配者，拆分和合并均会影响计数。
+
+第 7457 帧后高通硬解 EOS。06:18:02 界面停在 16%，末次成功 Present 为 7732。06:18:51 该编号仍未增加，主线程与分配日志持续推进。06:19:42 在系统 Dock 或桌面接管后恢复一次前台。06:19:54 可见 Start，06:20:15 点击，随即仍可见 Start。06:20:28 确认地球背景及菜单，前台窗口 15 ms 响应。启动 466.600–479.600 秒，含操作等待。BOOTTIME 32237.87 至 32398.83 秒的可用内存样本最低约 424.4 MiB，峰值 GfxTotal 约 3968.7 MiB，系统换入 / 换出 769138 / 2023645 页。06:20:36 采样前检查发现游戏已不属于 top-app，未开始测量。06:20:49 恢复系统前台后，再按完整的前向区间测量。
+
+```sh
+python3 -B scripts/window_fex.py install-link-stats
+python3 -B scripts/window_1080.py install --link-stats --pace --wsi
+python3 -B scripts/window_1080.py launch --steam-tray --link-stats --pace --wsi --gpu-color --conversion-meta
+python3 -B scripts/window_cache_stats.py --capture-links 7078 3191985
+python3 -B scripts/window_cache_stats.py --delta build/full/hw23-{mount,after}-counts.json
+python3 -B scripts/boot_compare.py build/full/host2.json build/full/hw23-complete.json
+```
+
+主菜单和赛斯纳 172 Skyhawk G1000 Cargo 实时全球地图各预定 120 秒。两段同为 Wine PID 1396、链 1。画质基线一致，序号无缺口，两段没有间隔达到 36 FPS 要求。独立窗口探针正常退出，每段 120 个完整秒桶都有前台、有焦点、未最小化的观测。约在各自起点后 10 秒和 34 秒进入稳定的 100 毫秒节奏。相邻输入年龄样本为 59058/60059、59435/60432 毫秒。整个测试未补发输入。
+
+| 场景 | 总间隔数 | 平均 FPS | 最慢四分之一数量 / 秒 | 最慢四分之一 FPS | 1% low FPS | 最长毫秒 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 主菜单 | 1229 | 10.235 | 308 / 30.988859 | 9.939 | 9.180 | 206.540 |
+| 地图 | 1331 | 11.084 | 333 / 33.3655571 | 9.980 | 9.936 | 102.335 |
+
+完整桶按 60 秒输入年龄分段，前后均为同步间隔 0、请求 immediate，无完成超时。菜单应用请求率从 12.700 降至 10.000 次/秒，Present 平均耗时由 49.186 降至 0.660 毫秒，队列早期获取图像由 48.463 降至 0.028 毫秒。地图相应为 13.794→10.000、46.143→0.585、45.514→0.021。慢段不能归咎于 Present 内等待。前段单独看也远低于 36。
+
+地图结束后链接索引计数仍为清除 280 次，估测存活分配器中的已废弃字节已经归零。进程 121 线程，11357 个映射。272 MiB 候选 72 段，PSS / SwapPss 27152 / 6720 KiB。16 MiB 候选 5 段，对应 424 / 1180 KiB。
+
+```sh
+menu=build/benchmarks/main-menu-32436135018600
+map=build/benchmarks/free-flight-map-32676042720500
+baseline=$(cat build/benchmarks/graphics-baseline.txt)
+python3 -B scripts/window_fps.py suite --main-menu "$menu"/{*.csv,scene.json} \
+    --free-flight-map "$map"/{*.csv,scene.json} --expected-graphics-sha256 "$baseline"
+for scene in "$menu" "$map"; do
+    python3 -B scripts/window_idle.py "$scene"/window*.csv build/full/hw23-idle.csv \
+        --scene-json "$scene/scene.json" --expected-graphics-sha256 "$baseline" \
+        --wine-pid 1396 --idle-exit-code 0
+done
+python3 -B scripts/window_wsi_segments.py build/full/hw23-wsi.csv --idle build/full/hw23-idle.csv \
+    --age-ms 60000 --scene-json "$menu/scene.json" --scene-json "$map/scene.json"
+```
+
+06:27:53 从地图返回，06:28:03 确认菜单和背景。06:28:32 正常退出，06:28:35 Steam 确认上传。空闲后保留图形日志与计数页。复核 276 行游戏配置，相较 hw14 的手动垂直同步调整前仍只有该行改变。
