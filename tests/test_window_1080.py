@@ -185,6 +185,32 @@ class Window1080InstallTest(unittest.TestCase):
     def assert_dlls(self, expected):
         self.assertEqual({name: path.read_bytes() for name, path in self.targets.items()}, expected)
 
+    def test_tray_launch_changes_only_private_executable(self):
+        window.install()
+        binary = self.root / "build/window-tray/StratosTray.exe"
+        binary.parent.mkdir()
+        binary.write_bytes(b"MZtray")
+        with patch.object(window, "TRAY_SHA256", fex.sha(b"MZtray")), \
+                patch("scripts.window_hwvideo.prepare", return_value=("temp", "probe")) as prepare, \
+                patch.object(window, "start_shortcut"):
+            window.launch(steam_tray=True)
+            self.assertEqual(prepare.call_args.args[0], NATIVE_DESKTOP.replace(
+                b"StratosUITest.exe", b"StratosTray.exe"))
+            self.assertEqual(self.entry.read_bytes(), NATIVE_DESKTOP)
+            paired = NATIVE_DESKTOP + b"StartupWMClass=StratosUITest.exe\n"
+            self.assertEqual(window.tray_launcher(paired), paired.replace(
+                b"StratosUITest.exe", b"StratosTray.exe"))
+            with self.assertRaises(ValueError):
+                window.tray_launcher(paired + b"Other=StratosUITest.exe\n")
+            window.launch()
+            self.assertEqual(prepare.call_args.args[0], NATIVE_DESKTOP)
+            with self.assertRaises(ValueError):
+                window.tray_launcher(NATIVE_DESKTOP + b"Exec=unexpected\n")
+            binary.write_bytes(b"MZchanged")
+            with self.assertRaises(ValueError):
+                window.launch(steam_tray=True)
+            self.assertEqual(prepare.call_count, 2)
+
     def test_fex_lifetime_requires_explicit_selection_at_install_and_launch(self):
         window.install(fex_lifetime=True)
         self.check_build.assert_called_once_with("lifetime")

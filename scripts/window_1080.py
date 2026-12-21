@@ -21,6 +21,7 @@ done
 """
 CFG = DRIVE + "/users/xuser/AppData/Roaming/Microsoft Flight Simulator 2024/UserCfg.opt"
 ENTRY = DESKTOP + "Stratos1080.desktop"
+TRAY_SHA256 = "e7001bf78e4b7f3d0c8d7c9098027abd4d45886ef4caf6de25f9151753a3f802"
 PREVIOUS_MEDIA = "8f3aab19c57195bbd80d4010f638e5ce7f42b6b15c29345feab9fac3211462ed"
 PACE_WSI_SHA256 = "2a1be4935f3318211e4ee648484f3c3f9cf01b021f6b5f88091178806f97f276"
 PACE_SHA256 = "a4244e04d575e7f4c6b880cd79e8c498a01ad62e0da151f976096952b0b92e62"
@@ -247,8 +248,25 @@ def probe():
     raise ValueError("Media probe timed out")
 
 
+def tray_launcher(instance):
+    """Change only this run's executable and its window class reference."""
+    old = b"StratosUITest.exe"
+    rows = instance.splitlines()
+    exec_rows = [line for line in rows if line.startswith(b"Exec=")]
+    classes = [line for line in rows if line.startswith(b"StartupWMClass=")]
+    if (len(exec_rows) != 1 or exec_rows[0].count(old) != 1 or len(classes) > 1
+            or (classes and classes[0] != b"StartupWMClass=" + old)
+            or instance.count(old) != 1 + len(classes)):
+        raise ValueError("Expected a single test launcher in Exec")
+    data = (ROOT / "build/window-tray/StratosTray.exe").read_bytes()
+    if sha(data) != TRAY_SHA256:
+        raise ValueError("Unexpected tray launcher")
+    stage(BASE + "/StratosTray.exe", data)
+    return instance.replace(old, b"StratosTray.exe")
+
+
 def launch(*, wsi=False, pace=False, control=False, sync_normal=False, conversion_trace=False,
-           conversion_meta=False, memory_trace=False, gpu_color=False, fex_lifetime=False):
+           conversion_meta=False, memory_trace=False, gpu_color=False, fex_lifetime=False, steam_tray=False):
     if __package__:
         from .window_hwvideo import prepare
     else:
@@ -267,6 +285,8 @@ def launch(*, wsi=False, pace=False, control=False, sync_normal=False, conversio
         private(LOCAL_PREFIX + f'test ! -L {target}; test "$(sha256sum {target} | cut -d" " -f1)" = {expected}')
     # Measurement flags live only in this launch's private hardware profile.
     instance = shortcut(original, wsi=wsi, pace=pace, memory_trace=memory_trace)
+    if steam_tray:
+        instance = tray_launcher(instance)
     if sync_normal:
         field = private(f"""test ! -L {HOME}/.container
 grep -oE '"graphicsDriverConfig" *: *"[^"]*"' {HOME}/.container""").strip()
@@ -330,6 +350,8 @@ if __name__ == "__main__":
                         help="launch once with the Winlator Normal frame sync policy")
     parser.add_argument("--gpu-color", action="store_true",
                         help="use the verified Adreno raw color filter in a new private profile")
+    parser.add_argument("--steam-tray", action="store_true",
+                        help="start the existing signed-in Steam client with -silent for this launch")
     video = parser.add_mutually_exclusive_group()
     video.add_argument("--conversion-trace", action="store_true",
                        help="report the first two converters downstream of the hardware decoder")
@@ -339,15 +361,16 @@ if __name__ == "__main__":
                         help="log Vulkan heap sizes in the existing private vkd3d log for this run")
     args = parser.parse_args()
     if args.action != "launch" and any((args.sync_normal, args.conversion_trace, args.conversion_meta,
-                                        args.memory_trace, args.gpu_color)):
-        parser.error("sync, conversion and memory diagnostics only apply to launch")
+                                        args.memory_trace, args.gpu_color, args.steam_tray)):
+        parser.error("sync, conversion, tray and memory options only apply to launch")
     if (args.wsi or args.control or args.pace or args.fex_lifetime) and args.action not in ("install", "launch"):
         parser.error("DLL options only apply to install and launch")
     try:
         if args.action == "launch":
             launch(wsi=args.wsi, pace=args.pace, control=args.control, sync_normal=args.sync_normal,
                    conversion_trace=args.conversion_trace, conversion_meta=args.conversion_meta,
-                   memory_trace=args.memory_trace, gpu_color=args.gpu_color, fex_lifetime=args.fex_lifetime)
+                   memory_trace=args.memory_trace, gpu_color=args.gpu_color, fex_lifetime=args.fex_lifetime,
+                   steam_tray=args.steam_tray)
         elif args.action == "install":
             install(wsi=args.wsi, pace=args.pace, control=args.control, fex_lifetime=args.fex_lifetime)
         else:

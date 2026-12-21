@@ -87,6 +87,12 @@ python3 -B scripts/window_1080.py launch --pace --wsi --fex-lifetime --gpu-color
 
 独立输出使用 `build/fibers/lifetime-current`，不切换 view-current。切换前会校验原库备份、view 和候选的 SHA-256。重建产生的不同散列必须先复核源码、工具链和 PE 标记，不能跳过校验。启动前后记录实际库散列，主动终止、设备内存回收和图形超时均保留为失败样本。计时和画质口径不变。游戏退出、云同步结束并正常关闭 Steam 和 Wine 后，用 `python3 -B scripts/window_fex.py restore-view` 回到基线。原有的 `restore` 用于回到最早保存的原库。
 
+## 已登录测试副本的托盘启动对照
+
+仅用于已获临时网页组件测试许可、且已在独立副本中登录的现有 Steam 客户端。仓库不提供客户端或登录数据。执行 `bash scripts/build-window-tray.sh` 后，可在上面的 `launch` 命令加一次 `--steam-tray`。这个选项把当次入口中的可执行文件及对应的窗口类指向独立的 [StratosTray](../tools/probes/window-tray.c)，保留基线入口和原始启动器。省略该选项即可还原下一轮启动方式。
+
+[Steam 的启动参数说明](https://help.steampowered.com/en/faqs/view/0188-6bb7-d467-08e1)中，`-silent` 将主窗口收至托盘。网页辅助进程仍可能存在。托盘版不主动打开库页面，沿用原入口约 50 秒的首次等待，再通过现有 Steam 客户端请求一次启动。只在本人授权的独立测试环境使用，并保持正常的登录、许可、云同步和退出流程。记录进程数量、匿名驻留量与换出量，按相同 VFS 阶段和图形堆使用量比较。
+
 ## FEX 调度候选
 
 `scripts/build-window-fex.sh view-tuned` 从同一份只读缓存映射补丁构建独立 DLL。与 `view` 一样用 Release、通用 ISA 和默认的非 LTO 链接。仅在编译模拟器 C/C++ 时加 `-mtune=oryon-1`，不指定新的指令集。用 LLVM-MinGW 23.1.2 编译后两个文件均包含 Wine 标记，25 个导出名和序号相同。测试过的 ARM64EC ThinLTO 构建在链接时缺少带前缀的 EC 符号，未部署。
