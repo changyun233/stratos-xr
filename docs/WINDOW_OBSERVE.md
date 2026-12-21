@@ -18,3 +18,18 @@ python3 -B tests/window-observe/check-apks.py --default build/wxr-observe/apk-au
 ```
 
 也可将 `--default` 指向现有默认产物，并用 `--legacy` 指定旧诊断 APK。绝对路径和 ELF build-id 会让不同目录编出的 native 字节存在差异，脚本会报告这些差异。重复构建的 APK 整体摘要可以不同。此次两次构建仅一个 DEX 归档条目内容不同，其反汇编相同。宿主自测覆盖协议分支和计数，实际 17–18 FPS 的成因还需要实机采样。
+
+### 调试 APK 覆盖更新后的快捷方式
+
+关闭独立测试容器、等待云同步并退出调试应用。覆盖更新前保留原 APK、三份受管入口及私有数据。在已核对签名与来源的本机候选中提取合并库摘要。默认只审计，应用前核对审计结果。更新或回退 APK 后都要执行相同检查，因为 Android 安装目录可能已变化。下例只用于已装同一候选的设备。
+
+```sh
+apk=build/wxr-observe/app/build/outputs/apk/debug/app-debug.apk
+test -n "$ANDROID_SERIAL"
+shim=$(unzip -p "$apk" lib/arm64-v8a/libmap_merge_shim.so | sha256sum | cut -d' ' -f1)
+python3 -B scripts/window_rebind.py --serial "$ANDROID_SERIAL" --shim-sha256 "$shim"
+# 确认空闲、路径和本次候选符合预期后执行
+python3 -B scripts/window_rebind.py --serial "$ANDROID_SERIAL" --shim-sha256 "$shim" --apply
+```
+
+[重绑工具](../scripts/window_rebind.py)检查 xuser-4 的 StratosUITest、StratosView 和 Stratos1080 持久入口。仅修正已知 LD_PRELOAD 列表中合并库的包目录，保留原文件的其他字节。首次及每轮修改前的备份在容器私有 .window-rebind 下。启动时重新生成一次性硬解入口。事务期间保持应用关闭。若中途应用重新启动而无法安全回退，保留事务锁和备份，先对照实际文件再恢复。
