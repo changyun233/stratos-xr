@@ -305,3 +305,35 @@ trace_processor query build/window/view-pressure.pftrace -f tools/xr/pressure.sq
 ### Linux 主机对照
 
 同一账户的两端顺序运行。主机保留原配置，当前窗口 2880×1800，DLSS 和高画质预设。01:22:47 左右创建进程，Xbox 提示仍在其他设备上登录。01:31:36 正常关闭。01:32:04 重试，仍停在 Xbox 登录入口，01:34:53 正常关闭。两次均只完成前两组 VFS。均缺少可操作主菜单证据。历史 Linux 第四组挂载 40.1625 秒，无法作为整次启动分母。流程见[启动对照](docs/WINDOW_SWARM.md#启动对照)。
+
+### 修正装载后的第一次复测
+
+01:35:51 左右创建进程，启动 tick 为 1532247，构建 27379955。至 01:40:33，累计约 281 秒仍未产生当前进程的 VFS 报告或图形初始化记录。多个采样中仅 3 个线程，约 435 MiB 匿名常驻。窗口探针两次返回 0 个可见窗口、0 个对话框。01:37:35 和 01:38:54 的热状态均为 3，CPU 0–5 所在组上限为 1900800 kHz，硬件上限为 3628800 kHz。未修改温控、频率或调度策略。此轮主线程运行了约 251 CPU 秒，之前数轮出现第一个加载阶段时约 50–56 CPU 秒。尚不能确定这次停在初始化的原因，亦不能据此判定媒体关闭路径是否有效。核实未创建窗口、进程身份和运行状态后发送 SIGTERM，没有退出。01:40:35 仅强制结束这个进程，随后正常退出 Steam 并关闭空闲容器。
+
+01:38:15 用原有的非 root 调度配置采集 `build/window/full2-init.pftrace`。下列查询针对本次进程的 TID 16582。调度片段 5.987 秒，主线程 CPU 时间 5.451 秒，全部在 CPU 0–5。线程处于 R 或 R+ 共 315.7 毫秒，S 共 219.4 毫秒。kswapd0 无可见运行时间。全系统换入 280 页、换出 0 页、重大缺页计数增加 289。此短片段未见导致以往低内存退出的大规模换页，不能解释整个初始化阶段。
+
+```sql
+SELECT round((max(ts+dur)-min(ts))/1e9,3) AS span_s,
+       round(sum(CASE WHEN t.tid=16582 THEN s.dur ELSE 0 END)/1e9,3) AS main_s,
+       round(sum(CASE WHEN t.tid=16582 AND cpu BETWEEN 0 AND 5 THEN s.dur ELSE 0 END)/1e9,3) AS main_on_cpus_0_5,
+       round(sum(CASE WHEN t.name='kswapd0' THEN s.dur ELSE 0 END)/1e9,3) AS reclaim_s
+FROM sched s JOIN thread t USING(utid) WHERE s.dur>0;
+
+SELECT state, count(*), round(sum(dur)/1e6,1) AS ms
+FROM thread_state s JOIN thread USING(utid)
+WHERE thread.tid=16582 AND dur>0 GROUP BY state;
+
+SELECT t.name AS counter, max(value)-min(value) AS delta
+FROM counter c JOIN counter_track t ON c.track_id=t.id
+WHERE t.name IN ('pswpin','pswpout','pgmajfault') GROUP BY t.name;
+```
+
+### 修正媒体装载后的第二次复测
+
+12 月 22 日 01:47:24 创建进程，PID 21881，启动 tick 1601470，游戏版本 27379955。同一台 PICO 继续使用独立容器中的只读 FEX 文件映射，尚未切换编译选项。上节 SQL 中将 16582 改为 21881，查询 `build/window/full3-init.pftrace`。5.981 秒内主线程运行 5.881 秒，等待调度 96.8 毫秒，kswapd0 没有可见运行时间。全系统换入 5 页、换出 0 页、重大缺页 12 次。这一轮约 60 秒后创建 1920×1080 交换链，01:48:53 已到认证 21/22，01:49:11 记录到第三组挂载完成，用时 10.953 秒。
+
+01:49:28 的 `build/window/full3-mount.pftrace` 用 [pressure.sql](tools/xr/pressure.sql) 和 [decoder.sql](tools/xr/decoder.sql) 查询。调度跨度 5947.4 毫秒，主线程运行 3087.4 毫秒，等待调度 2120.6 毫秒，渲染线程运行 3706.8 毫秒。H.264 线程合计运行 4353.0 毫秒，与主线程等待调度重叠 1358.3 毫秒。kswapd0 没有可见运行时间，换入 7892 页，换出 0 页。GPU 1 的应用 UID 活跃时间 0.701 秒，统计跨度 6.496 秒。各时钟独立，不能直接相加。这段播放加载视频的记录不计入游戏帧率。
+
+01:55:38 采到第四组挂载结束，游戏记录耗时 388.7376 秒。第三、四组结束的两次采样间，主线程实际运行 198.378 秒，等待调度 118.990 秒。相较首轮 1080p 的 516.9539 秒缩短 24.8%，两轮缓存热度和频率并未受控，无法将改善单独归因于媒体补丁。01:55:50 的窗口截图显示 25%，仍在加载资源内容。
+
+01:56:16 只读窗口检查返回 1920×1080，Wine 当前显示模式为 60 Hz，游戏线程的活动窗口和焦点均为 AceApp，消息响应 85 毫秒。01:56:20 左右 Android 的 `dumpsys display` 显示活动 SurfaceFlinger 模式为 90 Hz。两个值来自不同层，均无法单独证明游戏实际帧率或同步间隔。
