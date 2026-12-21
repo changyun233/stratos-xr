@@ -117,9 +117,12 @@ class Window1080InstallTest(unittest.TestCase):
 
         directories = {name: fields[0] for name, fields in window.LIBS.items()}
         self.stocks = {name: b"MZstock " + name.encode() for name in directories}
-        self.alternates = {
+        self.builds = {
             "mfmediaengine.dll": b"MZ".ljust(64) + b"Wine builtin DLL\0stratosmedia\0Queued session shutdown.\n\0",
             "d3d12core.dll": b"MZ\0VKD3D_WINDOW_PRESENT\0window-present-\0",
+        }
+        self.alternates = self.builds | {
+            "mfmediaengine.dll": b"MZ".ljust(64) + b"Stratos local PE\0stratosmedia\0Queued session shutdown.\n\0",
         }
         self.targets = {name: self.root / window.DRIVE / "windows/system32" / name for name in directories}
         self.artifacts = {name: self.root / "build" / directory / name for name, directory in directories.items()}
@@ -127,7 +130,7 @@ class Window1080InstallTest(unittest.TestCase):
             self.targets[name].parent.mkdir(parents=True, exist_ok=True)
             self.targets[name].write_bytes(self.stocks[name])
             self.artifacts[name].parent.mkdir(parents=True, exist_ok=True)
-            self.artifacts[name].write_bytes(self.alternates[name])
+            self.artifacts[name].write_bytes(self.builds[name])
         libraries = {name: (directory, fex.sha(self.stocks[name])) for name, directory in directories.items()}
         fixture = patch.multiple(window, ROOT=self.root, LIBS=libraries, private=self.private)
         fixture.start()
@@ -156,6 +159,7 @@ class Window1080InstallTest(unittest.TestCase):
         self.assertEqual((self.save / "original.opt").read_bytes(), ORIGINAL)
         for name, stock in self.stocks.items():
             self.assertEqual((self.save / f"{name}.original").read_bytes(), stock)
+            self.assertEqual(self.artifacts[name].read_bytes(), self.builds[name])
 
         window.install()
         self.assertEqual((self.save / "original.opt").read_bytes(), ORIGINAL)
@@ -169,6 +173,94 @@ class Window1080InstallTest(unittest.TestCase):
         backup, = self.save.glob("before-restore.*")
         self.assertEqual((backup / "UserCfg.opt").read_bytes(), last_config)
         self.assertEqual((backup / self.entry.name).read_bytes(), NATIVE_DESKTOP)
+
+    def test_migrate_builtin_only_for_install_and_restore(self):
+        media = "mfmediaengine.dll"
+        window.install()
+        self.targets[media].write_bytes(self.builds[media])
+        other = self.targets["d3d12core.dll"].stat().st_ino
+        with patch.object(window, "start_shortcut") as start:
+            with self.assertRaises(subprocess.CalledProcessError):
+                window.launch()
+            start.assert_not_called()
+            window.install()
+            self.assert_dlls(self.alternates)
+            self.assertEqual(other, self.targets["d3d12core.dll"].stat().st_ino)
+            window.launch()
+            start.assert_called_once_with(str(self.entry), "Stratos1080")
+        self.targets[media].write_bytes(self.builds[media])
+        window.restore()
+        self.assert_dlls(self.stocks)
+
+    def test_legacy_build_after_host_rebuild_and_bad_backup(self):
+        media = "mfmediaengine.dll"
+        window.install()
+        self.targets[media].write_bytes(self.builds[media])
+        self.artifacts[media].write_bytes(self.builds[media] + b"new timestamp")
+        legacy = fex.sha(self.builds[media])
+        with self.assertRaises(subprocess.CalledProcessError):
+            window.install()
+        with patch.object(window, "PREVIOUS_MEDIA", legacy):
+            backup = self.save / (media + ".original")
+            backup.write_bytes(b"foreign backup")
+            with self.assertRaises(subprocess.CalledProcessError):
+                window.install()
+            with self.assertRaises(subprocess.CalledProcessError):
+                window.restore()
+            self.assert_dlls(self.builds)
+            backup.write_bytes(self.stocks[media])
+            window.install()
+            self.assertEqual(self.targets[media].read_bytes(), self.alternates[media] + b"new timestamp")
+            window.restore()
+            self.assert_dlls(self.stocks)
+
+    def test_media_reject_unstamped_or_unix_dependent_artifacts(self):
+        media = "mfmediaengine.dll"
+        for data in (self.alternates[media], self.builds[media] + b"__wine_unix_call_dispatcher\0",
+                     self.builds[media].replace(b"Queued session shutdown", b"no marker")):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                self.artifacts[media].write_bytes(data)
+                window.install()
+            self.assert_dlls(self.stocks)
+
+    def test_reject_redirected_system32(self):
+        window.install()
+        system32 = self.root / window.SYSTEM32
+        shared = self.root / "shared"
+        system32.rename(shared)
+        system32.symlink_to(shared, target_is_directory=True)
+        with patch.object(window, "start_shortcut") as start:
+            for action in (window.install, window.restore, window.launch, window.probe):
+                with self.subTest(action=action), self.assertRaises(subprocess.CalledProcessError):
+                    action()
+            start.assert_not_called()
+        self.assert_dlls(self.alternates)
+
+    def test_probe_clears_old_report_and_rejects_missing_or_failed_results(self):
+        exe = "StratosMediaProbe.exe"
+        (self.root / "build" / exe).write_bytes(b"MZprobe")
+        report = self.root / window.BASE / "media-probe.txt"
+        report.write_bytes(b"result=pass\n")
+        with (patch.object(window, "start_shortcut") as start,
+              patch.object(window.time, "sleep"),
+              patch.object(window.subprocess, "check_output") as read):
+            read.side_effect = [b"", b"result=pass\n"]
+            window.probe()
+            self.assertEqual(report.read_bytes(), b"")
+            entry = self.root / window.DESKTOP / "StratosMediaProbe.desktop"
+            start.assert_called_once_with(str(entry), "StratosMediaProbe")
+            self.assertIn(b"container_id=4\n", entry.read_bytes())
+            self.assertEqual((self.root / window.BASE / exe).read_bytes(), b"MZprobe")
+            read.side_effect = None
+            read.return_value = b"result=failed\nreason=missing-shutdown-marker\n"
+            with self.assertRaisesRegex(ValueError, "missing-shutdown-marker"):
+                window.probe()
+            read.return_value = b"result=pass-fake\n"
+            with self.assertRaisesRegex(ValueError, "failed"):
+                window.probe()
+            read.return_value = b""
+            with self.assertRaisesRegex(ValueError, "timed out"):
+                window.probe()
 
     def test_recover_from_interrupted_install(self):
         def fail_final_config_write(command, data=None):
@@ -217,7 +309,7 @@ class Window1080InstallTest(unittest.TestCase):
                 self.assert_dlls(self.stocks)
                 self.assertEqual(self.window_config.read_bytes(), ORIGINAL)
                 self.assertFalse(self.entry.exists())
-                self.artifacts[name].write_bytes(self.alternates[name])
+                self.artifacts[name].write_bytes(self.builds[name])
 
     def test_next_install_backs_up_updated_baseline(self):
         window.install()

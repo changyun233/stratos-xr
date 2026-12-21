@@ -3,15 +3,25 @@
 import argparse
 import re
 import subprocess
+import time
 
 if __package__:
-    from .window_fex import BASE, DESKTOP, DRIVE, HOME, ROOT, WINDOW, check_build, private, sha, stage
+    from .window_fex import APP, BASE, DESKTOP, DRIVE, HOME, ROOT, WINDOW, check_build, private, sha, stage
+    from .window_fex import shortcut as probe_shortcut
 else:
-    from window_fex import BASE, DESKTOP, DRIVE, HOME, ROOT, WINDOW, check_build, private, sha, stage
+    from window_fex import APP, BASE, DESKTOP, DRIVE, HOME, ROOT, WINDOW, check_build, private, sha, stage
+    from window_fex import shortcut as probe_shortcut
 
 SAVE = HOME + "/.window-1080"
+SYSTEM32 = DRIVE + "/windows/system32"
+LOCAL_PREFIX = f"""
+for dir in {HOME}/.wine {DRIVE} {DRIVE}/windows {SYSTEM32}; do
+    test -d "$dir" && test ! -L "$dir" || exit 1
+done
+"""
 CFG = DRIVE + "/users/xuser/AppData/Roaming/Microsoft Flight Simulator 2024/UserCfg.opt"
 ENTRY = DESKTOP + "Stratos1080.desktop"
+PREVIOUS_MEDIA = "8f3aab19c57195bbd80d4010f638e5ce7f42b6b15c29345feab9fac3211462ed"
 LIBS = {
     "mfmediaengine.dll": ("mf/window-current", "e2ae05241e02fc28e8c9571bf50f95a7ca75de3f2768a3b4aa2e9233aecf4b88"),
     "d3d12core.dll": ("window-present", "edee50490736cc3d5ef3283643be5af6bdedf13f5e234d29287c31656e6f533d"),
@@ -76,31 +86,48 @@ def shortcut(original):
                     for raw, line in zip(original.splitlines(keepends=True), rows))
 
 
+def alternate(name):
+    directory, original = LIBS[name]
+    data = (ROOT / "build" / directory / name).read_bytes()
+    digest = sha(data)
+    if not data.startswith(b"MZ") or digest == original:
+        raise ValueError("Missing alternate " + name)
+    accepted = {original, digest}
+    if name == "mfmediaengine.dll":
+        # This PE-only DLL needs no Wine Unix dispatcher. A builtin signature
+        # would redirect Wine to the shared Proton copy instead of system32.
+        if (data[64:81] != b"Wine builtin DLL\0" or b"Queued session shutdown" not in data
+                or b"__wine_unix_call_dispatcher" in data):
+            raise ValueError("Expected the PE-only media shutdown build")
+        data = data[:64] + b"Stratos local PE\0" + data[81:]
+        accepted.update((PREVIOUS_MEDIA, sha(data)))
+    elif name != "d3d12core.dll" or b"VKD3D_WINDOW_PRESENT" not in data:
+        raise ValueError("Missing alternate " + name)
+    return data, "|".join(sorted(accepted))
+
+
 def install():
     check_build("view")
     desktop = shortcut(private("cat " + DESKTOP + "StratosView.desktop"))
     original = private(f'test ! -L "{CFG}"; cat "{CFG}"')
     new = profile(original)
     private(f'test ! -L {SAVE}; mkdir -p {SAVE}')
-    files = {}
-    for name, (directory, digest) in LIBS.items():
-        data = (ROOT / "build" / directory / name).read_bytes()
-        if (not data.startswith(b"MZ") or sha(data) == digest
-                or (name == "d3d12core.dll" and b"VKD3D_WINDOW_PRESENT" not in data)
-                or (name == "mfmediaengine.dll" and
-                    (data[64:81] != b"Wine builtin DLL\0" or b"Queued session shutdown" not in data))):
-            raise ValueError("Missing alternate " + name)
-        files[name] = data
+    files = {name: alternate(name) for name in LIBS}
     # Check all originals first. Independently staged files make a partial install resumable.
-    private("".join(f"""
-t={DRIVE}/windows/system32/{name}
-test -f "$t" && test ! -L "$t" || exit 1
-case "$(sha256sum "$t" | cut -d' ' -f1)" in
-    {LIBS[name][1]}|{sha(data)}) ;;
+    private(LOCAL_PREFIX + "".join(f"""
+t={SYSTEM32}/{name}
+b={SAVE}/{name}.original
+test -f "$t" && test ! -L "$t" && test ! -L "$b" || exit 1
+current=$(sha256sum "$t" | cut -d' ' -f1)
+case "$current" in
+    {accepted}) ;;
     *) exit 1 ;;
 esac
-""" for name, data in files.items()))
-    for name, data in files.items():
+if test -e "$b" || test "$current" != {LIBS[name][1]}; then
+    test "$(sha256sum "$b" | cut -d' ' -f1)" = {LIBS[name][1]}
+fi
+""" for name, (_, accepted) in files.items()))
+    for name, (data, _) in files.items():
         stage(f"{SAVE}/{name}.{sha(data)}", data)
     stage(ENTRY, desktop)
     private(f"""
@@ -109,13 +136,19 @@ test ! -L original.opt
 if test ! -e original.opt; then cp -p "$OLDPWD/{CFG}" original.opt; fi
 test -s original.opt
 """)
-    for name, data in files.items():
-        private(f"""
-t={DRIVE}/windows/system32/{name}
+    for name, (data, accepted) in files.items():
+        private(LOCAL_PREFIX + f"""
+t={SYSTEM32}/{name}
 b={SAVE}/{name}.original
 test ! -L "$b"
 if test ! -e "$b"; then cp -p "$t" "$b"; fi
 test "$(sha256sum "$b" | cut -d' ' -f1)" = {LIBS[name][1]}
+test ! -L "$t"
+case "$(sha256sum "$t" | cut -d' ' -f1)" in
+    {sha(data)}) exit 0 ;;
+    {accepted}) ;;
+    *) exit 1 ;;
+esac
 tmp=$(mktemp "$t.XXXXXX")
 cp {SAVE}/{name}.{sha(data)} "$tmp"
 chmod 700 "$tmp"
@@ -133,6 +166,32 @@ mv -f "$tmp" "$cfg"
     print("Prepared Stratos1080, 1920x1080 TAA 100%, fixed quality, no frame generation")
 
 
+def start_shortcut(path, name):
+    subprocess.run(["adb", "shell", "am", "start", "-W", "-n", WINDOW, "--ei", "container_id", "4",
+                    "--es", "shortcut_path", path, "--es", "shortcut_name", name], check=True)
+
+
+def probe():
+    name = "StratosMediaProbe"
+    exe, entry = name + ".exe", DESKTOP + name + ".desktop"
+    private(LOCAL_PREFIX)
+    stage(BASE + "/" + exe, (ROOT / "build" / exe).read_bytes())
+    stage(entry, probe_shortcut(4, True, host=exe, extra_env={"WINEDEBUG": "-all"}))
+    report = BASE + "/media-probe.txt"
+    directory = private(f"test ! -L {report}; : >{report}; pwd").decode().strip()
+    start_shortcut(directory + "/" + entry, name)
+    # private() requires an idle server. The probe keeps Wine running for 3s.
+    for _ in range(20):
+        time.sleep(1)
+        result = subprocess.check_output(["adb", "shell", "-T", "run-as", APP, "cat", report])
+        if result:
+            if result.strip() != b"result=pass":
+                raise ValueError("Media probe failed: " + result[:120].decode("ascii", "replace").strip())
+            print("result=pass")
+            return
+    raise ValueError("Media probe timed out")
+
+
 def launch():
     check_build("view")
     if private(f"cat {ENTRY}") != shortcut(private("cat " + DESKTOP + "StratosView.desktop")):
@@ -140,9 +199,10 @@ def launch():
     raw = private(f'cat "{CFG}"')
     if profile(raw) != raw:
         raise ValueError("Restore native resolution before starting")
-    for name, (directory, _) in LIBS.items():
-        expected = sha((ROOT / "build" / directory / name).read_bytes())
-        private(f'test "$(sha256sum {DRIVE}/windows/system32/{name} | cut -d" " -f1)" = {expected}')
+    for name in LIBS:
+        expected = sha(alternate(name)[0])
+        target = f"{SYSTEM32}/{name}"
+        private(LOCAL_PREFIX + f'test ! -L {target}; test "$(sha256sum {target} | cut -d" " -f1)" = {expected}')
     directory = private(f"""
 test -d {SAVE} && test ! -L {SAVE} || exit 1
 for mark in finish ready; do
@@ -154,22 +214,20 @@ for mark in finish ready; do
 done
 pwd
 """).decode().strip()
-    subprocess.run(["adb", "shell", "am", "start", "-W", "-n", WINDOW, "--ei", "container_id", "4",
-                    "--es", "shortcut_path", directory + "/" + ENTRY, "--es", "shortcut_name", "Stratos1080"],
-                   check=True)
+    start_shortcut(directory + "/" + ENTRY, "Stratos1080")
 
 
 def restore():
     # Preserve the most recent game-written options outside the synced directory.
-    script = f'test -d {SAVE} && test ! -L {SAVE} || exit 1\n'
+    script = LOCAL_PREFIX + f'test -d {SAVE} && test ! -L {SAVE} || exit 1\n'
     copies = []
-    for name, (directory, digest) in LIBS.items():
-        installed = sha((ROOT / "build" / directory / name).read_bytes())
-        t, b = f"{DRIVE}/windows/system32/{name}", f"{SAVE}/{name}.original"
+    for name, (_, digest) in LIBS.items():
+        _, accepted = alternate(name)
+        t, b = f"{SYSTEM32}/{name}", f"{SAVE}/{name}.original"
         script += f"""
 test ! -L {t} && test ! -L {b} || exit 1
 test "$(sha256sum {b} | cut -d' ' -f1)" = {digest}
-case "$(sha256sum {t} | cut -d' ' -f1)" in {installed}|{digest}) ;; *) exit 1 ;; esac
+case "$(sha256sum {t} | cut -d' ' -f1)" in {accepted}) ;; *) exit 1 ;; esac
 """
         copies.append((t, b))
     script += f"""
@@ -187,7 +245,7 @@ cp -p "{CFG}" "$backup/UserCfg.opt"
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    actions = {"install": install, "restore": restore, "launch": launch}
+    actions = {"install": install, "restore": restore, "launch": launch, "probe": probe}
     parser.add_argument("action", choices=actions)
     args = parser.parse_args()
     try:
