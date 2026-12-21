@@ -204,23 +204,18 @@ def alternate(name, *, diagnostic=False, pace=False):
     return data, "|".join(sorted(accepted))
 
 
-def fex_mode(lifetime, helper_mib, cache_stats=False, link_stats=False):
-    if cache_stats and link_stats:
-        raise ValueError("Select one FEX diagnostic build")
-    if cache_stats or link_stats:
-        if lifetime or helper_mib is not None:
-            raise ValueError("Select only the FEX cache statistics build")
-        return "link-stats" if link_stats else "cache-stats"
-    if helper_mib is None:
-        return "lifetime" if lifetime else "view"
-    if lifetime or type(helper_mib) is not int or helper_mib not in (32, 64):
+def fex_mode(lifetime, helper_mib, cache_stats=False, link_stats=False, l1_layout=False):
+    variants = [(lifetime, "lifetime"), (cache_stats, "cache-stats"), (link_stats, "link-stats"),
+                (l1_layout, "l1-layout"), (helper_mib is not None, "helper")]
+    selected = [mode for enabled, mode in variants if enabled]
+    if len(selected) > 1 or (helper_mib is not None and (type(helper_mib) is not int or helper_mib not in (32, 64))):
         raise ValueError("Select one FEX build and a supported helper size")
-    return "helper"
+    return selected[0] if selected else "view"
 
 
 def install(*, wsi=False, pace=False, control=False, fex_lifetime=False, helper_mib=None,
-            cache_stats=False, link_stats=False):
-    check_build(fex_mode(fex_lifetime, helper_mib, cache_stats, link_stats))
+            cache_stats=False, link_stats=False, l1_layout=False):
+    check_build(fex_mode(fex_lifetime, helper_mib, cache_stats, link_stats, l1_layout))
     desktop = shortcut(private("cat " + DESKTOP + "StratosView.desktop"))
     original = private(f'test ! -L "{CFG}"; cat "{CFG}"')
     new = profile(original)
@@ -372,12 +367,13 @@ mv {path} "$dest/"
 
 def launch(*, wsi=False, pace=False, control=False, sync_normal=False, conversion_trace=False,
            conversion_meta=False, memory_trace=False, gpu_color=False, fex_lifetime=False, steam_tray=False,
-           helper_mib=None, four_images=False, blit_timing=False, profiled=False, cache_stats=False, link_stats=False):
+           helper_mib=None, four_images=False, blit_timing=False, profiled=False, cache_stats=False, link_stats=False,
+           l1_layout=False):
     if __package__:
         from .window_hwvideo import prepare
     else:
         from window_hwvideo import prepare
-    check_build(fex_mode(fex_lifetime, helper_mib, cache_stats, link_stats))
+    check_build(fex_mode(fex_lifetime, helper_mib, cache_stats, link_stats, l1_layout))
     base = private(f"cat {ENTRY}")
     original = private("cat " + DESKTOP + "StratosView.desktop")
     if base != shortcut(original):
@@ -461,6 +457,8 @@ if __name__ == "__main__":
                              help="require the helper FEX build and set the WebHelper JIT size target")
     fex_options.add_argument("--fex-lifetime", action="store_true",
                              help="require the separately installed FEX pool lifetime candidate instead of view")
+    fex_options.add_argument("--l1-layout", action="store_true",
+                             help="require ARM64EC L1-only reservations for caches with L2 already disabled")
     fex_options.add_argument("--link-stats", action="store_true",
                              help="require the FEX link stats build and record aggregate PMR usage")
     fex_options.add_argument("--cache-stats", action="store_true",
@@ -495,7 +493,8 @@ if __name__ == "__main__":
     if args.action != "launch" and any((args.sync_normal, args.conversion_trace, args.conversion_meta,
                                         args.memory_trace, args.gpu_color, args.steam_tray)):
         parser.error("sync, conversion, tray and memory options only apply to launch")
-    if (any((args.wsi, args.control, args.pace, args.fex_lifetime, args.helper_mib, args.cache_stats, args.link_stats))
+    if (any((args.wsi, args.control, args.pace, args.fex_lifetime, args.helper_mib, args.cache_stats, args.link_stats,
+             args.l1_layout))
             and args.action not in ("install", "launch")):
         parser.error("DLL options only apply to install and launch")
     try:
@@ -505,11 +504,11 @@ if __name__ == "__main__":
                    memory_trace=args.memory_trace, gpu_color=args.gpu_color, fex_lifetime=args.fex_lifetime,
                    steam_tray=args.steam_tray, helper_mib=args.helper_mib, four_images=args.four_images,
                    blit_timing=args.blit_timing, profiled=args.turnip_profiled, cache_stats=args.cache_stats,
-                   link_stats=args.link_stats)
+                   link_stats=args.link_stats, l1_layout=args.l1_layout)
         elif args.action == "install":
             install(wsi=args.wsi, pace=args.pace, control=args.control,
                     fex_lifetime=args.fex_lifetime, helper_mib=args.helper_mib, cache_stats=args.cache_stats,
-                    link_stats=args.link_stats)
+                    link_stats=args.link_stats, l1_layout=args.l1_layout)
         else:
             actions[args.action]()
     except (OSError, subprocess.CalledProcessError, ValueError) as exc:

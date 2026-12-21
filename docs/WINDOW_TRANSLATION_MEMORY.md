@@ -84,3 +84,19 @@ python3 -B scripts/window_cache_stats.py --delta "$before" "$after"
 ```
 
 两次采集应分别在需要比较的阶段前后运行。每次采集均核对独立构建、环境开关、映射、PID 和进程启动时刻。计数器的读数彼此独立，若恰好有计数更新使校验失败，应重新采集。Clears 为整表清除数，NodesAtClear 为清除时仍在表内的节点数之和。UsedAdded 减 UsedRemoved 是仍存活分配器曾经申请的字节数。RetiredAdded 减 RetiredRemoved 只含其中因整表清除已被丢弃的部分，包括清表前已经逐个删除的节点。历史峰值属于整个进程。以上均不包含分配器空闲空间，不能换算成物理常驻量。恢复流程与缓存统计相同。
+
+## ARM64EC 一级查找表的预留范围
+
+默认 FEX 2610 关闭二级查找，但会把两段二级表与一级表一同预留。64 GiB 的来宾地址范围对应 128 MiB 的页表头、128 MiB 的二级表存储、16 MiB 的一级表。Wine 环境中，FEX 的 OvercommitTracker 从 AllocationBase 重新提交至缺页时所查内存区间的末端。原布局将一级表放在末段。预留的 272 MiB 和物理内存占用是不同的量。
+
+[独立候选](../patches/fex/arm64ec-l1-reservation.patch)只在 Windows ARM64EC 已关闭二级查找时省略不用的两段预留，保留完整的 16 MiB 一级表、掩码更新、锁、查找和失效规则。向线程帧提供的二级表指针置零。登记、释放和清空使用实际保留区。未改变缺页处理、调试寄存器或磁盘缓存。VirtualQuery 所见的区域及系统收到的内存通知地址和长度会随布局调整。
+
+```sh
+bash tests/fex-layout/test-layout.sh
+bash scripts/build-window-fex.sh l1-layout
+python3 -B scripts/window_fex.py install-l1-layout
+python3 -B scripts/window_1080.py install --l1-layout --pace --wsi
+python3 -B scripts/window_1080.py launch --l1-layout --pace --wsi --steam-tray --gpu-color --conversion-meta
+```
+
+主机测试直接编译两版 LookupCache，使用平台替身检查 16 组条件，包括二级缓存、固定与动态一级表、索引冲突、缓存失效、换代与析构。WOW64 与 Linux 以不同编译条件覆盖，未模拟实际 Wine CPU 时间。候选只限独立测试，正常关闭并同步后在空闲容器执行 `python3 -B scripts/window_fex.py install-lifetime` 并配合 `--fex-lifetime` 恢复对照版本。

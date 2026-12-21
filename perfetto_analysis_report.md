@@ -989,3 +989,21 @@ for f in build/window/hw20-{init,repeat}; do
 done
 python3 -B scripts/window_cache_stats.py --delta build/full/hw20-{early,term}-counts.json
 ```
+
+### hw21 Turnip profiled
+
+保留 hw19 的诊断配置并仅增加临时的 --turnip-profiled。新进程 17663，创建 tick 3101727，Wine PID 1400。在新图形日志重建后核对 TU_AUTOTUNE_ALGO=profiled、1920×1080、两张 DXGI 缓冲和三张 Vulkan 图像。变量已传入，未对每个 render pass 的内部选择做推断。05:58:57 画面认证 20/22。加载期短暂降为 foreground，在系统焦点属于 PICO Dock 或桌面的前提下恢复。05:59:14 画面为 2% 注册资源包。05:59:28 高通硬解最少 1083 帧，硬解审计通过。06:03:35 Adreno 颜色转换报告 11040 帧 3840×2160 NV12 至 BGRA。
+
+第三组挂载 9.4363 秒，第四组 295.7235 秒。首次观测完成的年龄约 113 和 408 秒。116.93 至 431.73 秒阶段，计数差分为磁盘查询 5405、命中安装 5405、完成即时编译 3217521。较 hw19 的第四组挂载增加 44.0006 秒，转译工作量和前台条件均有差别。06:04:48 和 06:05:31 画面是 44% 加载 SimObjects 和 59% 加载世界数据。
+
+压力采样在 BOOTTIME 31539.55 至 31565.05 之间中断，核对 PID 和创建 tick 后继续记录。06:07:30 恢复 top-app，06:07:42 再度落到 foreground。06:07:47.561 系统 lowmemorykiller 以 critical pressure、adj 102 关闭应用，06:07:47.691 的退出类型为 LOW_MEMORY，年龄约 621 秒。最后进程采样中的游戏 VmSwap 5981 MiB，Steam 组 2699 MiB。图形日志记录 86 次节流，累计请求等待 11838 ms。没有菜单或地图数据，后续移除 profiled 和 GPU 查询。
+
+```sh
+python3 -B scripts/window_1080.py launch --steam-tray --turnip-profiled --cache-stats --pace --wsi \
+    --gpu-color --blit-timing --conversion-meta
+python3 -B scripts/window_cache_stats.py --delta build/full/hw21-{mount,mounted}-counts.json
+```
+
+### hw22 链接索引计数首次启动
+
+移除 Turnip profiled 和 GPU 时长查询，使用[独立链接索引计数版](docs/WINDOW_TRANSLATION_MEMORY.md#通用链接索引分配统计)。进程 2411，创建 tick 3174397，年龄约 13 和 48 秒时，分配请求累计均为 724952 字节，无整表清除。06:10:30 记录游戏异常退出 −1073741819，06:10:31 同步成功。核对 DLL 摘要和同 inode 计数页，最后计数 732904 字节，整表清除仍为 0。缓存计数和 hw18 退出时一致。没有本次进入游戏窗口的证据，不能推断后续阶段。

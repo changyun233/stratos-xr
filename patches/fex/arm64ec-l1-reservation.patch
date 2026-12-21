@@ -1,0 +1,88 @@
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.cpp b/FEXCore/Source/Interface/Core/LookupCache.cpp
+index 0b23030..5ae59f3 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.cpp
++++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
+@@ -24,39 +24,31 @@ GuestToHostMap::GuestToHostMap()
+ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
+   : ctx {CTX} {
+
+-  TotalCacheSize = ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + CODE_SIZE + MAX_L1_SIZE;
+-
+-  // Block cache ends up looking like this
+-  // PageMemoryMap[VirtualMemoryRegion >> 12]
+-  //       |
+-  //       v
+-  // PageMemory[Memory & (VIRTUAL_PAGE_SIZE - 1)]
+-  //       |
+-  //       v
+-  // Pointer to Code
+-  //
+-  // Allocate a region of memory that we can use to back our block pointers
+-  // We need one pointer per page of virtual memory
+-  // At 64GB of virtual memory this will allocate 128MB of virtual memory space
++  const size_t PageMapSize = ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * sizeof(uintptr_t);
++  size_t L2Size = PageMapSize + CODE_SIZE;
++#if defined(_WIN32) && defined(ARCHITECTURE_arm64ec)
++  // Wine recommits from the allocation base on a lookup-cache fault. Keep L1
++  // in its own reservation when neither the dispatcher nor the cache uses L2.
++  if (DisableL2Cache()) {
++    L2Size = 0;
++  }
++#endif
++  TotalCacheSize = L2Size + MAX_L1_SIZE;
+   PagePointer = reinterpret_cast<uintptr_t>(FEXCore::Allocator::VirtualAlloc(TotalCacheSize, false, false));
+   LOGMAN_THROW_A_FMT(PagePointer != -1ULL, "Failed to allocate PagePointer");
+
+   // Disable THP on the Lookup cache.
+   FEXCore::Allocator::VirtualTHPControl(reinterpret_cast<const void*>(PagePointer), TotalCacheSize, FEXCore::Allocator::THPControl::Disable);
+
+-  FEXCore::Allocator::VirtualName("FEXMem_Lookup", reinterpret_cast<void*>(PagePointer),
+-                                  ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + CODE_SIZE);
++  if (L2Size) {
++    FEXCore::Allocator::VirtualName("FEXMem_Lookup", reinterpret_cast<void*>(PagePointer), L2Size);
++  }
+   CTX->SyscallHandler->MarkOvercommitRange(PagePointer, TotalCacheSize);
+
+-  // Allocate our memory backing our pages
+-  // We need 32KB per guest page (One pointer per byte)
+-  // XXX: We can drop down to 16KB if we store 4byte offsets from the code base
+-  // We currently limit to 128MB of real memory for caching for the total cache size.
+-  // Can end up being inefficient if we compile a small number of blocks per page
+-  PageMemory = PagePointer + ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8;
++  // The L2 page map, if present, precedes its entry storage and then L1.
++  PageMemory = L2Size ? PagePointer + PageMapSize : 0;
+
+-  // L1 Cache
+-  L1Pointer = PageMemory + CODE_SIZE;
++  L1Pointer = PagePointer + L2Size;
+   FEXCore::Allocator::VirtualName("FEXMem_Lookup_L1", reinterpret_cast<void*>(L1Pointer), MAX_L1_SIZE);
+
+   VirtualMemSize = ctx->Config.VirtualMemSize;
+@@ -79,10 +71,12 @@ LookupCache::~LookupCache() {
+ }
+
+ void LookupCache::ClearL2Cache(const FEXCore::LookupCacheBaseLockToken& lk) {
++  if (!PageMemory) {
++    return;
++  }
+   // Clear out the page memory
+   // PagePointer and PageMemory are sequential with each other. Clear both at once.
+-  FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer),
+-                                      ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + CODE_SIZE, false);
++  FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer), TotalCacheSize - MAX_L1_SIZE, false);
+   AllocateOffset = 0;
+ }
+
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 391d485..f1bec73 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -371,7 +371,7 @@ public:
+     return L1PointerMask << FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry));
+   }
+   uintptr_t GetPagePointer() const {
+-    return PagePointer;
++    return PageMemory ? PagePointer : 0;
+   }
+   uintptr_t GetVirtualMemorySize() const {
+     return VirtualMemSize;

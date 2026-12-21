@@ -239,6 +239,18 @@ class Window1080InstallTest(unittest.TestCase):
     def assert_dlls(self, expected):
         self.assertEqual({name: path.read_bytes() for name, path in self.targets.items()}, expected)
 
+    def test_l1_layout_only_changes_required_library(self):
+        window.install(l1_layout=True)
+        self.check_build.assert_called_with("l1-layout")
+        with patch("scripts.window_hwvideo.prepare", return_value=("temp", "probe")) as prepare, \
+                patch.object(window, "start_shortcut"):
+            window.launch(l1_layout=True)
+            self.check_build.assert_called_with("l1-layout")
+            self.assertEqual(prepare.call_args.args[0], NATIVE_DESKTOP)
+        for other in ("link_stats", "cache_stats", "helper_mib", "fex_lifetime"):
+            with self.assertRaises(ValueError):
+                window.install(l1_layout=True, **{other: 32 if other == "helper_mib" else True})
+
     def test_link_stats_scoped_to_trial_and_existing_v1_archived(self):
         window.install(link_stats=True)
         self.check_build.assert_called_with("link-stats")

@@ -217,6 +217,26 @@ class WindowFexTest(unittest.TestCase):
         self.addCleanup(mock.stop)
         return view, lifetime, helper, stats, stats_path
 
+    def test_l1_layout_requires_pinned_library_and_preserves_rollback(self):
+        _, lifetime, _, stats, _ = self.setup_cache_stats()
+        binary = self.root / "build" / fex.L1_LAYOUT_BUILD / fex.BINARY
+        binary.parent.mkdir(parents=True)
+        fex.runtime("install-view")
+        fex.runtime("install-cache-stats")
+        trial = lifetime + b"L1"
+        with patch.object(fex, "L1_LAYOUT_SHA256", fex.sha(trial)):
+            binary.write_bytes(lifetime)
+            with self.assertRaises(ValueError):
+                fex.runtime("install-l1-layout")
+            self.assertEqual(self.target.read_bytes(), stats)
+            binary.write_bytes(trial)
+            fex.runtime("install-l1-layout")
+            fex.check_build("l1-layout")
+            self.assertEqual(self.target.read_bytes(), trial)
+            binary.unlink()
+            fex.runtime("install-lifetime")
+            self.assertEqual(self.target.read_bytes(), lifetime)
+
     def test_link_stats_requires_both_markers_and_preserves_rollback(self):
         _, lifetime, _, stats, _ = self.setup_cache_stats()
         binary = self.root / "build" / fex.LINK_STATS_BUILD / fex.BINARY
