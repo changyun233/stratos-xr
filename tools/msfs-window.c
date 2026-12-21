@@ -29,14 +29,61 @@ static void line(const char *s)
     WriteFile(report, s, lstrlenA(s), &bytes, NULL);
 }
 
+#if !defined(STRATOS_VR_TOGGLE) && !defined(STRATOS_FOCUS)
+static BOOL saw_ace;
+
+/* Report Wine's current display mode, not the Android panel or X11 MSC. */
+static void display_mode(HWND hwnd)
+{
+    MONITORINFOEXW info = {0};
+    DEVMODEW mode = {0};
+    const WCHAR *device = NULL;
+    char buf[128], rate[16] = "unknown";
+
+    if (hwnd) {
+        HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+        info.cbSize = sizeof(info);
+        if (monitor && GetMonitorInfoW(monitor, (MONITORINFO *)&info) && info.szDevice[0])
+            device = info.szDevice;
+    }
+    mode.dmSize = sizeof(mode);
+    if (!EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, &mode)) {
+        line("guestDisplay=unknown refreshHz=unknown\n");
+        return;
+    }
+    /* Win32 reserves 0 and 1 for the hardware default. */
+    if ((mode.dmFields & DM_DISPLAYFREQUENCY) && mode.dmDisplayFrequency > 1)
+        wsprintfA(rate, "%u", (UINT)mode.dmDisplayFrequency);
+    wsprintfA(buf, "guestDisplay=%s mode=%ux%u refreshHz=%s\n",
+              device ? "window" : "primary", (UINT)mode.dmPelsWidth, (UINT)mode.dmPelsHeight, rate);
+    line(buf);
+}
+
+/* The game's queue can retain focus even if it isn't the foreground queue. */
+static void thread_focus(HWND hwnd, DWORD tid)
+{
+    GUITHREADINFO info = {0};
+    char buf[96];
+    info.cbSize = sizeof(info);
+    if (!tid || !GetGUIThreadInfo(tid, &info)) {
+        line("aceThreadActive=unknown aceThreadFocus=unknown\n");
+        return;
+    }
+    const char *focus = !info.hwndFocus ? "none" : info.hwndFocus == hwnd ? "window" :
+                        IsChild(hwnd, info.hwndFocus) ? "child" : "other";
+    wsprintfA(buf, "aceThreadActive=%d aceThreadFocus=%s\n", info.hwndActive == hwnd, focus);
+    line(buf);
+}
+#endif
+
 static BOOL CALLBACK inspect(HWND hwnd, LPARAM unused)
 {
     DWORD pid;
     RECT rect;
     char cls[96] = {0}, buf[220];
     (void)unused;
-    GetWindowThreadProcessId(hwnd, &pid);
-    if (pid != game || !IsWindowVisible(hwnd) || !GetWindowRect(hwnd, &rect)) return TRUE;
+    DWORD tid = GetWindowThreadProcessId(hwnd, &pid);
+    if (!tid || pid != game || !IsWindowVisible(hwnd) || !GetWindowRect(hwnd, &rect)) return TRUE;
     GetClassNameA(hwnd, cls, sizeof(cls));
     if (!lstrcmpA(cls, "#32770")) {
         BOOL found = FALSE;
@@ -104,6 +151,13 @@ static BOOL CALLBACK inspect(HWND hwnd, LPARAM unused)
               rect.right - rect.left, rect.bottom - rect.top, IsWindowEnabled(hwnd),
               hwnd == GetForegroundWindow());
     line(buf);
+#if !defined(STRATOS_VR_TOGGLE) && !defined(STRATOS_FOCUS)
+    if (!lstrcmpA(cls, "AceApp")) {
+        saw_ace = TRUE;
+        display_mode(hwnd);
+        thread_focus(hwnd, tid);
+    }
+#endif
     return TRUE;
 }
 
@@ -145,6 +199,9 @@ void mainCRTStartup(void)
         } while (Process32NextW(snapshot, &entry));
     }
     if (snapshot != INVALID_HANDLE_VALUE) CloseHandle(snapshot);
+#if !defined(STRATOS_VR_TOGGLE) && !defined(STRATOS_FOCUS)
+    if (!saw_ace && desktop && GetThreadDesktop(GetCurrentThreadId()) == desktop) display_mode(NULL);
+#endif
     wsprintfA(buf, "gamePid=%lu visible=%u dialogs=%u\n", game, visible, dialogs);
     line(buf);
     CloseHandle(report);
