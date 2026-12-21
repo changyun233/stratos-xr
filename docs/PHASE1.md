@@ -171,6 +171,22 @@ pico-cli capture screenshot --spatial --device "$ANDROID_SERIAL" --size 1920x108
 
 两次自测应各返回 128 次单步异常和 576 次调用。最后一条命令仅创建 `StratosReuse.desktop` 及 `C:\stratos-xr\fex-reuse.json`。该快捷方式对游戏单独设置 `ReuseDebugBuffer=1`，保留 500 条指令的上限并使用独立缓存目录 `fex-reuse`。不要用它替代轻量容器的启动入口。实验结束后正常退出，执行 `./scripts/window_fex.py restore` 恢复原始库，再用 `StratosUITest.desktop`。恢复只在当前库及备份均与记录的摘要匹配时进行。更新 APK 前停用实验并收起依赖旧 APK 路径的试验快捷方式。
 
+### Wine ARM64EC 的 FEX 文件映射
+
+适用范围和原库校验同上一节。先恢复标准库再做对照，不叠加两种补丁。[只读映射补丁](../patches/fex/arm64ec-foz-view.patch)适用于缺少 FEX Unixlib 的 Wine。仅在启用 `DiskCacheFileMapping` 时映射已有数据文件的前缀，不映射索引。映射不包含执行权限。新写入的内容、跨边界的读取和映射失败都走原来的按偏移读取。文件上限包括数据记录头，在写锁内按实际长度复核，无映射时也生效。索引文件单独计量。
+
+```bash
+./scripts/build-probe.sh
+./scripts/build-window-fex.sh view
+./scripts/window_fex.py install-view
+./scripts/window_fex.py probe-view
+./scripts/window_fex.py probe-view
+./scripts/window_fex.py probe-limit
+./scripts/window_fex.py view
+```
+
+每次自测结束后退出空闲容器。两次映射自测使用 `view-test`，数据文件上限为 65536 字节。首次空目录不应有映射，复测应至少有一段只读映射。`probe-limit` 使用单独的 `limit-test`，关闭映射并把上限缩至 4096 字节。最后一条命令首次复制原有 `fex-msfs` 到独立的 `fex-view`，再次执行时沿用副本。使用新建的 `StratosView.desktop` 启动普通窗口，保持 MaxInst 为 500。实验结束关闭容器后运行 `./scripts/window_fex.py restore`。另可在原库上运行 `./scripts/window_fex.py compact` 单独生成上限为 128 的游戏对照配置，客户端保留 500。
+
 ### 游戏代码缓存试验
 
 在已按本文配置好的轻量容器中，使用更新的 APK 和 FEX 2610 执行以下命令。此选项只改变转译缓存，不改变该容器的 Xbox 登录支持。
@@ -273,6 +289,8 @@ mkdir -p build/window
 输出为以空格分隔的数值。内存单位为 MiB，分别列出系统可用内存、剩余交换空间，以及游戏和 Steam 客户端进程的匿名常驻内存与换出量。两者相加也不等于物理内存占用。共享库和 GPU 分配没有计入匿名常驻内存。无数据或只有旧报告时显示 `-`。若系统因内存压力关闭应用，主机仍保留已收到的样本。可用 `adb shell dumpsys activity exit-info com.winlator.cmod` 核对相应时间的退出原因。
 
 `progress` 只读当前活跃容器，无需启动额外的 Wine 客户端。它会跳过进程启动前写入的报告。对照进程运行秒数、主线程累计 CPU 时间与可运行状态下的等待时间，可以区分执行和等待调度。VFS 行给出已完成组数、最后一组的耗时和结束时的游戏时钟。文件年龄表示距离上次写入的秒数。加载视频正常播放时，游戏报告也可能几分钟不更新，不能用报告的第 0 帧判定黑屏。
+
+`watch` 末两列和 `progress` 均报告 Android 调度组和主线程可用 CPU。若加载时系统 Dock 或启动器取得焦点，可单独执行一次 `./scripts/live-probe.sh foreground`。它只请求恢复唯一处于活动状态的游戏宿主任务，遇到其他应用或系统对话框会停止。不调整 CPU 亲和性，不模拟点击。另一个命令 `focus` 用于 Wine 内部的游戏窗口。
 
 `window` 和 `sm67` 需等待游戏已创建交换链。`window` 对可见的 `AceApp` 发送一次 `WM_NULL`，最多等待两秒，可判断消息循环是否响应。自测结果和日志保存在容器的 `C:\stratos-xr`。勿公开完整报告、账号文件或 Wine 日志。
 

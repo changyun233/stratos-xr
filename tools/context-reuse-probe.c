@@ -66,5 +66,9 @@ void mainCRTStartup(void) {
     int length = wsprintfA(text, "result=pass hits=%ld calls=%ld elapsedMs=%lu\n", hits, calls, elapsed);
     WriteFile(report, text, length, &written, NULL);
     CloseHandle(report);
+#ifdef STRATOS_VIEW_PROBE
+    // The host checks the read-only FOZ range in this process after the test.
+    Sleep(5000);
+#endif
     ExitProcess(0);
 }

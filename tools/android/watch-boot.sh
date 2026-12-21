@@ -24,7 +24,7 @@ memory() {
                 END{if(NR) print int(a/1024), int(s/1024); else print "-", "-"}'
 }
 
-echo 'time age_s avail_MiB swap_free_MiB game_anon_MiB game_swap_MiB steam_anon_MiB steam_swap_MiB cpu_ms runnable_ms vfs_done vfs_last_s report_age_s frame'
+echo 'time age_s avail_MiB swap_free_MiB game_anon_MiB game_swap_MiB steam_anon_MiB steam_swap_MiB cpu_ms runnable_ms vfs_done vfs_last_s report_age_s frame cpuset cpus'
 while [ "$(start_ticks)" = "$ticks" ]; do
     now=$(date +%s)
     system=$(awk '/^MemAvailable:/{a=$2} /^SwapFree:/{s=$2}
@@ -46,7 +46,9 @@ while [ "$(start_ticks)" = "$ticks" ]; do
         age=$((now - stamp))
         frame=$(awk -F= '/^FrameCount=[0-9]+[[:space:]]*$/{print int($2);exit}' "$report" 2>/dev/null) || frame=-
     fi
+    group=$(cat "/proc/$game/cpuset" 2>/dev/null) || group=-
+    allowed=$(awk '/^Cpus_allowed_list:/{print $2}' "/proc/$game/status" 2>/dev/null) || allowed=-
     [ "$(start_ticks)" = "$ticks" ] || break
-    echo "$(date +%T) $((now - start)) $system $usage $steam $cpu $mount $age ${frame:--}"
+    echo "$(date +%T) $((now - start)) $system $usage $steam $cpu $mount $age ${frame:--} ${group:--} ${allowed:--}"
     sleep 5
 done

@@ -1,0 +1,230 @@
+--- a/FEXCore/include/FEXCore/Core/DiskCacheFileMapper.h
++++ b/FEXCore/include/FEXCore/Core/DiskCacheFileMapper.h
+@@ -8,4 +8,7 @@
+ using FileMapperFunc = void* (*)(FEXCore::File::File::FileHandleType Handle, uint64_t MapSize);
+
+ FEX_DEFAULT_VISIBILITY void SetFileMapper(FileMapperFunc Func);
++// Some platforms only allow mapping the bytes that already exist at open.
++using UnmapViewFunc = void (*)(void*);
++FEX_DEFAULT_VISIBILITY void SetSnapshotMapper(FileMapperFunc Map, UnmapViewFunc Unmap);
+ } // namespace FEXCore::DiskCache
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -151,7 +151,8 @@
+     ssize_t Size();
+     bool ReadAll(fextl::vector<uint8_t>& Out); // from first blob
+     bool ReadBlob(uint64_t Offset, std::span<uint8_t> OutBlob);
+-    bool WriteBlob(const MesaFOZ::foz_payload_key& Key, std::span<const std::span<const uint8_t>> BlobChunks, uint64_t& OutBlobOffset);
++    bool WriteBlob(const MesaFOZ::foz_payload_key& Key, std::span<const std::span<const uint8_t>> BlobChunks, uint64_t& OutBlobOffset,
++                   uint64_t Limit = UINT64_MAX);
+
+   private:
+     static constexpr uint32_t OPEN_LOCK_TIMEOUT_MS = 100;
+@@ -163,6 +164,7 @@
+
+   class IndexedDB {
+   public:
++    ~IndexedDB();
+     bool Open(const fextl::string& CacheDBName, bool ReadOnly);
+     void PopulateIndex(Index& CacheIndex, bool& FoundMetadata);
+     bool ReadCacheBlob(uint64_t Offset, std::span<uint8_t> OutBlob);
+@@ -179,10 +181,12 @@
+
+     FOZFile CacheFOZ;
+     uint8_t* CacheFileMapping = nullptr;
+-    std::atomic<uint64_t> CacheFileSize;
++    std::atomic<uint64_t> CacheFileSize {};
++    uint64_t MappedBytes {};
++    void (*UnmapView)(void*) {};
+     FOZFile IndexFOZ;
+     bool ReadOnly = false;
+-    bool MaxSizeReached = false;
++    std::atomic<bool> MaxSizeReached {};
+
+     FEX_CONFIG_OPT(MaxFileSize, DISKCACHEMAXFILESIZE);
+   };
+--- a/FEXCore/Source/Interface/Core/DiskCache.cpp
++++ b/FEXCore/Source/Interface/Core/DiskCache.cpp
+@@ -55,6 +55,20 @@
+   };
+
+   static FileMapperFunc FileMapper = nullptr;
++  static UnmapViewFunc SnapshotUnmap = nullptr;
++
++  // Use subtraction so a malformed offset cannot wrap into the mapped range.
++  static constexpr bool Fits(uint64_t Offset, uint64_t Length, uint64_t Limit) {
++    return Offset <= Limit && Length <= Limit - Offset;
++  }
++
++  static constexpr bool CanAppend(uint64_t Offset, uint64_t Length, uint64_t Limit) {
++    constexpr uint64_t Header = sizeof(MesaFOZ::foz_payload_key) + sizeof(MesaFOZ::foz_payload_header);
++    return Fits(Offset, Header, Limit) && Fits(Offset + Header, Length, Limit);
++  }
++
++  static_assert(Fits(6, 4, 10) && !Fits(UINT64_MAX, 1, 10));
++  static_assert(!CanAppend(UINT64_MAX - 3, 1, UINT64_MAX) && !CanAppend(0, UINT64_MAX, UINT64_MAX));
+
+   bool FOZFile::Open(const fextl::string& FOZFileName, bool ReadOnly) {
+     FileName = FOZFileName;
+@@ -125,22 +139,27 @@
+     return true;
+   }
+
+-  bool FOZFile::WriteBlob(const MesaFOZ::foz_payload_key& Key, std::span<const std::span<const uint8_t>> BlobChunks, uint64_t& OutBlobOffset) {
++  bool FOZFile::WriteBlob(const MesaFOZ::foz_payload_key& Key, std::span<const std::span<const uint8_t>> BlobChunks, uint64_t& OutBlobOffset,
++                          uint64_t Limit) {
+     ssize_t FileSize = FD->Size();
+     if (FileSize < 0) {
+       return false;
+     }
+     uint64_t WriteOffset = (uint64_t)FileSize;
+
+-    if (FD->PWrite(Key.bytes, sizeof(Key.bytes), WriteOffset) != sizeof(Key.bytes)) {
+-      return false;
+-    }
+-    WriteOffset += sizeof(Key.bytes);
+-
++    // The file may have grown in another process before taking the writer lock.
+     uint64_t TotalBlobSize = 0;
+-    for (const std::span<const uint8_t>& Chunk : BlobChunks) {
++    for (const auto& Chunk : BlobChunks) {
++      if (!Fits(TotalBlobSize, Chunk.size(), UINT32_MAX)) {
++        return false;
++      }
+       TotalBlobSize += Chunk.size();
+     }
++    if (!CanAppend(WriteOffset, TotalBlobSize, Limit) ||
++        FD->PWrite(Key.bytes, sizeof(Key.bytes), WriteOffset) != sizeof(Key.bytes)) {
++      return false;
++    }
++    WriteOffset += sizeof(Key.bytes);
+
+     MesaFOZ::foz_payload_header ScratchHeader {.payload_size = (uint32_t)TotalBlobSize,
+                                                .format = MesaFOZ::FOSSILIZE_COMPRESSION_NONE,
+@@ -167,6 +186,12 @@
+     return true;
+   }
+
++  IndexedDB::~IndexedDB() {
++    if (UnmapView && CacheFileMapping) {
++      UnmapView(CacheFileMapping);
++    }
++  }
++
+   bool IndexedDB::Open(const fextl::string& CacheDBName, bool ReadOnly) {
+     if (!CacheFOZ.Open(CacheDBName + ".foz", ReadOnly)) {
+       return false;
+@@ -175,10 +200,18 @@
+       return false;
+     }
+
+-    File::File::FileHandleType CacheFileHandle = CacheFOZ.GetHandle();
+-    if (FileMapper && CacheFileHandle != (File::File::FileHandleType)-1) {
+-      CacheFileMapping = reinterpret_cast<uint8_t*>(FileMapper(CacheFileHandle, ReadOnly ? CacheFOZ.Size() : BIG_MAPPING_SIZE));
+-      CacheFileSize = CacheFOZ.Size();
++    const auto Size = CacheFOZ.Size();
++    if (Size < FOZ_REF_MAGIC_SIZE) {
++      return false;
++    }
++    CacheFileSize = Size;
++    const auto Handle = CacheFOZ.GetHandle();
++    if (FileMapper && Handle != (File::File::FileHandleType)-1 && (!SnapshotUnmap || Size > FOZ_REF_MAGIC_SIZE)) {
++      // Keep the live Unix mapping path. A Windows section covers only the
++      // existing prefix. Do not extend the file or expose page-rounded padding.
++      MappedBytes = ReadOnly || SnapshotUnmap ? static_cast<uint64_t>(Size) : BIG_MAPPING_SIZE;
++      CacheFileMapping = static_cast<uint8_t*>(FileMapper(Handle, MappedBytes));
++      UnmapView = SnapshotUnmap;
+     }
+
+     this->ReadOnly = ReadOnly;
+@@ -261,10 +294,7 @@
+   }
+
+   bool IndexedDB::ReadCacheBlob(uint64_t Offset, std::span<uint8_t> OutBlob) {
+-    if (CacheFileMapping && (ReadOnly || Offset + OutBlob.size() <= BIG_MAPPING_SIZE)) {
+-      if (Offset + OutBlob.size() > CacheFileSize) {
+-        return false;
+-      }
++    if (CacheFileMapping && Fits(Offset, OutBlob.size(), MappedBytes) && Fits(Offset, OutBlob.size(), CacheFileSize)) {
+       // todo could reduce copies by having a private mapping for relocs, etc
+       memcpy(OutBlob.data(), CacheFileMapping + Offset, OutBlob.size());
+       return true;
+@@ -280,7 +310,7 @@
+       return false;
+     }
+
+-    if (MaxSizeReached || CacheFileSize + Blob.size() >= MaxFileSize) {
++    if (MaxSizeReached || !CanAppend(CacheFileSize, Blob.size(), MaxFileSize)) {
+       MaxSizeReached = true;
+       return false;
+     }
+@@ -294,7 +324,7 @@
+     // write cache side first so we get offset for index
+     std::span<const uint8_t> BlobChunks[] = {Blob};
+     uint64_t BlobOffset = 0;
+-    if (!CacheFOZ.WriteBlob(UniqueKey, BlobChunks, BlobOffset)) {
++    if (!CacheFOZ.WriteBlob(UniqueKey, BlobChunks, BlobOffset, MaxFileSize)) {
+       CacheFOZ.Unlock();
+       IndexFOZ.Unlock();
+       return false;
+@@ -319,10 +349,8 @@
+     CacheFOZ.Unlock();
+     IndexFOZ.Unlock();
+
+-    // publish new file size for memory-mapped reads
+-    if (CacheFileMapping) {
+-      CacheFileSize = BlobOffset + Blob.size();
+-    }
++    // Also enforce the configured limit when the mapping was disabled or failed.
++    CacheFileSize = BlobOffset + Blob.size();
+
+     return true;
+   }
+@@ -358,6 +386,12 @@
+
+   FEX_DEFAULT_VISIBILITY void SetFileMapper(FileMapperFunc Func) {
+     FileMapper = Func;
++    SnapshotUnmap = nullptr;
++  }
++
++  FEX_DEFAULT_VISIBILITY void SetSnapshotMapper(FileMapperFunc Map, UnmapViewFunc Unmap) {
++    FileMapper = Map;
++    SnapshotUnmap = Unmap;
+   }
+
+   static inline void PruneStaleEntries(std::string_view CacheBase, std::string_view MachineBucketHash) {
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -800,6 +800,32 @@
+   FEX::Windows::UnixLib::Init(NtDll);
+   if (FEX::Windows::UnixLib::Available()) {
+     FEXCore::DiskCache::SetFileMapper(FEX::Windows::UnixLib::MapFile);
++  } else if (IsWine) {
++    // The Bionic Wine build may lack libarm64ecfex.so. Use only ntdll, as
++    // kernel32 is not ready during emulator initialization.
++    FEXCore::DiskCache::SetSnapshotMapper(
++      [](HANDLE File, uint64_t Bytes) -> void* {
++        if (!Bytes || Bytes > SIZE_MAX) {
++          return nullptr;
++        }
++        HANDLE Section {};
++        if (!NT_SUCCESS(NtCreateSection(&Section, SECTION_MAP_READ, nullptr, nullptr, PAGE_READONLY, SEC_COMMIT, File))) {
++          return nullptr;
++        }
++        void* Base {};
++        SIZE_T Size = Bytes;
++        const auto Status = NtMapViewOfSection(Section, NtCurrentProcess(), &Base, 0, 0, nullptr, &Size, ViewUnmap, 0, PAGE_READONLY);
++        NtClose(Section);
++        if (!NT_SUCCESS(Status)) {
++          return nullptr;
++        }
++        if (Size < Bytes) {
++          NtUnmapViewOfSection(NtCurrentProcess(), Base);
++          return nullptr;
++        }
++        return Base;
++      },
++      [](void* Base) { NtUnmapViewOfSection(NtCurrentProcess(), Base); });
+   }
+
+   {

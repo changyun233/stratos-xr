@@ -9,8 +9,8 @@ case "${1:-window}" in
     mirror-small) exe=StratosMirror.exe; report=mirror.txt ;;
     mirror-restore) exe=StratosRestore.exe; report=mirror.txt ;;
     sm67) exe=StratosSM67.exe; report=sm67.txt ;;
-    progress|watch) exe= ;;
-    *) echo 'Usage: scripts/live-probe.sh [window|focus|sm67|progress|watch|toggle-vr|mirror-small|mirror-restore] [SERIAL]' >&2; exit 2 ;;
+    progress|watch|foreground) exe= ;;
+    *) echo 'Usage: scripts/live-probe.sh [window|focus|foreground|sm67|progress|watch|toggle-vr|mirror-small|mirror-restore] [SERIAL]' >&2; exit 2 ;;
 esac
 serial=${2:-$(adb get-serialno)}
 device=(adb -s "$serial")
@@ -20,6 +20,10 @@ pid=$("${device[@]}" shell -T ps -A -o PID,NAME | awk '/MSFS2024.*FlightSimulato
 app=(shell -T run-as com.winlator.cmod)
 base=files/imagefs/home/xuser/.wine/drive_c/stratos-xr
 "${device[@]}" "${app[@]}" sh -ec "'test -s $base/MSFS2024.build && test -r /proc/$pid/maps && grep -q libmap_merge_shim.so /proc/$pid/maps'"
+if [[ ${1:-window} == foreground ]]; then
+    "${device[@]}" shell -T sh -es "$pid" < tools/android/window-focus.sh
+    exit
+fi
 if [[ $exe == StratosToggleVR.exe || $exe == StratosMirror.exe || $exe == StratosRestore.exe ]]; then
     "${device[@]}" "${app[@]}" sh -es <<'GUARD'
 cd files/imagefs/home
@@ -68,6 +72,8 @@ fex_config=$(tr '\000' '\n' < "/proc/$1/environ" | sed -n 's|^FEX_APP_CONFIG=C:/
 case "$fex_config" in
     fex-window.json) cache=fex-msfs ;;
     fex-short.json) cache=fex-short ;;
+    fex-compact.json) cache=fex-compact ;;
+    fex-view.json) cache=fex-view ;;
     fex-reuse.json) cache=fex-reuse ;;
     *) cache= ;;
 esac

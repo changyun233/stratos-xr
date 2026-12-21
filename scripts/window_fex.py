@@ -22,6 +22,7 @@ TARGET = DRIVE + "/windows/system32/libarm64ecfex.dll"
 SAVE = HOME + "/.window-fex"
 PROBE = "StratosReuseProbe"
 BINARY = Path("fexbuild/Bin/libarm64ecfex.dll")
+BUILDS = {"reuse": "window-current", "view": "view-current", "compact": "current"}
 DESKTOP = DRIVE + "/users/xuser/Desktop/"
 READY = CHECK + IDLE + """
 test "$(readlink files/imagefs/home/xuser)" = ./xuser-4
@@ -61,8 +62,11 @@ mv -f "$tmp" "$t"
 """)
         return
     baseline = sha((ROOT / "build/fibers/current" / BINARY).read_bytes())
-    new = (ROOT / "build/fibers/window-current" / BINARY).read_bytes()
-    if sha(new) == baseline or new[64:81] != b"Wine builtin DLL\0" or b"FEX_REUSEDEBUGBUFFER\0" not in new:
+    view = action == "install-view"
+    build = BUILDS["view" if view else "reuse"]
+    new = (ROOT / "build/fibers" / build / BINARY).read_bytes()
+    marker = b"SetSnapshotMapper" if view else b"FEX_REUSEDEBUGBUFFER\0"
+    if sha(new) == baseline or new[64:81] != b"Wine builtin DLL\0" or marker not in new:
         raise ValueError("Build the alternate emulator first")
     private(guard + f"""
 test "$(digest "$t")" = {baseline}
@@ -94,7 +98,7 @@ test -f {path} && test "$(sha256sum {path} | cut -d' ' -f1)" = {sha(data)}
 """, data)
 
 
-def variant(data):
+def variant(data, mode="reuse"):
     env = [x for x in data.splitlines() if x.startswith(b"envVars=")]
     old = b"FEX_APP_CONFIG=C:/stratos-xr/fex-window.json"
     if (len(env) != 1 or b"stratosWindow=1" not in data.splitlines()
@@ -104,30 +108,87 @@ def variant(data):
             or b"FEX_REUSEDEBUGBUFFER=" in env[0] or b"FEX_DISKCACHE=" in env[0]
             or b"libstratos_pages.so" not in env[0] or b"libmap_merge_shim.so" not in env[0]):
         raise ValueError("Expected the cache-enabled isolated window with page sharing")
-    new = env[0].replace(old, b"FEX_APP_CONFIG=C:/stratos-xr/fex-reuse.json")
+    if mode not in BUILDS:
+        raise ValueError("Unknown FEX variant")
+    config = f"fex-{mode}.json".encode()
+    new = env[0].replace(old, b"FEX_APP_CONFIG=C:/stratos-xr/" + config)
+    if mode == "compact":
+        # Let the game-specific override win. All other apps keep the original limit.
+        new = b"envVars=" + b" ".join(x for x in new[8:].split(b" ") if x != b"FEX_MAXINST=500")
     return data.replace(env[0], new, 1)
 
 
-def prepare():
-    digest = sha((ROOT / "build/fibers/window-current" / BINARY).read_bytes())
+def check_build(mode):
+    build = BUILDS[mode]
+    digest = sha((ROOT / "build/fibers" / build / BINARY).read_bytes())
     private(f"""test "$(sha256sum {TARGET} | cut -d' ' -f1)" = {digest}""")
-    desktop = variant(private("cat " + SHORTCUT))
+
+
+def prepare(mode):
+    check_build(mode)
+    desktop = variant(private("cat " + SHORTCUT), mode)
     config = json.loads((ROOT / "configs/fex-window.json").read_bytes())
     if config != json.loads(private(f"cat {BASE}/fex-window.json")):
         raise ValueError("Unexpected baseline FEX config")
     game = config["AppOverrides"]["FlightSimulator2024.exe"]
-    game.update(ReuseDebugBuffer="1", DiskCachePath="C:/stratos-xr/fex-reuse/")
-    private(f"test ! -L {BASE}/fex-reuse && mkdir -p {BASE}/fex-reuse")
-    stage(f"{BASE}/fex-reuse.json", (json.dumps(config, indent=2) + "\n").encode())
-    stage(DESKTOP + "StratosReuse.desktop", desktop)
+    if mode == "compact":
+        config["Config"]["MaxInst"] = "500"
+        game["MaxInst"] = "128"
+    elif mode == "view":
+        game["DiskCacheFileMapping"] = "1"
+        # Take a private snapshot once. Never let this experiment modify the baseline.
+        private(f"""
+cd {BASE}
+test ! -L fex-view && test ! -L fex-msfs && test -d fex-msfs || exit 1
+if test ! -e fex-view; then
+    other=$(find fex-msfs ! -type f ! -type d -print)
+    test -z "$other"
+    tmp=$(mktemp -d snapshot.XXXXXX)
+    cp -R fex-msfs/. "$tmp/"
+    mv -n "$tmp" fex-view
+fi
+""")
+    else:
+        game["ReuseDebugBuffer"] = "1"
+    cache = "fex-" + mode
+    game["DiskCachePath"] = f"C:/stratos-xr/{cache}/"
+    private(f"test ! -L {BASE}/{cache} && mkdir -p {BASE}/{cache}")
+    stage(f"{BASE}/{cache}.json", (json.dumps(config, indent=2) + "\n").encode())
+    stage(DESKTOP + f"Stratos{mode.title()}.desktop", desktop)
 
 
-def probe(enabled):
-    name = PROBE + ("On" if enabled else "Off")
-    desktop = shortcut(4, True, host=PROBE + ".exe",
-                       extra_env={"FEX_REUSEDEBUGBUFFER": str(int(enabled)), "WINEDEBUG": "-all",
-                                  "FEX_TSOENABLED": "1", "FEX_MULTIBLOCK": "1", "FEX_MAXINST": "500"})
-    stage(BASE + "/" + PROBE + ".exe", (ROOT / "build" / (PROBE + ".exe")).read_bytes())
+def probe(action):
+    limit_test = action == "probe-limit"
+    view = action == "probe-view" or limit_test
+    directory_name, limit = ("limit-test", 4096) if limit_test else ("view-test", 65536)
+    check_build("view" if view else "reuse")
+    env = {"WINEDEBUG": "-all", "FEX_TSOENABLED": "1", "FEX_MULTIBLOCK": "1", "FEX_MAXINST": "500"}
+    if view:
+        name = "StratosLimitProbe" if limit_test else "StratosViewProbe"
+        exe = "StratosViewProbe.exe"
+        settings = "limit-probe.json" if limit_test else "view-probe.json"
+        env["FEX_APP_CONFIG"] = f"C:/stratos-xr/{settings}"
+        warm = bool(private(f"""
+test ! -L {BASE}/{directory_name} || exit 1
+mkdir -p {BASE}/{directory_name}
+cd {BASE}/{directory_name}
+for f in */RWCacheDB_*.foz; do
+    case "$f" in *_idx.foz) continue;; esac
+    if test -f "$f" && test "$(stat -c %s "$f")" -gt 16; then echo warm; fi
+done
+"""))
+        config = {"Config": {"DiskCache": "0"}, "AppOverrides": {exe: {
+            "DiskCache": "1", "DiskCachePath": f"C:/stratos-xr/{directory_name}/",
+            "DiskCacheFileMapping": str(int(not limit_test)), "DiskCachePruneStaleEntries": "0",
+            "DiskCacheMaxFileSize": str(limit)}}}
+        stage(BASE + "/" + settings, json.dumps(config).encode())
+    else:
+        enabled = action == "probe-on"
+        name = PROBE + ("On" if enabled else "Off")
+        exe = PROBE + ".exe"
+        env["FEX_REUSEDEBUGBUFFER"] = str(int(enabled))
+    desktop = shortcut(4, True, host=exe, extra_env=env)
+    stage(BASE + "/" + exe, (ROOT / "build" / exe).read_bytes())
     stage(DESKTOP + name + ".desktop", desktop)
     report = BASE + "/reuse-probe.txt"
     directory = private(f"test ! -L {report}; : >{report}; pwd").decode().strip()
@@ -140,19 +201,48 @@ def probe(enabled):
         match = re.fullmatch(rb"start\nresult=pass hits=128 calls=576 elapsedMs=(\d+)\n", result)
         if match:
             print(name, "passed in", int(match[1]), "ms")
+            if view:
+                check_view(warm and not limit_test, directory_name, limit)
             return
     raise ValueError("No complete passing context probe")
 
 
+def check_view(expect_view, directory_name="view-test", limit=65536):
+    # Only count read-only, non-executable views belonging to the synthetic test.
+    result = subprocess.check_output(["adb", "shell", "-T", shlex.join([
+        "run-as", APP, "sh", "-ec", CHECK + f"""
+cd {BASE}/{directory_name}
+set -- */RWCacheDB_*.foz
+for f in "$@"; do
+    case "$f" in *_idx.foz) continue;; esac
+    n=$(stat -c %s "$f")
+    test "$n" -gt 16 && test "$n" -le {limit} || exit 1
+    echo "Probe FOZ bytes: $n"
+done
+p=$(ps -A -o PID,NAME | awk '/StratosViewProbe[.]exe$/ {{print $1}}')
+test -n "$p"
+awk '/stratos-xr\\/{directory_name}\\/.*[.]foz/ {{if ($2 !~ /^r--/) exit 1; ++n}}
+     END {{print "Read-only probe views:", n+0}}' /proc/$p/maps
+"""])]).decode()
+    sizes = re.findall(r"^Probe FOZ bytes: (\d+)$", result, re.M)
+    views = re.search(r"^Read-only probe views: (\d+)$", result, re.M)
+    if len(sizes) != 1 or not 16 < int(sizes[0]) <= limit:
+        raise ValueError("Expected a single probe data file within the configured limit")
+    if not views or bool(int(views[1])) != expect_view:
+        raise ValueError(f"Unexpected view count for {directory_name}: {result.strip()}")
+    print(result.strip())
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["install", "restore", "reuse", "probe-on", "probe-off"])
+    parser.add_argument("action", choices=["install", "install-view", "restore", *BUILDS,
+                                          "probe-on", "probe-off", "probe-view", "probe-limit"])
     args = parser.parse_args()
     try:
-        if args.action == "reuse":
-            prepare()
+        if args.action in BUILDS:
+            prepare(args.action)
         elif args.action.startswith("probe-"):
-            probe(args.action == "probe-on")
+            probe(args.action)
         else:
             runtime(args.action)
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:

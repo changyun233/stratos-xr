@@ -3,7 +3,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/../build/fibers"
 src=$(readlink -f current/fex-src)
-patch=$PWD/../../patches/fex/window-debug-buffer.patch
+case ${1:-reuse} in
+    reuse) patch=window-debug-buffer.patch; link=window-current ;;
+    view) patch=arm64ec-foz-view.patch; link=view-current ;;
+    *) echo 'Usage: scripts/build-window-fex.sh [reuse|view]' >&2; exit 2 ;;
+esac
+patch=$PWD/../../patches/fex/$patch
 if [[ ! -f "$src/Source/Windows/ARM64EC/Module.cpp" ]] ||
    [[ $(git -C "$src" rev-parse HEAD) != 14c92681f4d62cf84d901460e0358de09c8847a7 ]] ||
    ! grep -q 'BOOL CurrentX64DebugContext' "$src/Source/Windows/ARM64EC/Module.cpp"; then
@@ -19,4 +24,4 @@ cmake -G Ninja -S fex-src -B fexbuild -DCMAKE_TOOLCHAIN_FILE="$out/fex-src/Data/
     -DMINGW_TRIPLE=arm64ec-w64-mingw32 -DCMAKE_BUILD_TYPE=Release -DENABLE_LTO=False -DBUILD_TESTING=OFF \
     -DENABLE_ASSERTIONS=OFF -DBUILD_FEXCONFIG=OFF -DTUNE_CPU=generic -DTUNE_ARCH=generic
 ninja -j"${JOBS:-8}" -C fexbuild arm64ecfex
-ln -sfnT "${out##*/}" ../window-current
+ln -sfnT "${out##*/}" "../$link"

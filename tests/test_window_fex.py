@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -17,6 +18,7 @@ class WindowFexTest(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         root = Path(scratch.name)
+        self.root = root
         self.target = root / fex.TARGET
         self.target.parent.mkdir(parents=True)
         self.target.write_bytes(b"test")
@@ -53,3 +55,76 @@ class WindowFexTest(unittest.TestCase):
                 fex.variant(self.desktop.replace(marker, b""))
         with self.assertRaises(ValueError):
             fex.variant(self.desktop.replace(b"envVars=", b"envVars=FEX_REUSEDEBUGBUFFER=1 "))
+
+    def setup_profile(self):
+        root = self.root
+        base = root / fex.BASE
+        desktop = root / fex.SHORTCUT
+        desktop.parent.mkdir(parents=True)
+        desktop.write_bytes(self.desktop)
+        base.mkdir()
+        config = Path(__file__).resolve().parents[1] / "configs/fex-window.json"
+        (root / "configs").mkdir()
+        (root / "configs/fex-window.json").write_bytes(config.read_bytes())
+        (base / "fex-window.json").write_bytes(config.read_bytes())
+        return base, desktop, config
+
+    def test_compact_profile_keeps_baseline_and_client_settings(self):
+        base, desktop, config = self.setup_profile()
+        fex.prepare("compact")
+        fex.prepare("compact")
+        self.assertEqual(desktop.read_bytes(), self.desktop)
+        self.assertEqual((base / "fex-window.json").read_bytes(), config.read_bytes())
+        copy = desktop.with_name("StratosCompact.desktop").read_bytes()
+        self.assertNotIn(b"FEX_MAXINST=", copy)
+        self.assertIn(b"FEX_APP_CONFIG=C:/stratos-xr/fex-compact.json", copy)
+        settings = json.loads((base / "fex-compact.json").read_bytes())
+        self.assertEqual(settings["Config"], {"DiskCache": "0", "MaxInst": "500"})
+        self.assertEqual(list(settings["AppOverrides"]), ["FlightSimulator2024.exe"])
+        game = settings["AppOverrides"]["FlightSimulator2024.exe"]
+        self.assertEqual(game["MaxInst"], "128")
+        self.assertEqual(game["DiskCachePath"], "C:/stratos-xr/fex-compact/")
+        self.assertNotIn("ReuseDebugBuffer", game)
+        self.assertTrue((base / "fex-compact").is_dir())
+
+    def test_view_copies_once_and_never_shares_writes(self):
+        base, desktop, config = self.setup_profile()
+        lib = self.root / "build/fibers/view-current" / fex.BINARY
+        lib.parent.mkdir(parents=True)
+        lib.write_bytes(b"MZ".ljust(64) + b"Wine builtin DLL\0SetSnapshotMapper")
+        fex.runtime("install-view")
+        source = base / "fex-msfs/test.foz"
+        source.parent.mkdir()
+        source.write_bytes(b"original")
+        link = source.with_name("link")
+        link.symlink_to(source)
+        with self.assertRaises(subprocess.CalledProcessError):
+            fex.prepare("view")
+        link.unlink()
+        fex.prepare("view")
+        copied = base / "fex-view/test.foz"
+        self.assertEqual(copied.read_bytes(), source.read_bytes())
+        copied.write_bytes(b"new cache")
+        fex.prepare("view")
+        self.assertEqual(copied.read_bytes(), b"new cache")
+        self.assertEqual(source.read_bytes(), b"original")
+        expected = json.loads(config.read_bytes())
+        expected["AppOverrides"]["FlightSimulator2024.exe"].update(
+            DiskCacheFileMapping="1", DiskCachePath="C:/stratos-xr/fex-view/")
+        self.assertEqual(expected, json.loads((base / "fex-view.json").read_bytes()))
+        self.assertEqual(desktop.with_name("StratosView.desktop").read_bytes(),
+                         self.desktop.replace(b"fex-window", b"fex-view"))
+        fex.runtime("restore")
+        self.assertEqual(self.target.read_bytes(), b"test")
+
+    def test_view_probe_requires_warm_mapping_and_bounded_file(self):
+        with patch.object(subprocess, "check_output") as shell:
+            for warm in (False, True):
+                shell.return_value = f"Probe FOZ bytes: 65536\nRead-only probe views: {int(warm)}\n".encode()
+                fex.check_view(warm)
+                with self.assertRaises(ValueError):
+                    fex.check_view(not warm)
+            for size in (16, 65537):
+                shell.return_value = f"Probe FOZ bytes: {size}\nRead-only probe views: 1\n".encode()
+                with self.assertRaises(ValueError):
+                    fex.check_view(True)
