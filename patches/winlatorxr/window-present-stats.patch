@@ -1,0 +1,72 @@
+--- a/app/src/main/java/com/winlator/cmod/xserver/extensions/PresentExtension.java
++++ b/app/src/main/java/com/winlator/cmod/xserver/extensions/PresentExtension.java
+@@ -3,4 +3,5 @@
+ import static com.winlator.cmod.xserver.XClientRequestHandler.RESPONSE_CODE_SUCCESS;
+
++import android.util.Log;
+ import android.util.SparseArray;
+
+@@ -37,4 +38,24 @@
+     private SyncExtension syncExtension;
+
++    // Enable log.tag.StratosPresent=DEBUG before creating the X server.
++    // PRESENT_PIXMAP requests are serialized by WINDOW_MANAGER. Count only
++    // full-size benchmark windows, never window names or client identifiers.
++    private static final String TAG = "StratosPresent";
++    private final boolean tracePresent = Log.isLoggable(TAG, Log.DEBUG);
++    private long sinceNs, waitNs, maxWaitNs, copyNs;
++    private int flips, copies, mismatches, waits, failedWaits;
++
++    private void reportIfDue(long now) {
++        if (sinceNs == 0) sinceNs = now;
++        if (now - sinceNs < 5000000000L) return;
++        Log.d(TAG, "1920x1080 ms=" + (now - sinceNs) / 1000000 + " flip=" + flips
++                + " copy=" + copies + " sizeMismatch=" + mismatches + " copyUs=" + copyNs / 1000
++                + " nonzeroFence=" + waits + " waitFailed=" + failedWaits
++                + " waitUs=" + waitNs / 1000 + " maxWaitUs=" + maxWaitNs / 1000);
++        sinceNs = now;
++        flips = copies = mismatches = waits = failedWaits = 0;
++        waitNs = maxWaitNs = copyNs = 0;
++    }
++
+     private static class PendingIdle {
+         private Window window;
+@@ -140,5 +161,18 @@
+         // safe below - without it the GL consumer can sample a buffer before the producer's
+         // write to it has actually completed on the GPU.
+-        if (syncExtension != null) syncExtension.awaitFenceById(waitFence, WAIT_FENCE_TIMEOUT_MS);
++        boolean measure = tracePresent && content.width == 1920 && content.height == 1080;
++        if (measure) reportIfDue(System.nanoTime());
++        if (syncExtension != null) {
++            boolean traceWait = measure && waitFence != 0;
++            long start = traceWait ? System.nanoTime() : 0;
++            boolean ready = syncExtension.awaitFenceById(waitFence, WAIT_FENCE_TIMEOUT_MS);
++            if (traceWait) {
++                long elapsed = System.nanoTime() - start;
++                waits++;
++                if (!ready) failedWaits++;
++                waitNs += elapsed;
++                maxWaitNs = Math.max(maxWaitNs, elapsed);
++            }
++        }
+
+         boolean canFlip = xOff == 0 && yOff == 0
+@@ -168,4 +202,5 @@
+
+                 sendCompleteNotify(window, serial, Kind.PIXMAP, Mode.FLIP, ust, msc);
++                if (measure) flips++;
+
+                 // Defer idle-notify by one present cycle: `content` was still aliased onto
+@@ -183,5 +218,12 @@
+                 pendingIdles.put(windowId, current);
+             } else {
++                long copyStart = measure ? System.nanoTime() : 0;
+                 content.copyArea((short)0, (short)0, xOff, yOff, pixmap.drawable.width, pixmap.drawable.height, pixmap.drawable);
++                if (measure) {
++                    copies++;
++                    copyNs += System.nanoTime() - copyStart;
++                    if (pixmap.drawable.width != content.width || pixmap.drawable.height != content.height)
++                        mismatches++;
++                }
+                 sendIdleNotify(window, pixmap, serial, idleFence);
+                 sendCompleteNotify(window, serial, Kind.PIXMAP, Mode.COPY, ust, msc);

@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Prepare the opt-in, native-resolution window benchmark on the isolated PICO."""
+import argparse
+import re
+import subprocess
+
+if __package__:
+    from .window_fex import BASE, DESKTOP, DRIVE, HOME, ROOT, WINDOW, check_build, private, sha, stage
+else:
+    from window_fex import BASE, DESKTOP, DRIVE, HOME, ROOT, WINDOW, check_build, private, sha, stage
+
+SAVE = HOME + "/.window-1080"
+CFG = DRIVE + "/users/xuser/AppData/Roaming/Microsoft Flight Simulator 2024/UserCfg.opt"
+ENTRY = DESKTOP + "Stratos1080.desktop"
+LIBS = {
+    "mfmediaengine.dll": ("mf/window-current", "e2ae05241e02fc28e8c9571bf50f95a7ca75de3f2768a3b4aa2e9233aecf4b88"),
+    "d3d12core.dll": ("window-present", "edee50490736cc3d5ef3283643be5af6bdedf13f5e234d29287c31656e6f533d"),
+}
+VIDEO = {
+    b"Resolution": b"1920 1080", b"FullScreenResolution": b"1920 1080",
+    b"FullscreenBorderless": b"1", b"PrimaryScaling": b"1.000000", b"SecondaryScaling": b"1.000000",
+    b"DynamicSettings": b"0", b"FrameGeneration": b"NONE", b"FrameLimiter": b"0",
+}
+
+
+def profile(data):
+    lines = data.splitlines(keepends=True)
+    if not lines or lines[0].strip() != b"Version 66":
+        raise ValueError("Unknown UserCfg version")
+    seen = set()
+    section = False
+    for i, line in enumerate(lines):
+        if line.strip() == b"{Video":
+            section = True
+        elif line.strip() == b"}":
+            section = False
+        elif section:
+            match = re.fullmatch(rb"([ \t]*)(\w+)([ \t]+)(.+?)([ \t\r\n]*)", line)
+            if not match:
+                continue
+            key = match[2]
+            if key in seen:
+                raise ValueError("Duplicate video option")
+            seen.add(key)
+            if key == b"AntiAliasing" and match[4] != b"TAA":
+                raise ValueError("Expected existing TAA profile")
+            if key in VIDEO:
+                lines[i] = match[1] + key + match[3] + VIDEO[key] + match[5]
+    if not set(VIDEO).union({b"AntiAliasing"}) <= seen or section:
+        raise ValueError("Incomplete video section")
+    return b"".join(lines)
+
+
+def shortcut(original):
+    rows = original.splitlines()
+    required = {b"screenSize=1280x720", b"stratosWindow=1", b"mapMergeShim=1", b"container_id=4"}
+    for item in required:
+        prefix = item.split(b"=", 1)[0] + b"="
+        if [x for x in rows if x.startswith(prefix)] != [item]:
+            raise ValueError("Missing or conflicting window setting")
+    if b"StratosUITest.exe" not in original:
+        raise ValueError("Expected isolated 2D window")
+    env, = (x for x in rows if x.startswith(b"envVars="))
+    fields = env[8:].split()
+    keys = [x.partition(b"=")[0] for x in fields if x]
+    if len(set(keys)) != len(keys):
+        raise ValueError("Duplicate environment setting")
+    if (b"DXVK_CONFIG=dxgi.maxDeviceMemory=4096;dxgi.maxSharedMemory=5120" not in fields
+            or b"FEX_APP_CONFIG=C:/stratos-xr/fex-view.json" not in fields
+            or b"libstratos_pages.so" not in env or b"libmap_merge_shim.so" not in env
+            or b"VKD3D_WINDOW_PRESENT=" in env):
+        raise ValueError("Unexpected benchmark environment")
+    updates = {b"screenSize=1280x720": b"screenSize=1920x1080",
+               env: env + b" VKD3D_WINDOW_PRESENT=1"}
+    return b"".join(updates.get(line, line) + raw[len(line):]
+                    for raw, line in zip(original.splitlines(keepends=True), rows))
+
+
+def install():
+    check_build("view")
+    desktop = shortcut(private("cat " + DESKTOP + "StratosView.desktop"))
+    original = private(f'test ! -L "{CFG}"; cat "{CFG}"')
+    new = profile(original)
+    private(f'test ! -L {SAVE}; mkdir -p {SAVE}')
+    files = {}
+    for name, (directory, digest) in LIBS.items():
+        data = (ROOT / "build" / directory / name).read_bytes()
+        if (not data.startswith(b"MZ") or sha(data) == digest
+                or (name == "d3d12core.dll" and b"VKD3D_WINDOW_PRESENT" not in data)
+                or (name == "mfmediaengine.dll" and
+                    (data[64:81] != b"Wine builtin DLL\0" or b"Queued session shutdown" not in data))):
+            raise ValueError("Missing alternate " + name)
+        files[name] = data
+    # Check all originals first. Independently staged files make a partial install resumable.
+    private("".join(f"""
+t={DRIVE}/windows/system32/{name}
+test -f "$t" && test ! -L "$t" || exit 1
+case "$(sha256sum "$t" | cut -d' ' -f1)" in
+    {LIBS[name][1]}|{sha(data)}) ;;
+    *) exit 1 ;;
+esac
+""" for name, data in files.items()))
+    for name, data in files.items():
+        stage(f"{SAVE}/{name}.{sha(data)}", data)
+    stage(ENTRY, desktop)
+    private(f"""
+cd {SAVE}
+test ! -L original.opt
+if test ! -e original.opt; then cp -p "$OLDPWD/{CFG}" original.opt; fi
+test -s original.opt
+""")
+    for name, data in files.items():
+        private(f"""
+t={DRIVE}/windows/system32/{name}
+b={SAVE}/{name}.original
+test ! -L "$b"
+if test ! -e "$b"; then cp -p "$t" "$b"; fi
+test "$(sha256sum "$b" | cut -d' ' -f1)" = {LIBS[name][1]}
+tmp=$(mktemp "$t.XXXXXX")
+cp {SAVE}/{name}.{sha(data)} "$tmp"
+chmod 700 "$tmp"
+test "$(sha256sum "$tmp" | cut -d' ' -f1)" = {sha(data)}
+mv -f "$tmp" "$t"
+""")
+    private(f"""
+cfg="{CFG}"
+tmp=$(mktemp "$cfg.XXXXXX")
+cat >"$tmp"
+test "$(sha256sum "$tmp" | cut -d' ' -f1)" = {sha(new)}
+test "$(sha256sum "$cfg" | cut -d' ' -f1)" = {sha(original)}
+mv -f "$tmp" "$cfg"
+""", new)
+    print("Prepared Stratos1080, 1920x1080 TAA 100%, fixed quality, no frame generation")
+
+
+def launch():
+    check_build("view")
+    if private(f"cat {ENTRY}") != shortcut(private("cat " + DESKTOP + "StratosView.desktop")):
+        raise ValueError("Benchmark shortcut changed")
+    raw = private(f'cat "{CFG}"')
+    if profile(raw) != raw:
+        raise ValueError("Restore native resolution before starting")
+    for name, (directory, _) in LIBS.items():
+        expected = sha((ROOT / "build" / directory / name).read_bytes())
+        private(f'test "$(sha256sum {DRIVE}/windows/system32/{name} | cut -d" " -f1)" = {expected}')
+    directory = private(f"""
+test -d {SAVE} && test ! -L {SAVE} || exit 1
+for mark in finish ready; do
+    f={BASE}/$mark
+    if test -e "$f"; then
+        test -f "$f" && test ! -L "$f" || exit 1
+        mv "$f" "$(mktemp {SAVE}/$mark.XXXXXX)"
+    fi
+done
+pwd
+""").decode().strip()
+    subprocess.run(["adb", "shell", "am", "start", "-W", "-n", WINDOW, "--ei", "container_id", "4",
+                    "--es", "shortcut_path", directory + "/" + ENTRY, "--es", "shortcut_name", "Stratos1080"],
+                   check=True)
+
+
+def restore():
+    # Preserve the most recent game-written options outside the synced directory.
+    script = f'test -d {SAVE} && test ! -L {SAVE} || exit 1\n'
+    copies = []
+    for name, (directory, digest) in LIBS.items():
+        installed = sha((ROOT / "build" / directory / name).read_bytes())
+        t, b = f"{DRIVE}/windows/system32/{name}", f"{SAVE}/{name}.original"
+        script += f"""
+test ! -L {t} && test ! -L {b} || exit 1
+test "$(sha256sum {b} | cut -d' ' -f1)" = {digest}
+case "$(sha256sum {t} | cut -d' ' -f1)" in {installed}|{digest}) ;; *) exit 1 ;; esac
+"""
+        copies.append((t, b))
+    script += f"""
+test -s {SAVE}/original.opt && test ! -L {SAVE}/original.opt && test ! -L "{CFG}" || exit 1
+backup=$(mktemp -d {SAVE}/before-restore.XXXXXX)
+cp -p "{CFG}" "$backup/UserCfg.opt"
+"""
+    for t, b in copies + [(CFG, SAVE + "/original.opt")]:
+        script += f'tmp=$(mktemp "{t}.XXXXXX")\ncp -p "{b}" "$tmp"\ncmp "{b}" "$tmp"\nmv -f "$tmp" "{t}"\n'
+    script += f'if test -f {ENTRY}; then mv {ENTRY} "$backup/"; fi\n'
+    script += f'mv {SAVE}/original.opt "$backup/"\n'
+    private(script)
+    print("Restored window libraries and options. FEX has its own restore command.")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = {"install": install, "restore": restore, "launch": launch}
+    parser.add_argument("action", choices=actions)
+    args = parser.parse_args()
+    try:
+        actions[args.action]()
+    except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+        parser.exit(1, f"1080p profile error: {exc}\n")

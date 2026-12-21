@@ -1,0 +1,95 @@
+--- a/dlls/mfmediaengine/main.c
++++ b/dlls/mfmediaengine/main.c
+@@ -39,6 +39,7 @@
+ #include "wine/debug.h"
+
+ WINE_DEFAULT_DEBUG_CHANNEL(mfplat);
++WINE_DECLARE_DEBUG_CHANNEL(stratosmedia);
+
+ static BOOL mf_array_reserve(void **elements, size_t *capacity, size_t count, size_t size)
+ {
+@@ -940,12 +941,32 @@
+     PROPVARIANT rate;
+     HRESULT hr;
+
++    /* BeginGetEvent always uses NULL state. Our final work item holds both
++     * the engine (through iface) and the session until teardown is complete. */
++    if (IMFAsyncResult_GetStateNoAddRef(result) == (IUnknown *)engine->session)
++    {
++        TRACE_(stratosmedia)("Session shutdown started.\n");
++        hr = IMFMediaSession_Shutdown(engine->session);
++        TRACE_(stratosmedia)("Session shutdown finished, hr %#lx.\n", hr);
++        return hr;
++    }
++
+     if (FAILED(hr = IMFMediaSession_EndGetEvent(engine->session, result, &event)))
+     {
+         WARN("Failed to get session event, hr %#lx.\n", hr);
+         goto failed;
+     }
+
++    /* Events queued before Shutdown may arrive after presentation teardown. */
++    EnterCriticalSection(&engine->cs);
++    if (engine->flags & FLAGS_ENGINE_SHUT_DOWN)
++    {
++        LeaveCriticalSection(&engine->cs);
++        IMFMediaEvent_Release(event);
++        return S_OK;
++    }
++    LeaveCriticalSection(&engine->cs);
++
+     if (FAILED(hr = IMFMediaEvent_GetType(event, &event_type)))
+     {
+         WARN("Failed to get event type, hr %#lx.\n", hr);
+@@ -1029,7 +1050,10 @@
+             break;
+
+         case MEEndOfPresentationSegment:
+-            video_frame_sink_notify_end_of_presentation_segment(engine->presentation.frame_sink);
++            EnterCriticalSection(&engine->cs);
++            if (engine->presentation.frame_sink)
++                video_frame_sink_notify_end_of_presentation_segment(engine->presentation.frame_sink);
++            LeaveCriticalSection(&engine->cs);
+             break;
+
+         case MESessionRateChanged:
+@@ -1114,7 +1138,8 @@
+     switch (event)
+     {
+         case MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY:
+-            IMFMediaEngineNotify_EventNotify(engine->callback, event, 0, 0);
++            if (!(engine->flags & FLAGS_ENGINE_SHUT_DOWN))
++                IMFMediaEngineNotify_EventNotify(engine->callback, event, 0, 0);
+             break;
+         default:
+             ;
+@@ -2482,14 +2507,25 @@
+         hr = MF_E_SHUTDOWN;
+     else
+     {
++        BOOL active = !!engine->presentation.source;
++
+         media_engine_set_flag(engine, FLAGS_ENGINE_SHUT_DOWN, TRUE);
+         media_engine_clear_presentation(engine);
+-        /* critical section can not be held during shutdown, as shut down requires all pending
+-         * callbacks to complete, and some callbacks require this cs */
+         LeaveCriticalSection(&engine->cs);
+-        IMFMediaSession_Shutdown(engine->session);
+-        EnterCriticalSection(&engine->cs);
++
++        /* Session callbacks can hold session->cs while waiting for resources
++         * owned by the caller. Serialize shutdown behind them on the same
++         * standard MF queue, without blocking the presentation thread. */
++        if (!active || FAILED(MFPutWorkItem(MFASYNC_CALLBACK_QUEUE_STANDARD,
++                &engine->session_events, (IUnknown *)engine->session)))
++        {
++            TRACE_(stratosmedia)("Synchronous session shutdown.\n");
++            IMFMediaSession_Shutdown(engine->session);
++        }
++        else
++            TRACE_(stratosmedia)("Queued session shutdown.\n");
++        return S_OK;
+     }
+     LeaveCriticalSection(&engine->cs);
+
+     return hr;

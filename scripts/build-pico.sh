@@ -5,6 +5,10 @@ cd "$(dirname "$0")/.."
 root=$PWD
 src=external/WinlatorXR
 work=build/wxr
+if [[ ${1:-} == --window-present ]]; then
+    shift
+    work=build/wxr-present
+fi
 release=build/WinlatorXR-dawn-42.apk
 sha=94416eafc629a3a6a8937d0098c577b6020f7a5f9e25f47e3338d5accdf7eedb
 
@@ -41,6 +45,11 @@ patch --batch --forward --fuzz=0 -d "$work" -p1 <patches/winlatorxr/space-pro.pa
 patch --batch --forward --fuzz=0 -d "$work" -p1 <patches/winlatorxr/pico-ime.patch
 patch --batch --forward --fuzz=0 -d "$work" -p1 <patches/winlatorxr/pico-window.patch
 patch --batch --forward --fuzz=0 -d "$work" -p1 <patches/winlatorxr/fex-profile.patch
+if [[ $work == build/wxr-present ]]; then
+    sed -i 's/\r$//' "$work/app/src/main/"{cpp/winlator/gpu_image.c,java/com/winlator/cmod/xserver/extensions/PresentExtension.java}
+    patch --batch --forward --fuzz=0 -d "$work" -p1 <patches/winlatorxr/window-present-lifetime.patch
+    patch --batch --forward --fuzz=0 -d "$work" -p1 <patches/winlatorxr/window-present-stats.patch
+fi
 unzip -oq "$release" assets/imagefs.tzst assets/proton-9.0-{arm64ec,x86_64}.tzst -d "$work/app/src/main"
 cd "$work"
 ./gradlew --no-configuration-cache --max-workers=6 :app:assembleDebug "$@"

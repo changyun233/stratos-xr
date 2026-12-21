@@ -1,0 +1,62 @@
+--- a/app/src/main/cpp/winlator/gpu_image.c
++++ b/app/src/main/cpp/winlator/gpu_image.c
+@@ -67,4 +67,7 @@
+     glBindTexture(GL_TEXTURE_2D, 0);
+
++    // Drop the temporary import reference, just as on every error path.
++    // GPUImage owns the allocation or socket reference until destroy().
++    AHardwareBuffer_release(hardwareBuffer);
+     return imageKHR;
+ }
+--- a/app/src/main/java/com/winlator/cmod/xserver/extensions/PresentExtension.java
++++ b/app/src/main/java/com/winlator/cmod/xserver/extensions/PresentExtension.java
+@@ -148,4 +148,5 @@
+         long ust = System.nanoTime() / 1000;
+         long msc = ust / FAKE_INTERVAL;
++        Texture displaced = null;
+
+         synchronized (content.renderLock) {
+@@ -156,4 +157,10 @@
+                 // must never repoint what buffer a pixmap id refers to, only what the
+                 // window's content currently displays.
++                PendingIdle previous = pendingIdles.get(windowId);
++                Texture currentTexture = content.getTexture();
++                // The first flip after selectInput or pixmap removal displaces a
++                // window-owned allocation. Skip the ownership scan on normal flips.
++                if (previous == null || previous.pixmap.drawable.getTexture() != currentTexture)
++                    displaced = currentTexture;
+                 content.setTexture(pixmap.drawable.getTexture());
+                 content.getTexture().setNeedsUpdate(true);
+@@ -173,5 +180,4 @@
+                 // isn't safe to hand back to the client until the compositor has had a full
+                 // cycle to finish consuming it (i.e. until this window presents again).
+-                PendingIdle previous = pendingIdles.get(windowId);
+                 if (previous != null) sendIdleNotify(previous.window, previous.pixmap, previous.serial, previous.idleFence);
+
+@@ -188,4 +194,14 @@
+             }
+         }
++
++        if (displaced != null) {
++            // Keep WINDOW and PIXMAP locked. Take DRAWABLE only after dropping
++            // renderLock, in the same order as selectInput and the GL renderer.
++            // This also drains X requests still using the old CPU mapping.
++            try (XLock lock = client.xServer.lock(XServer.Lockable.DRAWABLE_MANAGER)) {
++                if (!client.xServer.drawableManager.isPixmapTexture(content, displaced))
++                    client.xServer.getRenderer().xServerView.queueEvent(displaced::destroy);
++            }
++        }
+     }
+
+@@ -201,8 +217,9 @@
+             Drawable content = window.getContent();
+             final Texture oldTexture = content.getTexture();
+-            // After a flip the content holds a pixmap's buffer, which the client is still using
+-            if (!client.xServer.drawableManager.isPixmapTexture(content, oldTexture)) client.xServer.getRenderer().xServerView.queueEvent(oldTexture::destroy);
+             synchronized (content.renderLock) { content.setTexture(new GPUImage(content.width, content.height)); }
++            // Detach before scheduling deletion. Borrowed textures remain with their pixmaps.
++            if (!client.xServer.drawableManager.isPixmapTexture(content, oldTexture))
++                client.xServer.getRenderer().xServerView.queueEvent(oldTexture::destroy);
+         }
+
+         synchronized (events) {

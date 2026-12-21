@@ -1,0 +1,142 @@
+--- a/libs/vkd3d/swapchain.c
++++ b/libs/vkd3d/swapchain.c
+@@ -146,12 +146,25 @@
+     uint64_t sleep_threshold_ns;
+ };
+
++#ifdef _WIN32
++struct window_present_trace
++{
++    HANDLE file;
++    uint64_t last_flush_ns;
++    size_t used;
++    char data[8192];
++};
++#endif
++
+ struct dxgi_vk_swap_chain
+ {
+     IDXGIVkSwapChain2 IDXGIVkSwapChain_iface;
+     struct d3d12_command_queue *queue;
+
+     LONG refcount;
++#ifdef _WIN32
++    struct window_present_trace *window_trace;
++#endif
+     LONG internal_refcount;
+     DXGI_SWAP_CHAIN_DESC1 desc;
+
+@@ -532,6 +545,71 @@
+     }
+ }
+
++#ifdef _WIN32
++/* Only the present worker appends. Cleanup has already drained the queue. */
++static void window_trace_flush(struct window_present_trace *trace)
++{
++    DWORD written;
++
++    if (trace->file && trace->used &&
++            (!WriteFile(trace->file, trace->data, trace->used, &written, NULL) || written != trace->used))
++    {
++        WARN("Window present trace write failed; stopping capture.\n");
++        CloseHandle(trace->file);
++        trace->file = NULL;
++    }
++    trace->used = 0;
++}
++
++static void window_trace_init(struct dxgi_vk_swap_chain *chain)
++{
++    static const char header[] = "present_count,timestamp_ns,width,height,buffer_width,buffer_height\n";
++    static LONG next_chain;
++    struct window_present_trace *trace;
++    char path[MAX_PATH], enabled[8];
++
++    if (!vkd3d_get_env_var("VKD3D_WINDOW_PRESENT", enabled, sizeof(enabled)) || strcmp(enabled, "1"))
++        return;
++    if (!(trace = vkd3d_calloc(1, sizeof(*trace))))
++        return;
++
++    snprintf(path, sizeof(path), "C:\\stratos-xr\\window-present-%lu-%ld-%"PRIu64".csv",
++            GetCurrentProcessId(), InterlockedIncrement(&next_chain), (uint64_t)GetTickCount64());
++    trace->file = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
++    if (trace->file == INVALID_HANDLE_VALUE)
++    {
++        WARN("Cannot create window present trace, error %lu.\n", GetLastError());
++        vkd3d_free(trace);
++        return;
++    }
++    memcpy(trace->data, header, sizeof(header) - 1);
++    trace->used = sizeof(header) - 1;
++    chain->window_trace = trace;
++}
++
++static void window_trace_present(struct dxgi_vk_swap_chain *chain, uint64_t present_count)
++{
++    struct window_present_trace *trace = chain->window_trace;
++    const struct d3d12_resource *buffer;
++    uint64_t now;
++
++    if (!trace || !trace->file)
++        return;
++    now = vkd3d_get_current_time_ns();
++    buffer = chain->user.backbuffers[chain->request.user_index];
++    /* Six unsigned decimals and delimiters fit within 128 bytes. */
++    trace->used += snprintf(trace->data + trace->used, sizeof(trace->data) - trace->used,
++            "%"PRIu64",%"PRIu64",%u,%u,%"PRIu64",%u\n", present_count, now,
++            chain->present.backbuffer_width, chain->present.backbuffer_height,
++            (uint64_t)buffer->desc.Width, buffer->desc.Height);
++    if (sizeof(trace->data) - trace->used < 128 || now - trace->last_flush_ns >= 1000000000ull)
++    {
++        window_trace_flush(trace);
++        trace->last_flush_ns = now;
++    }
++}
++#endif
++
+ static void dxgi_vk_swap_chain_cleanup(struct dxgi_vk_swap_chain *chain)
+ {
+     /* Join with waiter thread first to avoid any sync issues. */
+@@ -541,6 +619,16 @@
+     dxgi_vk_swap_chain_cleanup_low_latency(chain);
+     dxgi_vk_swap_chain_cleanup_sync_objects(chain);
+     dxgi_vk_swap_chain_cleanup_common(chain);
++
++#ifdef _WIN32
++    if (chain->window_trace)
++    {
++        window_trace_flush(chain->window_trace);
++        if (chain->window_trace->file)
++            CloseHandle(chain->window_trace->file);
++        vkd3d_free(chain->window_trace);
++    }
++#endif
+
+     /* Surface must be destroyed after swapchain. */
+     dxgi_vk_swap_chain_cleanup_surface(chain);
+@@ -2701,6 +2789,12 @@
+     vkd3d_queue_release(chain->queue->vkd3d_queue);
+     VKD3D_DEVICE_REPORT_FAULT_AND_BREADCRUMB_IF(chain->queue->device, vr == VK_ERROR_DEVICE_LOST);
+
++#ifdef _WIN32
++    if ((vr == VK_SUCCESS || vr == VK_SUBOPTIMAL_KHR) &&
++            (vk_result == VK_SUCCESS || vk_result == VK_SUBOPTIMAL_KHR))
++        window_trace_present(chain, present_count);
++#endif
++
+     if (vr == VK_SUCCESS && vk_result != VK_SUCCESS)
+         vr = vk_result;
+
+@@ -3260,7 +3354,11 @@
+     if (FAILED(hr = dxgi_vk_swap_chain_init_frame_rate_limiter(chain)))
+         goto cleanup_low_latency;
+
++#ifdef _WIN32
++    window_trace_init(chain);
++#endif
++
+     ID3D12CommandQueue_AddRef(&queue->ID3D12CommandQueue_iface);
+     return S_OK;
+
+ cleanup_low_latency:

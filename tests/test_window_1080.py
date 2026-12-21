@@ -1,0 +1,233 @@
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from scripts import window_1080 as window
+from scripts import window_fex as fex
+
+
+GRAPHICS = (b"{Graphics\r\n"
+            b"    Preset Custom\r\n"
+            b"    {Terrain\r\n"
+            b"        LoDFactor 1.450000\r\n"
+            b"    }\r\n"
+            b"    {Texture\r\n"
+            b"        Quality High\r\n"
+            b"    }\r\n"
+            b"}\r\n"
+            b"{VideoVR\r\n"
+            b"    Resolution 1280 720\r\n"
+            b"    FrameGeneration AMD_FSR3\r\n"
+            b"    PrimaryScaling 0.650000\r\n"
+            b"}\r\n"
+            b"{GraphicsVR\r\n"
+            b"    Preset Medium\r\n"
+            b"    {Terrain\r\n"
+            b"        LoDFactor 0.850000\r\n"
+            b"    }\r\n"
+            b"}\r\n")
+
+ORIGINAL = (b"Version 66\r\n"
+            b"{Video\r\n"
+            b"    Resolution 1280 720\r\n"
+            b"    FullScreenResolution 1280 720\r\n"
+            b"    FullscreenBorderless 0\r\n"
+            b"    AntiAliasing TAA\r\n"
+            b"    PrimaryScaling 0.650000\r\n"
+            b"\tSecondaryScaling\t0.900000  \r\n"
+            b"    DynamicSettings 1\r\n"
+            b"    FrameGeneration AMD_FSR3\r\n"
+            b"    FrameLimiter 45\r\n"
+            b"    VSync 1\r\n"
+            b"    HDR10 1\r\n"
+            b"}\r\n") + GRAPHICS
+
+NATIVE = (b"Version 66\r\n"
+          b"{Video\r\n"
+          b"    Resolution 1920 1080\r\n"
+          b"    FullScreenResolution 1920 1080\r\n"
+          b"    FullscreenBorderless 1\r\n"
+          b"    AntiAliasing TAA\r\n"
+          b"    PrimaryScaling 1.000000\r\n"
+          b"\tSecondaryScaling\t1.000000  \r\n"
+          b"    DynamicSettings 0\r\n"
+          b"    FrameGeneration NONE\r\n"
+          b"    FrameLimiter 0\r\n"
+          b"    VSync 1\r\n"
+          b"    HDR10 1\r\n"
+          b"}\r\n") + GRAPHICS
+
+DESKTOP = (b"[Desktop Entry]\n"
+           b"Exec=wine StratosUITest.exe\n"
+           b"screenSize=1280x720\n"
+           b"envVars=DXVK_CONFIG=dxgi.maxDeviceMemory=4096;dxgi.maxSharedMemory=5120 "
+           b"FEX_APP_CONFIG=C:/stratos-xr/fex-view.json "
+           b"LD_PRELOAD=libmap_merge_shim.so:libstratos_pages.so\n"
+           b"container_id=4\n"
+           b"stratosWindow=1\n"
+           b"mapMergeShim=1\n")
+
+NATIVE_DESKTOP = DESKTOP.replace(b"screenSize=1280x720", b"screenSize=1920x1080").replace(
+    b"libstratos_pages.so\n", b"libstratos_pages.so VKD3D_WINDOW_PRESENT=1\n")
+
+
+class Window1080ConfigTest(unittest.TestCase):
+    def test_profile_only_changes_eight_2d_video_values(self):
+        self.assertEqual(window.profile(ORIGINAL), NATIVE)
+        self.assertEqual(window.profile(NATIVE), NATIVE)
+
+    def test_reject_unknown_incomplete_and_conflicting_profiles(self):
+        for data in (ORIGINAL.replace(b"Version 66", b"Version 65"),
+                     ORIGINAL.replace(b"    PrimaryScaling 0.650000\r\n", b"", 1),
+                     ORIGINAL.replace(b"    AntiAliasing TAA", b"    AntiAliasing DLSS"),
+                     ORIGINAL.replace(b"    FrameLimiter 45", b"    FrameLimiter 45\r\n    FrameLimiter 30")):
+            with self.subTest(config=data), self.assertRaises(ValueError):
+                window.profile(data)
+
+    def test_shortcut_preserves_isolation_and_uma_clamp(self):
+        self.assertEqual(window.shortcut(DESKTOP), NATIVE_DESKTOP)
+        for missing in (b"screenSize=1280x720", b"container_id=4", b"stratosWindow=1", b"mapMergeShim=1",
+                        b"dxgi.maxDeviceMemory=4096", b"dxgi.maxSharedMemory=5120", b"fex-view.json",
+                        b"libmap_merge_shim.so", b"libstratos_pages.so", b"StratosUITest.exe"):
+            with self.subTest(missing=missing), self.assertRaises(ValueError):
+                window.shortcut(DESKTOP.replace(missing, b""))
+
+    def test_reject_conflicting_shortcut_resolution(self):
+        conflicting = DESKTOP + b"screenSize=1024x768\n"
+        with self.assertRaises(ValueError):
+            window.shortcut(conflicting)
+
+
+class Window1080InstallTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.window_config = self.root / window.CFG
+        self.window_config.parent.mkdir(parents=True)
+        self.window_config.write_bytes(ORIGINAL)
+        self.entry = self.root / window.ENTRY
+        self.entry.parent.mkdir(parents=True)
+        self.view_desktop = self.root / window.DESKTOP / "StratosView.desktop"
+        self.view_desktop.write_bytes(DESKTOP)
+        self.save = self.root / window.SAVE
+        (self.root / fex.BASE).mkdir(parents=True)
+
+        directories = {name: fields[0] for name, fields in window.LIBS.items()}
+        self.stocks = {name: b"MZstock " + name.encode() for name in directories}
+        self.alternates = {
+            "mfmediaengine.dll": b"MZ".ljust(64) + b"Wine builtin DLL\0stratosmedia\0Queued session shutdown.\n\0",
+            "d3d12core.dll": b"MZ\0VKD3D_WINDOW_PRESENT\0window-present-\0",
+        }
+        self.targets = {name: self.root / window.DRIVE / "windows/system32" / name for name in directories}
+        self.artifacts = {name: self.root / "build" / directory / name for name, directory in directories.items()}
+        for name in directories:
+            self.targets[name].parent.mkdir(parents=True, exist_ok=True)
+            self.targets[name].write_bytes(self.stocks[name])
+            self.artifacts[name].parent.mkdir(parents=True, exist_ok=True)
+            self.artifacts[name].write_bytes(self.alternates[name])
+        libraries = {name: (directory, fex.sha(self.stocks[name])) for name, directory in directories.items()}
+        fixture = patch.multiple(window, ROOT=self.root, LIBS=libraries, private=self.private)
+        fixture.start()
+        self.addCleanup(fixture.stop)
+        stage = patch.object(fex, "private", self.private)
+        stage.start()
+        self.addCleanup(stage.stop)
+        check = patch.object(window, "check_build")
+        self.check_build = check.start()
+        self.addCleanup(check.stop)
+
+    def private(self, command, data=None):
+        return subprocess.run(["sh", "-ec", command], cwd=self.root, input=data, capture_output=True,
+                              check=True).stdout
+
+    def assert_dlls(self, expected):
+        self.assertEqual({name: path.read_bytes() for name, path in self.targets.items()}, expected)
+
+    def test_back_up_install_retry_and_restore(self):
+        window.install()
+        self.check_build.assert_called_once_with("view")
+        self.assertEqual(self.window_config.read_bytes(), NATIVE)
+        self.assertEqual(self.entry.read_bytes(), NATIVE_DESKTOP)
+        self.assertEqual(self.view_desktop.read_bytes(), DESKTOP)
+        self.assert_dlls(self.alternates)
+        self.assertEqual((self.save / "original.opt").read_bytes(), ORIGINAL)
+        for name, stock in self.stocks.items():
+            self.assertEqual((self.save / f"{name}.original").read_bytes(), stock)
+
+        window.install()
+        self.assertEqual((self.save / "original.opt").read_bytes(), ORIGINAL)
+        last_config = NATIVE.replace(b"LoDFactor 1.450000", b"LoDFactor 1.300000")
+        self.window_config.write_bytes(last_config)
+        window.restore()
+        self.assert_dlls(self.stocks)
+        self.assertEqual(self.window_config.read_bytes(), ORIGINAL)
+        self.assertFalse(self.entry.exists())
+        self.assertEqual(self.view_desktop.read_bytes(), DESKTOP)
+        backup, = self.save.glob("before-restore.*")
+        self.assertEqual((backup / "UserCfg.opt").read_bytes(), last_config)
+        self.assertEqual((backup / self.entry.name).read_bytes(), NATIVE_DESKTOP)
+
+    def test_recover_from_interrupted_install(self):
+        def fail_final_config_write(command, data=None):
+            if data == NATIVE:
+                raise subprocess.CalledProcessError(1, "mock device write")
+            return self.private(command, data)
+
+        with patch.object(window, "private", fail_final_config_write):
+            with self.assertRaises(subprocess.CalledProcessError):
+                window.install()
+        self.assertEqual(self.window_config.read_bytes(), ORIGINAL)
+        window.install()
+        self.assertEqual(self.window_config.read_bytes(), NATIVE)
+        window.restore()
+        self.assert_dlls(self.stocks)
+
+    def test_install_and_restore_reject_foreign_dll_on_device(self):
+        foreign = b"MZforeign on device"
+        target = self.targets["d3d12core.dll"]
+        target.write_bytes(foreign)
+        with self.assertRaises(subprocess.CalledProcessError):
+            window.install()
+        self.assert_dlls(self.stocks | {target.name: foreign})
+        self.assertEqual(self.window_config.read_bytes(), ORIGINAL)
+        self.assertFalse(self.entry.exists())
+
+        target.write_bytes(self.stocks[target.name])
+        window.install()
+        target.write_bytes(foreign)
+        with self.assertRaises(subprocess.CalledProcessError):
+            window.restore()
+        self.assert_dlls(self.alternates | {target.name: foreign})
+        self.assertEqual(self.window_config.read_bytes(), NATIVE)
+        self.assertEqual(self.entry.read_bytes(), NATIVE_DESKTOP)
+
+    def test_reject_foreign_local_build_artifact(self):
+        rejected = {
+            "d3d12core.dll": b"MZforeign host artifact",
+            "mfmediaengine.dll": b"MZ".ljust(64) + b"Queued session shutdown.\n\0",
+        }
+        for name, foreign in rejected.items():
+            with self.subTest(library=name):
+                self.artifacts[name].write_bytes(foreign)
+                with self.assertRaises(ValueError):
+                    window.install()
+                self.assert_dlls(self.stocks)
+                self.assertEqual(self.window_config.read_bytes(), ORIGINAL)
+                self.assertFalse(self.entry.exists())
+                self.artifacts[name].write_bytes(self.alternates[name])
+
+    def test_next_install_backs_up_updated_baseline(self):
+        window.install()
+        window.restore()
+        updated = ORIGINAL.replace(b"LoDFactor 1.450000", b"LoDFactor 1.750000")
+        self.window_config.write_bytes(updated)
+        window.install()
+        window.restore()
+        self.assertEqual(self.window_config.read_bytes(), updated)
+
+
+if __name__ == "__main__":
+    unittest.main()

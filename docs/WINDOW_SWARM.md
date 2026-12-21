@@ -1,0 +1,48 @@
+# PICO 普通窗口性能测试
+
+本轮测试 Steam 版 MSFS 2024 在 PICO Space Pro 上本地渲染的 2D 游戏画面。保持系统可移动窗口、PICO 输入法和空间环境。只在已完成账号授权的独立容器内运行。进入应用前后不创建 VR 会话。
+
+## 分工
+
+| 责任 | 本轮模型 | 交付与边界 |
+| --- | --- | --- |
+| 调研和方案设计 | GPT-6.2 Astra | 确认呈现路径和瓶颈，提供上游证据、计时点、对照实验及预期误差。只在独立目录构建。 |
+| 开发 | GPT-6.3 Astra | 修正媒体会话关闭和窗口纹理的生命周期，保留失败时的回退路径。每个候选改动可独立撤销。 |
+| 测试与评估 | GPT-6.2 Sol | 根据事先固定的判据实现和复核统计，覆盖卡顿、短样本、失焦、旧文件、进程重启及回退。开发组不自行宣布通过。 |
+| 集成与设备操作 | 主代理 | 唯一操作 ADB 的角色。负责备份、选场景、核查画面、记录性能和决定采用或回退。设备同一时间只运行一个测试。 |
+
+## 统一条件
+
+- 1920×1080 普通窗口，TAA、主次缩放均 100%，关闭动态画质与帧生成。保持既有桌面图形预设、纹理、细节距离、阴影和其他画质设置。独立检查游戏选项、WSI 输出和交换链图像。后两项无法单独证明内部渲染分辨率。
+- DXGI 独立和共享内存限额为 4096 和 5120 MiB。保留映射合并、文件页共享、TSO、游戏专用 FEX 缓存和 VKD3D SPIR-V 缓存。记录 Android 前台状态及系统回收。降低分辨率、换成串流、合成补帧或只测启动视频都不能通过。
+- 第一个场景为出现地球与完整按钮的主菜单。第二个场景为自由飞行世界地图，保持默认全局视角静止。第三个场景选 Cessna 172，优先 Skyhawk G1000，晴空、白天、KSEZ 跑道 03 起点、驾驶舱默认视角、驻车制动、静止不暂停。实测记录中注明实际可选的机型版本和跑道。只使用自由飞行，不进行购买、创建生涯、修改在线存档或改变系统散热策略。
+- 每个场景单独记录 120 秒，预先选定时间段。相邻成功呈现间隔由长至短取前 `ceil(N/4)` 个，用这些间隔的数量除以其总秒数。每个场景都需达到 36 FPS。另列平均、P75 帧时间、1% low、最长间隔和缺失请求数。详细依据见[计时与对照设计](WINDOW_PERF_RESEARCH.md)。
+
+## 执行
+
+从已配置[窗口文件页共享和只读缓存映射的实验容器](PHASE1.md#wine-arm64ec-的-fex-文件映射)开始，先安装映射版 FEX 并生成 StratosView。设置 `ANDROID_SERIAL` 指向选定的 PICO，先关闭游戏并等待 Steam 退出同步，确保容器空闲。
+
+```bash
+./scripts/build-window-media.sh
+./scripts/build-window-present.sh
+./tests/test-window-media.sh
+python3 -B -m unittest discover -s tests
+python3 -B scripts/window_1080.py install
+python3 -B scripts/window_1080.py launch
+```
+
+安装会核对原版本，备份两份库和 UserCfg.opt 到容器的 `.window-1080`，保留原有快捷方式。启动后等待创建游戏进程，按 [运行状态](PHASE1.md#运行状态)记录本轮数据。进入正常模式和菜单后，用 `scripts/live-probe.sh window` 核对 Wine PID、焦点、尺寸与响应。Android PID 与 Wine 的 PID 不通用。选当前游戏主窗口的 CSV 文件名，确认每段开始和结束时的画面，切换场景后再运行下一行。
+
+```bash
+python3 -B scripts/window_capture.py "$android_pid" "$csv_name" main-menu
+python3 -B scripts/window_capture.py "$android_pid" "$csv_name" free-flight-map
+python3 -B scripts/window_capture.py "$android_pid" "$csv_name" c172-runway
+```
+
+采样器以同一呈现时钟在最近一次写出的记录之后预留 4 秒，再测 120 秒。它按约 5 秒间隔核对前台调度组、进程启动时间、设备号和文件编号。采样前后核对游戏配置及前台窗口。场景与机型由操作员看图确认，脚本不能辨别地图和座舱。保留原始 CSV 和参数摘要在本机 `build/benchmarks`，仓库只记录统计。不外传账号、截图、缓存或游戏文件。采集中断记为未验证，保留失败原因，不能从长录制里回选最快的两分钟。
+
+每轮比较同一场景、画质与缓存状态。若同时改动多个组件，结果只作整体基线。切换候选后重测，记录慢帧改善与回归。若达不到目标，依据同一场景的调度、换页、GPU 活跃时间及呈现等待选择下一项改动。
+
+可选的窗口资源诊断用 `./scripts/build-pico.sh --window-present --offline` 单独构建到 `build/wxr-present`，默认构建不含这两个补丁。仅构建不会改动真机。替换 APK 后须重新验证环境中引用的 Android 原生库路径。
+
+回退前退出空闲容器。先执行 `python3 -B scripts/window_1080.py restore`，需要时再执行 `python3 -B scripts/window_fex.py restore`。本机保持对应版本的实验 DLL 以核对回退前的 SHA-256。
