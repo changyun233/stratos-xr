@@ -15,11 +15,13 @@ if __package__:
     from .window_1080 import CFG, profile
     from .window_fex import BASE, ROOT, sha
     from .window_pages import APP, CHECK
+    from .window_codec_evidence import collect_codec_evidence, compare_codec_evidence
 else:
     import window_fps as fps
     from window_1080 import CFG, profile
     from window_fex import BASE, ROOT, sha
     from window_pages import APP, CHECK
+    from window_codec_evidence import collect_codec_evidence, compare_codec_evidence
 
 
 TRACE_NAME = re.compile(r"window-present-\d+-\d+-\d+\.csv")
@@ -90,6 +92,11 @@ def capture(pid, name, scene):
     # Select the scene before starting. Never infer the start from a good frame rate.
     graphics = config_digest()
     token = identify(pid, name)
+    before = collect_codec_evidence(pid, device)
+    if not before["verified"]:
+        raise ValueError("No verified hardware video output: " + ", ".join(before["acceptance_issues"]))
+    if str(before["start_ticks"]) != token.split(":")[0]:
+        raise ValueError("Hardware evidence belongs to another process")
     first = read_point(pid, name, token)
     time.sleep(2)
     cursor = read_point(pid, name, token)
@@ -116,6 +123,10 @@ def capture(pid, name, scene):
         raise ValueError("Desktop graphics options changed during measurement")
     if identify(pid, name) != token:
         raise ValueError("Selected process or trace was replaced")
+    after = collect_codec_evidence(pid, device)
+    issues = compare_codec_evidence(before, after)
+    if issues:
+        raise ValueError("Hardware video evidence changed: " + ", ".join(issues))
     csv = folder / name
     csv.write_bytes(export_trace(pid, name, token))
     metadata = dict(schema_version=1, scene=scene, process="FlightSimulator2024.exe",
@@ -123,6 +134,7 @@ def capture(pid, name, scene):
                     output_size=[1920, 1080], render_size=[1920, 1080],
                     render_size_source="UserCfg TAA fixed at 100% of native output",
                     frame_generation=False, start_ns=start, end_ns=end, pid=pid,
+                    hardware_video={"start": before, "end": after},
                     graphics_sha256=graphics, timestamp_file_sha256=sha(csv.read_bytes()))
     if scene == "c172-runway":
         metadata["aircraft"] = "Cessna 172"

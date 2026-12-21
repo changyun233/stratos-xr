@@ -14,7 +14,7 @@ from scripts import window_fps as fps
 SECOND = fps.NANOSECONDS
 NAME = "window-present-108-1-25000.csv"
 ANDROID_PID = 1234
-TOKEN = "stable-process-start-and-trace-id"
+TOKEN = "1122:33:44"
 
 
 class WindowCaptureTest(unittest.TestCase):
@@ -36,6 +36,9 @@ class WindowCaptureTest(unittest.TestCase):
         self.identify = mocks.enter_context(patch.object(capture, "identify", return_value=TOKEN))
         self.export = mocks.enter_context(patch.object(capture, "export_trace", return_value=self.trace(self.end)))
         self.graphics = mocks.enter_context(patch.object(capture, "config_digest", return_value="a" * 64))
+        self.codec = mocks.enter_context(patch.object(capture, "collect_codec_evidence",
+            return_value={"verified": True, "pid": ANDROID_PID, "start_ticks": 1122}))
+        self.compare = mocks.enter_context(patch.object(capture, "compare_codec_evidence", return_value=[]))
         mocks.enter_context(patch.object(capture, "ROOT", self.root))
         mocks.enter_context(patch.object(capture.time, "monotonic", lambda: self.time))
         mocks.enter_context(patch.object(capture.time, "sleep", self.advance))
@@ -66,12 +69,30 @@ class WindowCaptureTest(unittest.TestCase):
         self.assertEqual(metadata["timestamp_file_sha256"], capture.sha(self.export.return_value))
         self.assertEqual(metadata["aircraft"], "Cessna 172")
         self.assertEqual(metadata["pid"], ANDROID_PID)
+        self.assertTrue(metadata["hardware_video"]["start"]["verified"])
+        self.assertTrue(metadata["hardware_video"]["end"]["verified"])
         self.assertEqual(report["first_present_ns"], self.start)
         self.assertEqual(report["last_present_ns"], self.end)
         self.assertEqual(report["metrics"]["slowest_25_percent_fps"], 40)
         for sample in self.read.call_args_list:
             self.assertEqual(sample.args, (ANDROID_PID, NAME, TOKEN))
         self.export.assert_called_once_with(ANDROID_PID, NAME, TOKEN)
+
+    def test_require_hardware_output_from_same_process(self):
+        self.codec.return_value = {"verified": False, "acceptance_issues": ["missing output"]}
+        with self.assertRaisesRegex(ValueError, "missing output"):
+            self.run_capture()
+        self.codec.return_value = {"verified": True, "start_ticks": 2222}
+        with self.assertRaisesRegex(ValueError, "another process"):
+            self.run_capture()
+        self.read.assert_not_called()
+
+    def test_reject_changed_registry(self):
+        self.read.side_effect = [self.first, self.cursor, self.end]
+        self.compare.return_value = ["registry was replaced"]
+        with self.assertRaisesRegex(ValueError, "registry was replaced"):
+            self.run_capture()
+        self.assert_no_report()
 
     def test_ignore_stale_same_name_before_starting_measurement(self):
         self.read.side_effect = [self.first, self.first]

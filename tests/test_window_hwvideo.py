@@ -1,0 +1,38 @@
+import unittest
+
+from scripts.window_hwvideo import render
+
+
+class HardwareVideoProfile(unittest.TestCase):
+    base = b"screenSize=1920x1080\r\nenvVars=A=1 VKD3D_WINDOW_PRESENT=1\r\n"
+    directory = "/data/user/0/com.winlator.cmod/files/imagefs/home/xuser-4/hwavc.2GfVR1"
+    ranks = "stratosh264dec:512,avdec_wmav1:512,avdec_wmav2:512,avdec_wmapro:512"
+
+    def test_private_registry(self):
+        result = render(self.base, self.directory, self.ranks)
+        self.assertIn(b"STRATOS_CODEC_BINDER=1", result)
+        self.assertIn(b"GST_PLUGIN_FEATURE_RANK=" + self.ranks.encode(), result)
+        self.assertTrue(result.startswith(self.base[:-2] + b" "))
+        self.assertTrue(result.endswith(b"\r\n"))
+        for key, end in (("GST_REGISTRY", "registry.bin"), ("GST_PLUGIN_SYSTEM_PATH", "empty"),
+                         ("GST_PLUGIN_PATH", "plugins")):
+            for suffix in ("", "_1_0"):
+                self.assertIn(f"{key}{suffix}={self.directory}/{end}".encode(), result.split())
+
+    def test_reject_foreign_paths(self):
+        for directory in ("/sdcard/hwavc.2GfVR1", self.directory.replace("-4", "-1"),
+                          self.directory + "/../other", self.directory + " GST_DEBUG=6"):
+            with self.assertRaises(ValueError):
+                render(self.base, directory, self.ranks)
+
+    def test_reject_other_selection_and_injection(self):
+        for ranks in ("", "stratosh264dec:512", "stratosh264dec:512,avdec_h264:512",
+                      self.ranks + ",avdec_h264:512", self.ranks + " GST_REGISTRY=/elsewhere",
+                      self.ranks + "\n"):
+            with self.assertRaises(ValueError):
+                render(self.base, self.directory, ranks)
+
+    def test_no_duplicate_gst_settings(self):
+        for key in (b"GST_DEBUG", b"STRATOS_CODEC_BINDER", b"GST_PLUGIN_PATH_1_0"):
+            with self.assertRaises(ValueError):
+                render(self.base.replace(b"A=1", key + b"=0"), self.directory, self.ranks)

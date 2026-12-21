@@ -186,8 +186,15 @@ class Window1080InstallTest(unittest.TestCase):
             window.install()
             self.assert_dlls(self.alternates)
             self.assertEqual(other, self.targets["d3d12core.dll"].stat().st_ino)
-            window.launch()
-            start.assert_called_once_with(str(self.entry), "Stratos1080")
+            with patch("scripts.window_hwvideo.prepare", side_effect=ValueError("missing hardware")):
+                with self.assertRaises(ValueError):
+                    window.launch()
+                start.assert_not_called()
+            entry = "StratosHWtest.desktop"
+            with patch("scripts.window_hwvideo.prepare", return_value=(entry, "StratosHWtest")) as prep:
+                window.launch()
+                prep.assert_called_once_with(NATIVE_DESKTOP)
+            start.assert_called_once_with(str(self.root / entry), "StratosHWtest")
         self.targets[media].write_bytes(self.builds[media])
         window.restore()
         self.assert_dlls(self.stocks)

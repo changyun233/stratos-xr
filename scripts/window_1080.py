@@ -193,8 +193,13 @@ def probe():
 
 
 def launch():
+    if __package__:
+        from .window_hwvideo import prepare
+    else:
+        from window_hwvideo import prepare
     check_build("view")
-    if private(f"cat {ENTRY}") != shortcut(private("cat " + DESKTOP + "StratosView.desktop")):
+    base = private(f"cat {ENTRY}")
+    if base != shortcut(private("cat " + DESKTOP + "StratosView.desktop")):
         raise ValueError("Benchmark shortcut changed")
     raw = private(f'cat "{CFG}"')
     if profile(raw) != raw:
@@ -203,6 +208,7 @@ def launch():
         expected = sha(alternate(name)[0])
         target = f"{SYSTEM32}/{name}"
         private(LOCAL_PREFIX + f'test ! -L {target}; test "$(sha256sum {target} | cut -d" " -f1)" = {expected}')
+    entry, name = prepare(base)
     directory = private(f"""
 test -d {SAVE} && test ! -L {SAVE} || exit 1
 for mark in finish ready; do
@@ -214,7 +220,7 @@ for mark in finish ready; do
 done
 pwd
 """).decode().strip()
-    start_shortcut(directory + "/" + ENTRY, "Stratos1080")
+    start_shortcut(directory + "/" + entry, name)
 
 
 def restore():

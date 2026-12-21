@@ -27,6 +27,8 @@
 ./scripts/build-window-media.sh
 ./scripts/build-window-media-probe.sh
 ./scripts/build-window-present.sh
+./scripts/build-gst-stratos.sh
+./scripts/build-gst-audio-only.sh
 ./tests/test-window-media.sh
 python3 -B -m unittest discover -s tests
 python3 -B scripts/window_1080.py install
@@ -35,7 +37,7 @@ python3 -B scripts/window_1080.py probe
 python3 -B scripts/window_1080.py launch
 ```
 
-安装会核对原版本，备份两份库和 UserCfg.opt 到容器的 `.window-1080`，保留原有快捷方式。启动后等待创建游戏进程，按 [运行状态](PHASE1.md#运行状态)记录本轮数据。进入正常模式和菜单后，用 `scripts/live-probe.sh window` 核对 Wine PID、焦点、尺寸与响应。Android PID 与 Wine 的 PID 不通用。选当前游戏主窗口的 CSV 文件名，确认每段开始和结束时的画面，切换场景后再运行下一行。
+安装会核对原版本，备份两份库和 UserCfg.opt 到容器的 `.window-1080`，保留原有快捷方式。通过 launch 创建独立硬解配置并复查音视频工厂。启动后等待创建游戏进程，按 [运行状态](PHASE1.md#运行状态)记录本轮数据。进入正常模式和菜单后，用 `scripts/live-probe.sh window` 核对 Wine PID、焦点、尺寸与响应。Android PID 与 Wine 的 PID 不通用。选当前游戏主窗口的 CSV 文件名，确认每段开始和结束时的画面，切换场景后再运行下一行。
 
 ```bash
 python3 -B scripts/window_capture.py "$android_pid" "$csv_name" main-menu
@@ -43,7 +45,7 @@ python3 -B scripts/window_capture.py "$android_pid" "$csv_name" free-flight-map
 python3 -B scripts/window_capture.py "$android_pid" "$csv_name" c172-runway
 ```
 
-采样器以同一呈现时钟在最近一次写出的记录之后预留 4 秒，再测 120 秒。它按约 5 秒间隔核对前台调度组、进程启动时间、设备号和文件编号。采样前后核对游戏配置及前台窗口。场景与机型由操作员看图确认，脚本不能辨别地图和座舱。保留原始 CSV 和参数摘要在本机 `build/benchmarks`，仓库只记录统计。不外传账号、截图、缓存或游戏文件。采集中断记为未验证，保留失败原因，不能从长录制里回选最快的两分钟。
+采样器以同一呈现时钟在最近一次写出的记录之后预留 4 秒，再测 120 秒。它按约 5 秒间隔核对前台调度组、进程启动时间、设备号和文件编号。采样前后核对游戏配置及前台窗口。两个边界也会核对游戏进程中的高通硬解证据、插件文件、GStreamer 注册表、音频专用插件和解码输出记录。游戏进程创建后应先核实启动视频确实由硬件输出。硬件组件创建成功但未产出画面、软件视频工厂可见、证据缺失或被替换，均不通过。具体见[设备端验证](../tools/media/gst-stratos.md)。场景与机型由操作员看图确认，脚本不能辨别地图和座舱。保留原始 CSV 和参数摘要在本机 `build/benchmarks`，仓库只记录统计。不外传账号、截图、缓存或游戏文件。采集中断记为未验证，保留失败原因，不能从长录制里回选最快的两分钟。
 
 每轮比较同一场景、画质与缓存状态。若同时改动多个组件，结果只作整体基线。切换候选后重测，记录慢帧改善与回归。若达不到目标，依据同一场景的调度、换页、GPU 活跃时间及呈现等待选择下一项改动。
 
