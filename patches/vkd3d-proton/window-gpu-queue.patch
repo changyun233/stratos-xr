@@ -1,0 +1,615 @@
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -27,6 +27,7 @@
+ #ifdef VKD3D_ENABLE_RENDERDOC
+ #include "vkd3d_renderdoc.h"
+ #endif
++#include "window_gpu_queue.inc"
+
+ static HRESULT d3d12_fence_signal(struct d3d12_fence *fence, struct vkd3d_fence_worker *worker, uint64_t value);
+ static void d3d12_command_queue_add_submission(struct d3d12_command_queue *queue,
+@@ -261,9 +262,13 @@
+
+     if (vr == VK_SUCCESS)
+     {
+-        if ((VK_CALL(vkQueueWaitIdle(vk_queue))))
++        if ((vr = VK_CALL(vkQueueWaitIdle(vk_queue))))
+             WARN("Failed to wait for queue, vr %d.\n", vr);
+     }
++#ifdef _WIN32
++    if (vr == VK_SUCCESS || vr == VK_ERROR_DEVICE_LOST)
++        window_gpu_queue_release_retired(queue, device, true);
++#endif
+
+     queue->wait_count = 0u;
+     vkd3d_queue_release(queue);
+@@ -273,6 +278,9 @@
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+
++#ifdef _WIN32
++    window_gpu_queue_release_retired(queue, device, false);
++#endif
+     VK_CALL(vkDestroyCommandPool(device->vk_device, queue->barrier_pool, NULL));
+     VK_CALL(vkDestroySemaphore(device->vk_device, queue->submission_timeline, NULL));
+
+@@ -3067,6 +3075,9 @@
+
+     if (command_queue)
+     {
++#ifdef _WIN32
++        window_gpu_queue_retire(queue, command_queue);
++#endif
+         for (i = 0; i < queue->command_queue_count; i++)
+         {
+             if (queue->command_queues[i] == command_queue)
+@@ -22582,7 +22593,7 @@
+     d3d12_command_queue_finalize_waits(command_queue, vr);
+ }
+
+-static void d3d12_command_queue_wait_idle(struct d3d12_command_queue *command_queue)
++static VkResult d3d12_command_queue_wait_idle(struct d3d12_command_queue *command_queue)
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &command_queue->device->vk_procs;
+     VkSemaphoreWaitInfo semaphore_wait;
+@@ -22598,6 +22609,7 @@
+
+     if ((vr = VK_CALL(vkWaitSemaphores(command_queue->device->vk_device, &semaphore_wait, UINT64_MAX))))
+         ERR("Failed to wait for virtual queue idle, vr %d.\n", vr);
++    return vr;
+ }
+
+ static void d3d12_command_queue_ensure_fence_signal_order(
+@@ -23345,6 +23357,9 @@
+
+     while (cmd_index < exec->cmd_count)
+     {
++#ifdef _WIN32
++        unsigned int window_slot = WINDOW_GPU_QUEUE_SLOTS;
++#endif
+         fallback = serialize_transition;
+
+         memset(signal_semaphore_infos, 0, sizeof(signal_semaphore_infos));
+@@ -23475,6 +23490,15 @@
+          * in a submit is not a fallback submit. */
+         assert(!is_last || command_queue->serializing_semaphore || !fallback);
+
++#ifdef _WIN32
++        if (command_queue->window_gpu_queue)
++        {
++            if (vkd3d_queue->window_gpu_queue_retired)
++                command_queue->window_gpu_queue->stopped = true;
++            window_slot = window_gpu_queue_wrap(command_queue->window_gpu_queue, submit,
++                    fallback || exec->split_submission);
++        }
++#endif
+         if (fallback)
+         {
+             VkQueue vk_fallback_queue;
+@@ -23491,6 +23515,10 @@
+         else if ((vr = VK_CALL(vkQueueSubmit2(vk_queue, num_submits, submit_desc, VK_NULL_HANDLE))) < 0)
+             ERR("Failed to submit queue(s), vr %d.\n", vr);
+
++#ifdef _WIN32
++        if (window_slot != WINDOW_GPU_QUEUE_SLOTS)
++            window_gpu_queue_record(command_queue->window_gpu_queue, window_slot, vr, signal_semaphore_infos[0].value);
++#endif
+         if (is_first)
+             d3d12_command_queue_finalize_waits(command_queue, vr);
+
+@@ -24124,6 +24152,15 @@
+
+     vkd3d_set_thread_name("vkd3d_queue");
+     queue->submission_thread_tid = vkd3d_get_current_thread_id();
++#ifdef _WIN32
++    if (queue->desc.Type == D3D12_COMMAND_LIST_TYPE_DIRECT && queue->vkd3d_queue->timestamp_bits &&
++            queue->vkd3d_queue->timestamp_bits <= 64 && queue->device->vk_info.device_limits.timestampPeriod > 0)
++    {
++        char enabled[8];
++        queue->window_gpu_queue_enabled = vkd3d_get_env_var("VKD3D_WINDOW_GPU_QUEUE", enabled, sizeof(enabled)) &&
++                !strcmp(enabled, "1");
++    }
++#endif
+
+     if (FAILED(hr = d3d12_command_queue_transition_pool_init(&pool, queue)))
+         ERR("Failed to initialize transition pool.\n");
+@@ -24269,7 +24306,11 @@
+     }
+
+ cleanup:
++#ifdef _WIN32
++    window_gpu_queue_cleanup(queue, d3d12_command_queue_wait_idle(queue));
++#else
+     d3d12_command_queue_wait_idle(queue);
++#endif
+     d3d12_command_queue_transition_pool_deinit(&pool, queue->device);
+     d3d12_command_queue_destroy_serializing_semaphore(queue);
+     return NULL;
+--- a/libs/vkd3d/swapchain.c
++++ b/libs/vkd3d/swapchain.c
+@@ -206,6 +206,7 @@
+ {
+     HANDLE file;
+     uint64_t last_flush_ns;
++    uint64_t chain_id, start_tick, last_success;
+     size_t used;
+     char data[8192];
+ };
+@@ -791,8 +792,10 @@
+     if (!(trace = vkd3d_calloc(1, sizeof(*trace))))
+         return;
+
+-    snprintf(path, sizeof(path), "C:\\stratos-xr\\window-present-%lu-%ld-%"PRIu64".csv",
+-            GetCurrentProcessId(), InterlockedIncrement(&next_chain), (uint64_t)GetTickCount64());
++    trace->chain_id = (uint32_t)InterlockedIncrement(&next_chain);
++    trace->start_tick = GetTickCount64();
++    snprintf(path, sizeof(path), "C:\\stratos-xr\\window-present-%lu-%"PRIu64"-%"PRIu64".csv",
++            GetCurrentProcessId(), trace->chain_id, trace->start_tick);
+     trace->file = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+     if (trace->file == INVALID_HANDLE_VALUE)
+     {
+@@ -814,6 +817,7 @@
+
+     if (!trace || !trace->file)
+         return;
++    trace->last_success = present_count;
+     now = vkd3d_get_current_time_ns();
+     buffer = chain->user.backbuffers[chain->request.user_index];
+     /* Six unsigned decimals and delimiters fit within 128 bytes. */
+@@ -3230,6 +3234,17 @@
+     vkd3d_timestamp_profiler_mark_frame_boundary(chain->queue->device->timestamp_profiler);
+ #endif
+     wsi_finish(chain, WSI_QUEUE, lane, start, next_present_count, chain->request.swap_interval);
++#ifdef _WIN32
++    if (chain->queue->window_gpu_queue_enabled || chain->queue->window_gpu_queue)
++    {
++        const struct window_present_trace *trace = chain->window_trace;
++        bool target_size = chain->desc.Width == 1920 && chain->desc.Height == 1080 &&
++                chain->present.backbuffer_width == 1920 && chain->present.backbuffer_height == 1080;
++        vkd3d_window_gpu_queue_present(chain->queue, trace ? trace->chain_id : 0,
++                trace ? trace->start_tick : 0, next_present_count,
++                trace && trace->last_success == next_present_count, target_size);
++    }
++#endif
+ }
+
+ static void dxgi_vk_swap_chain_update_frame_statistics(struct dxgi_vk_swap_chain *chain, uint64_t present_count)
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -3475,6 +3475,9 @@
+     VkSemaphore submission_timeline;
+     uint64_t submission_timeline_count;
+
++#ifdef _WIN32
++    struct window_gpu_queue_trace *window_gpu_queue_retired;
++#endif
+     uint32_t vk_family_index;
+     uint32_t vk_queue_index;
+     VkQueueFlags vk_queue_flags;
+@@ -3677,6 +3680,11 @@
+     uint64_t last_submission_timeline_value;
+     UINT64 last_submission_time_ns;
+     bool stagger_submissions;
++
++#ifdef _WIN32
++    struct window_gpu_queue_trace *window_gpu_queue;
++    bool window_gpu_queue_enabled;
++#endif
+
+     struct vkd3d_fence_worker fence_worker;
+     struct vkd3d_private_store private_store;
+@@ -3721,6 +3729,10 @@
+ HRESULT d3d12_command_queue_create(struct d3d12_device *device,
+         const D3D12_COMMAND_QUEUE_DESC *desc, uint32_t vk_family_index, struct d3d12_command_queue **queue);
+ void d3d12_command_queue_submit_stop(struct d3d12_command_queue *queue);
++#ifdef _WIN32
++void vkd3d_window_gpu_queue_present(struct d3d12_command_queue *queue, uint64_t chain, uint64_t tick,
++        uint64_t frame, bool presented, bool target_size);
++#endif
+ void d3d12_command_queue_signal_inline(struct d3d12_command_queue *queue, d3d12_fence_iface *fence, uint64_t value);
+ void d3d12_command_queue_enqueue_callback(struct d3d12_command_queue *queue, void (*callback)(void *), void *userdata);
+
+--- /dev/null
++++ b/libs/vkd3d/window_gpu_queue.h
+@@ -0,0 +1,52 @@
++#ifndef VKD3D_WINDOW_GPU_QUEUE_H
++#define VKD3D_WINDOW_GPU_QUEUE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define WINDOW_GPU_QUEUE_SLOTS 32
++#define WINDOW_GPU_QUEUE_COMMAND_LIMIT 64
++
++struct window_gpu_queue_slot
++{
++    uint64_t timeline, frame, frame_start_ns, submit;
++};
++
++static inline unsigned int window_gpu_queue_free_slot(const struct window_gpu_queue_slot *slots)
++{
++    unsigned int i;
++
++    for (i = 0; i < WINDOW_GPU_QUEUE_SLOTS; ++i)
++        if (!slots[i].timeline)
++            return i;
++    return WINDOW_GPU_QUEUE_SLOTS;
++}
++
++static inline bool window_gpu_queue_slot_ready(const struct window_gpu_queue_slot *slot, uint64_t completed)
++{
++    return slot->timeline && slot->timeline <= completed;
++}
++
++static inline bool window_gpu_queue_duration(uint64_t begin, uint64_t end, unsigned int bits,
++        double ns_per_tick, uint64_t observed_ns, uint64_t *duration)
++{
++    uint64_t mask, delta;
++    double result;
++
++    if (!bits || bits > 64 || !(ns_per_tick > 0))
++        return false;
++    mask = UINT64_MAX >> (64 - bits);
++    /* An elapsed host interval bounds how many timestamp periods could have
++     * elapsed, even when GPU timestamps are not calibrated to the host. */
++    if ((double)observed_ns >= ((double)mask + 1) * ns_per_tick)
++        return false;
++    delta = (end - begin) & mask;
++    result = (double)delta * ns_per_tick;
++    if (!(result >= 0 && result <= (double)observed_ns && result < 0x1p64))
++        return false;
++    *duration = (uint64_t)result;
++    return true;
++}
++
++#endif
+--- /dev/null
++++ b/libs/vkd3d/window_gpu_queue.inc
+@@ -0,0 +1,346 @@
++/* Included in command.c. The existing D3D12 queue worker owns all state. */
++#ifdef _WIN32
++#include "window_gpu_queue.h"
++
++struct window_gpu_queue_trace
++{
++    struct window_gpu_queue_trace *retired_next;
++    VkCommandPool pool;
++    VkQueryPool queries;
++    VkCommandBuffer cmd[2 * WINDOW_GPU_QUEUE_SLOTS];
++    VkCommandBufferSubmitInfo wrapped[WINDOW_GPU_QUEUE_COMMAND_LIMIT + 2];
++    struct window_gpu_queue_slot slots[WINDOW_GPU_QUEUE_SLOTS];
++    HANDLE file;
++    uint64_t frame, frame_start_ns, attempts, submitted, chain;
++    uint64_t last_flush_ns;
++    size_t used;
++    unsigned int pending;
++    uint32_t retried_slots;
++    char out[8192];
++    bool stopped;
++};
++
++/* Each frame row records all ExecuteCommandLists batches on the selected queue.
++ * Each result row records one measured batch and may follow its frame row. */
++static const char window_gpu_queue_header[] = "kind,frame,host_ns,attempts,submitted,presented,submit,gpu_ns\n";
++
++static void window_gpu_queue_flush(struct window_gpu_queue_trace *trace)
++{
++    DWORD written;
++
++    if (trace->file && trace->used &&
++            (!WriteFile(trace->file, trace->out, (DWORD)trace->used, &written, NULL) || written != trace->used))
++    {
++        WARN("Window graphics queue trace write failed.\n");
++        CloseHandle(trace->file);
++        trace->file = NULL;
++        trace->stopped = true;
++    }
++    trace->used = 0;
++}
++
++static void window_gpu_queue_row(struct window_gpu_queue_trace *trace, unsigned int kind, uint64_t frame,
++        uint64_t now, uint64_t attempts, uint64_t submitted, unsigned int presented, uint64_t submit, uint64_t gpu_ns)
++{
++    int size;
++
++    if (!trace->file)
++        return;
++    if (sizeof(trace->out) - trace->used < 192)
++        window_gpu_queue_flush(trace);
++    if (!trace->file)
++        return;
++    size = snprintf(trace->out + trace->used, sizeof(trace->out) - trace->used,
++            "%u,%"PRIu64",%"PRIu64",%"PRIu64",%"PRIu64",%u,%"PRIu64",%"PRIu64"\n",
++            kind, frame, now, attempts, submitted, presented, submit, gpu_ns);
++    if (size > 0 && (size_t)size < sizeof(trace->out) - trace->used)
++        trace->used += size;
++}
++
++static void window_gpu_queue_destroy_objects(struct d3d12_device *device, struct window_gpu_queue_trace *trace)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++
++    VK_CALL(vkDestroyCommandPool(device->vk_device, trace->pool, NULL));
++    VK_CALL(vkDestroyQueryPool(device->vk_device, trace->queries, NULL));
++}
++
++static bool window_gpu_queue_init_objects(struct d3d12_command_queue *queue, struct window_gpu_queue_trace *trace)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &queue->device->vk_procs;
++    VkDevice device = queue->device->vk_device;
++    VkCommandBufferBeginInfo begin_info = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
++    VkCommandBufferAllocateInfo alloc_info = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
++    VkCommandPoolCreateInfo pool_info = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
++    VkQueryPoolCreateInfo query_info = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
++    VkCommandPool pool;
++    VkQueryPool queries;
++    unsigned int i;
++
++    pool_info.queueFamilyIndex = queue->vkd3d_queue->vk_family_index;
++    if (VK_CALL(vkCreateCommandPool(device, &pool_info, NULL, &pool)) != VK_SUCCESS)
++        return false;
++    trace->pool = pool;
++
++    query_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
++    query_info.queryCount = ARRAY_SIZE(trace->cmd);
++    if (VK_CALL(vkCreateQueryPool(device, &query_info, NULL, &queries)) != VK_SUCCESS)
++        return false;
++    trace->queries = queries;
++
++    alloc_info.commandPool = trace->pool;
++    alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++    alloc_info.commandBufferCount = ARRAY_SIZE(trace->cmd);
++    if (VK_CALL(vkAllocateCommandBuffers(device, &alloc_info, trace->cmd)) != VK_SUCCESS)
++        return false;
++
++    for (i = 0; i < ARRAY_SIZE(trace->cmd); ++i)
++    {
++        if (VK_CALL(vkBeginCommandBuffer(trace->cmd[i], &begin_info)) != VK_SUCCESS)
++            return false;
++        if (!(i & 1))
++        {
++            VK_CALL(vkCmdResetQueryPool(trace->cmd[i], trace->queries, i, 2));
++            VK_CALL(vkCmdWriteTimestamp2(trace->cmd[i], VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, trace->queries, i));
++        }
++        else
++            VK_CALL(vkCmdWriteTimestamp2(trace->cmd[i], VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, trace->queries, i));
++        if (VK_CALL(vkEndCommandBuffer(trace->cmd[i])) != VK_SUCCESS)
++            return false;
++    }
++    return true;
++}
++
++static void window_gpu_queue_open(struct d3d12_command_queue *queue, uint64_t chain, uint64_t tick,
++        uint64_t frame, uint64_t now)
++{
++    struct window_gpu_queue_trace *trace;
++    char path[MAX_PATH];
++    int count;
++
++    queue->window_gpu_queue_enabled = false; /* The worker gets one attempt. */
++    if (!(trace = vkd3d_calloc(1, sizeof(*trace))))
++        return;
++    if (!window_gpu_queue_init_objects(queue, trace))
++        goto fail;
++    count = snprintf(path, sizeof(path), "C:\\stratos-xr\\window-gpu-queue-%lu-%"PRIu64"-%"PRIu64".csv",
++            GetCurrentProcessId(), chain, tick);
++    if (count < 0 || count >= (int)sizeof(path))
++        goto fail;
++    trace->file = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
++    if (trace->file == INVALID_HANDLE_VALUE)
++        goto fail;
++    memcpy(trace->out, window_gpu_queue_header, sizeof(window_gpu_queue_header) - 1);
++    trace->used = sizeof(window_gpu_queue_header) - 1;
++    trace->frame = frame + 1;
++    trace->frame_start_ns = trace->last_flush_ns = now;
++    trace->chain = chain;
++    queue->window_gpu_queue = trace;
++    return;
++
++fail:
++    window_gpu_queue_destroy_objects(queue->device, trace);
++    vkd3d_free(trace);
++    WARN("Window graphics queue tracing unavailable.\n");
++}
++
++static unsigned int window_gpu_queue_wrap(struct window_gpu_queue_trace *trace, VkSubmitInfo2 *submit, bool untracked)
++{
++    VkCommandBufferSubmitInfo marker = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
++    unsigned int slot, count;
++
++    if (!trace->frame || !(count = submit->commandBufferInfoCount))
++        return WINDOW_GPU_QUEUE_SLOTS;
++    ++trace->attempts;
++    if (trace->stopped || untracked || count > WINDOW_GPU_QUEUE_COMMAND_LIMIT)
++        return WINDOW_GPU_QUEUE_SLOTS;
++
++    slot = window_gpu_queue_free_slot(trace->slots);
++    if (slot == WINDOW_GPU_QUEUE_SLOTS)
++        return slot;
++    marker.commandBuffer = trace->cmd[2 * slot];
++    trace->wrapped[0] = marker;
++    memcpy(&trace->wrapped[1], submit->pCommandBufferInfos, count * sizeof(marker));
++    marker.commandBuffer = trace->cmd[2 * slot + 1];
++    trace->wrapped[count + 1] = marker;
++    /* Entire original batch stays together, with its original waits and signals. */
++    submit->pCommandBufferInfos = trace->wrapped;
++    submit->commandBufferInfoCount = count + 2;
++    return slot;
++}
++
++static void window_gpu_queue_record(struct window_gpu_queue_trace *trace, unsigned int slot, VkResult result,
++        uint64_t timeline)
++{
++    if (result == VK_SUCCESS)
++    {
++        struct window_gpu_queue_slot *sample = &trace->slots[slot];
++
++        sample->timeline = timeline;
++        sample->frame = trace->frame;
++        sample->frame_start_ns = trace->frame_start_ns;
++        sample->submit = trace->attempts;
++        ++trace->submitted;
++        ++trace->pending;
++    }
++    else
++        trace->stopped = true;
++}
++
++static VkResult window_gpu_queue_collect(struct d3d12_command_queue *queue, struct window_gpu_queue_trace *trace)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &queue->device->vk_procs;
++    VkDevice device = queue->device->vk_device;
++    uint64_t completed, duration, now;
++    unsigned int i;
++    VkResult vr;
++
++    if (!trace->pending)
++        return VK_SUCCESS;
++    if ((vr = VK_CALL(vkGetSemaphoreCounterValue(device, queue->vkd3d_queue->submission_timeline, &completed))) != VK_SUCCESS)
++        return vr;
++    now = vkd3d_get_current_time_ns();
++    for (i = 0; i < ARRAY_SIZE(trace->slots); ++i)
++    {
++        struct window_gpu_queue_slot *slot = &trace->slots[i];
++        struct { uint64_t value, available; } values[2] = {{0}};
++        uint32_t retry_bit = UINT32_C(1) << i;
++        bool available;
++
++        if (!window_gpu_queue_slot_ready(slot, completed))
++            continue;
++        vr = VK_CALL(vkGetQueryPoolResults(device, trace->queries, 2 * i, 2, sizeof(values),
++                values, sizeof(values[0]), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT));
++        if (vr == VK_ERROR_DEVICE_LOST)
++            return vr;
++        available = vr == VK_SUCCESS && values[0].available && values[1].available;
++        if (!available && (vr == VK_SUCCESS || vr == VK_NOT_READY) && !(trace->retried_slots & retry_bit))
++        {
++            /* Keep the queries intact for one later Present even though the
++             * command buffers have completed on the existing timeline. */
++            trace->retried_slots |= retry_bit;
++            continue;
++        }
++        if (available && now >= slot->frame_start_ns &&
++                window_gpu_queue_duration(values[0].value, values[1].value, queue->vkd3d_queue->timestamp_bits,
++                        queue->device->vk_info.device_limits.timestampPeriod, now - slot->frame_start_ns, &duration))
++            window_gpu_queue_row(trace, 1, slot->frame, now, 0, 0, 0, slot->submit, duration);
++        trace->retried_slots &= ~retry_bit;
++        slot->timeline = 0;
++        --trace->pending;
++    }
++    return VK_SUCCESS;
++}
++
++void vkd3d_window_gpu_queue_present(struct d3d12_command_queue *queue, uint64_t chain, uint64_t tick,
++        uint64_t frame, bool presented, bool target_size)
++{
++    struct window_gpu_queue_trace *trace = queue->window_gpu_queue;
++    uint64_t now;
++
++    if (!trace)
++    {
++        if (queue->window_gpu_queue_enabled && chain && presented && target_size)
++            window_gpu_queue_open(queue, chain, tick, frame, vkd3d_get_current_time_ns());
++        return;
++    }
++
++    now = vkd3d_get_current_time_ns();
++    if (trace->frame && (chain != trace->chain || frame != trace->frame || !target_size))
++    {
++        window_gpu_queue_row(trace, 0, trace->frame, now, trace->attempts, trace->submitted, 2, 0, 0);
++        trace->stopped = true;
++        trace->frame = 0;
++        trace->attempts = trace->submitted = 0;
++    }
++    else if (trace->frame)
++    {
++        window_gpu_queue_row(trace, 0, frame, now, trace->attempts, trace->submitted, presented, 0, 0);
++        trace->frame = trace->stopped ? 0 : frame + 1;
++        trace->frame_start_ns = now;
++        trace->attempts = trace->submitted = 0;
++    }
++    if (window_gpu_queue_collect(queue, trace) != VK_SUCCESS)
++        trace->stopped = true;
++    if (now - trace->last_flush_ns >= 1000000000ull)
++    {
++        window_gpu_queue_flush(trace);
++        trace->last_flush_ns = now;
++    }
++}
++
++static bool window_gpu_queue_submissions_complete(const struct window_gpu_queue_trace *trace, uint64_t completed)
++{
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(trace->slots); ++i)
++        if (trace->slots[i].timeline > completed)
++            return false;
++    return true;
++}
++
++static void window_gpu_queue_cleanup(struct d3d12_command_queue *queue, VkResult idle_result)
++{
++    struct window_gpu_queue_trace *trace = queue->window_gpu_queue;
++    uint64_t completed;
++    VkResult readback;
++
++    if (!trace)
++        return;
++    if (trace->frame && trace->attempts)
++        window_gpu_queue_row(trace, 0, trace->frame, vkd3d_get_current_time_ns(),
++                trace->attempts, trace->submitted, 2, 0, 0);
++    readback = window_gpu_queue_collect(queue, trace);
++    window_gpu_queue_flush(trace);
++    if (trace->file)
++        CloseHandle(trace->file);
++    trace->file = NULL;
++    completed = idle_result == VK_SUCCESS ? queue->last_submission_timeline_value : 0;
++    if (!window_gpu_queue_submissions_complete(trace, completed) &&
++            idle_result != VK_ERROR_DEVICE_LOST && readback != VK_ERROR_DEVICE_LOST)
++        return; /* Unmap hands the objects to the physical queue under its existing lock. */
++
++    window_gpu_queue_destroy_objects(queue->device, trace);
++    vkd3d_free(trace);
++    queue->window_gpu_queue = NULL;
++}
++
++static void window_gpu_queue_retire(struct vkd3d_queue *physical, struct d3d12_command_queue *queue)
++{
++    struct window_gpu_queue_trace *trace = queue->window_gpu_queue;
++
++    if (trace)
++    {
++        trace->retired_next = physical->window_gpu_queue_retired;
++        physical->window_gpu_queue_retired = trace;
++        queue->window_gpu_queue = NULL;
++    }
++}
++
++static void window_gpu_queue_release_retired(struct vkd3d_queue *physical, struct d3d12_device *device, bool drained)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++    struct window_gpu_queue_trace *trace;
++    uint64_t completed = 0;
++    VkResult vr;
++
++    if (!physical->window_gpu_queue_retired)
++        return;
++    if (!drained)
++    {
++        vr = VK_CALL(vkGetSemaphoreCounterValue(device->vk_device, physical->submission_timeline, &completed));
++        drained = vr == VK_ERROR_DEVICE_LOST;
++        if (vr != VK_SUCCESS)
++            completed = 0;
++    }
++    while ((trace = physical->window_gpu_queue_retired))
++    {
++        physical->window_gpu_queue_retired = trace->retired_next;
++        if (drained || window_gpu_queue_submissions_complete(trace, completed))
++            window_gpu_queue_destroy_objects(device, trace);
++        else
++            WARN("Retaining graphics queue trace Vulkan objects after physical queue completion failed.\n");
++        vkd3d_free(trace);
++    }
++}
++#endif

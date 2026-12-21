@@ -104,7 +104,7 @@ class Window1080ConfigTest(unittest.TestCase):
     def test_reject_implicit_measurement_flags(self):
         for key in (b"VKD3D_WINDOW_WSI", b"VKD3D_WINDOW_PACE", b"VKD3D_WINDOW_PRESENT",
                     b"VKD3D_WINDOW_BLIT_TIMING", b"vkd3d_window_present", b"VKD3D_WINDOW_ALLOC_STATS",
-                    b"vkd3d_window_alloc_stats"):
+                    b"vkd3d_window_alloc_stats", b"VKD3D_WINDOW_GPU_QUEUE", b"vkd3d_window_gpu_queue"):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 window.shortcut(DESKTOP.replace(b"envVars=", b"envVars=" + key + b"=1 "))
 
@@ -129,6 +129,57 @@ class Window1080ConfigTest(unittest.TestCase):
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode, 2)
                 self.assertIn("--alloc-stats requires install or launch with --pace --wsi", result.stderr)
+
+    def test_gpu_queue_shortcut_only_adds_its_opt_in(self):
+        for eol in (b"\n", b"\r\n"):
+            source = DESKTOP.replace(b"\n", eol)
+            paced = window.shortcut(source, pace=True, wsi=True)
+            expected = paced.replace(b"VKD3D_WINDOW_PACE=1" + eol,
+                                     b"VKD3D_WINDOW_PACE=1 VKD3D_WINDOW_GPU_QUEUE=1" + eol)
+            self.assertEqual(window.shortcut(source, pace=True, wsi=True, gpu_queue=True), expected)
+
+    def test_gpu_queue_cli_requires_opt_in_and_rejects_conflicts(self):
+        for args, expected in (
+                (("install",), "--gpu-queue requires --pace --wsi"),
+                (("launch", "--pace"), "--gpu-queue requires --pace --wsi"),
+                (("launch", "--wsi"), "--gpu-queue requires --pace --wsi"),
+                (("restore", "--pace", "--wsi"), "--gpu-queue only applies to install and launch"),
+                (("probe", "--pace", "--wsi"), "--gpu-queue only applies to install and launch"),
+                (("launch", "--pace", "--control"), "--gpu-queue conflicts with --control"),
+                *((("launch", "--pace", "--wsi", flag), "--gpu-queue conflicts with " + flag)
+                  for flag in ("--alloc-stats", "--blit-timing", "--four-images", "--turnip-profiled"))):
+            with self.subTest(args=args):
+                result = subprocess.run([sys.executable, "-B", window.__file__, *args, "--gpu-queue"],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(expected, result.stderr)
+        for args in (("--gpu-q", "--pace", "--wsi"), ("--gpu-queue", "--pac", "--wsi"),
+                     ("--gpu-queue", "--pace", "--ws")):
+            with self.subTest(args=args):
+                result = subprocess.run([sys.executable, "-B", window.__file__, "install", *args],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("requires the full option names --gpu-queue --pace --wsi", result.stderr)
+
+    def test_prefer_sysmem_cli_is_launch_only_and_rejects_conflicts(self):
+        for action in ("install", "restore", "probe"):
+            with self.subTest(action=action):
+                result = subprocess.run([sys.executable, "-B", window.__file__, action, "--turnip-prefer-sysmem"],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("--turnip-prefer-sysmem only applies to launch", result.stderr)
+        for flag, kwarg in (("--turnip-profiled", "profiled"), ("--gpu-queue", "gpu_queue"), ("--alloc-stats", "alloc_stats")):
+            with self.subTest(flag=flag), patch.object(window, "private") as private:
+                result = subprocess.run([sys.executable, "-B", window.__file__, "launch", "--pace", "--wsi",
+                                         flag, "--turnip-prefer-sysmem"], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("--turnip-prefer-sysmem conflicts with " + flag, result.stderr)
+                flags = {kwarg: True, "prefer_sysmem": True, "pace": True, "wsi": True}
+                with self.assertRaisesRegex(ValueError, "conflicts with " + flag):
+                    window.launch(**flags)
+                with self.assertRaisesRegex(ValueError, "conflicts with " + flag):
+                    window.shortcut(DESKTOP, **flags)
+                private.assert_not_called()
 
     def test_four_images_adds_only_its_environment_setting(self):
         for eol in (b"\n", b"\r\n"):
@@ -269,6 +320,111 @@ class Window1080InstallTest(unittest.TestCase):
         data = self.alternates[name] + b"".join(marker + b"\0" for marker in markers)
         path.write_bytes(data)
         return path, data
+
+    def test_gpu_queue_programmatic_conflicts_fail_before_accessing_container(self):
+        with patch.object(window, "private") as private:
+            for operation in (window.install, window.launch):
+                for options in ({}, {"wsi": True}, {"pace": True}, {"wsi": True, "pace": True, "control": True},
+                                {"wsi": True, "pace": True, "alloc_stats": True}):
+                    with self.subTest(action=operation.__name__, options=options), self.assertRaisesRegex(ValueError, "--gpu-queue"):
+                        operation(gpu_queue=True, **options)
+            for conflict in ("blit_timing", "four_images", "profiled"):
+                with self.subTest(conflict=conflict), self.assertRaisesRegex(ValueError, "--gpu-queue"):
+                    window.launch(gpu_queue=True, wsi=True, pace=True, **{conflict: True})
+            private.assert_not_called()
+
+    def test_switch_allocation_stats_gpu_queue_default_and_restore(self):
+        name = "d3d12core.dll"
+        markers = (b"VKD3D_WINDOW_WSI", b"VKD3D_WINDOW_PACE")
+        _, alloc = self.graphics_fixture("window-alloc-stats", markers + (window.ALLOC_STATS_MARKER,))
+        path, gpu = self.graphics_fixture("window-gpu-queue", markers + (window.GPU_QUEUE_MARKER,))
+        _, paced_wsi = self.graphics_fixture("window-paced-wsi", markers)
+        container = self.root / window.HOME / ".container"
+        config = b'{"id":4,"envVars":"UNCHANGED=1"}'
+        container.write_bytes(config)
+        options = {"wsi": True, "pace": True}
+        backup = self.save / (name + ".original")
+        with patch.multiple(window, ALLOC_STATS_SHA256=fex.sha(alloc), GPU_QUEUE_SHA256=fex.sha(gpu),
+                            PACE_WSI_SHA256=fex.sha(paced_wsi)), \
+                patch("scripts.window_hwvideo.prepare", return_value=("temp", "probe")) as prepare, \
+                patch.object(window, "start_shortcut") as start:
+            window.install(**options, alloc_stats=True)
+            self.assert_dlls(self.alternates | {name: alloc})
+            with self.assertRaises(subprocess.CalledProcessError):
+                window.launch(**options, gpu_queue=True)
+            window.install(**options, gpu_queue=True)
+            self.assert_dlls(self.alternates | {name: gpu})
+            self.assertEqual(self.entry.read_bytes(), NATIVE_DESKTOP)
+            self.assertEqual(self.view_desktop.read_bytes(), DESKTOP)
+            self.assertEqual(self.window_config.read_bytes(), NATIVE)
+            self.assertEqual(backup.read_bytes(), self.stocks[name])
+            for flags in ({}, {"alloc_stats": True, "steam_tray": True, "tray_clock": True}):
+                with self.subTest(flags=flags), self.assertRaises(subprocess.CalledProcessError):
+                    window.launch(**options, **flags)
+            prepare.assert_not_called()
+            start.assert_not_called()
+            window.launch(**options, gpu_queue=True, gpu_color=True, conversion_meta=True)
+            prepare.assert_called_once_with(window.shortcut(DESKTOP, **options, gpu_queue=True),
+                                            conversion_trace=False, conversion_meta=True, gpu_color=True)
+            start.assert_called_once()
+            self.assertEqual(container.read_bytes(), config)
+            window.install(**options, alloc_stats=True)
+            self.assert_dlls(self.alternates | {name: alloc})
+            window.install(**options, gpu_queue=True)
+            path.unlink()
+            window.install(**options)
+            self.assert_dlls(self.alternates | {name: paced_wsi})
+            self.targets[name].write_bytes(gpu)
+            window.install()
+            self.assert_dlls(self.alternates)
+            self.targets[name].write_bytes(gpu)
+            window.restore()
+            self.assert_dlls(self.stocks)
+            self.assertEqual(self.window_config.read_bytes(), ORIGINAL)
+
+    def test_gpu_queue_rejects_wrong_hash_and_mislabeled_variants(self):
+        markers = (b"VKD3D_WINDOW_WSI", b"VKD3D_WINDOW_PACE")
+        path, candidate = self.graphics_fixture("window-gpu-queue", markers + (window.GPU_QUEUE_MARKER,))
+        flags = {"diagnostic": True, "pace": True, "gpu_queue": True}
+        path.write_bytes(candidate + b"altered")
+        with patch.object(window, "GPU_QUEUE_SHA256", fex.sha(candidate)), self.assertRaisesRegex(ValueError, "Unrecognized"):
+            window.alternate(path.name, **flags)
+        for wrong in (candidate.replace(window.GPU_QUEUE_MARKER + b"\0", window.GPU_QUEUE_MARKER + b"_OTHER\0"),
+                      candidate.replace(b"VKD3D_WINDOW_WSI\0", b"VKD3D_WINDOW_WSI_OTHER\0"),
+                      candidate + window.ALLOC_STATS_MARKER + b"\0"):
+            path.write_bytes(wrong)
+            with patch.object(window, "GPU_QUEUE_SHA256", fex.sha(wrong)), self.assertRaisesRegex(ValueError, "Unrecognized"):
+                window.alternate(path.name, **flags)
+        self.artifacts[path.name].write_bytes(candidate)
+        with self.assertRaisesRegex(ValueError, "Missing alternate"):
+            window.alternate(path.name)
+        self.artifacts[path.name].write_bytes(self.builds[path.name])
+        self.graphics_fixture("window-paced-wsi", markers + (window.GPU_QUEUE_MARKER,))
+        with patch.object(window, "PACE_WSI_SHA256", fex.sha(candidate)), self.assertRaisesRegex(ValueError, "Unrecognized"):
+            window.alternate(path.name, diagnostic=True, pace=True)
+
+    def test_gpu_queue_rejects_environment_overrides_on_install_and_launch(self):
+        markers = (b"VKD3D_WINDOW_WSI", b"VKD3D_WINDOW_PACE", window.GPU_QUEUE_MARKER)
+        _, candidate = self.graphics_fixture("window-gpu-queue", markers)
+        flags = {"wsi": True, "pace": True, "gpu_queue": True}
+        container = self.root / window.HOME / ".container"
+        with patch.object(window, "GPU_QUEUE_SHA256", fex.sha(candidate)), \
+                patch("scripts.window_hwvideo.prepare") as prepare, patch.object(window, "start_shortcut") as start:
+            container.write_bytes(b'{"id":4,"envVars":""}')
+            window.install(**flags)
+            for key in (b"VKD3D_WINDOW_GPU_QUEUE=0", b"vkd3d_window_gpu_queue=1",
+                        b"VKD3D_WINDOW_BLIT_TIMING=1", b"VKD3D_SWAPCHAIN_IMAGES=4",
+                        b"tu_autotune_algo=profiled"):
+                for place in ("shortcut", "container"):
+                    container.write_bytes(b'{"id":4,"envVars":"' + (key if place == "container" else b"") + b'"}')
+                    self.view_desktop.write_bytes(DESKTOP.replace(b"envVars=", b"envVars=" + key + b" ")
+                                                  if place == "shortcut" else DESKTOP)
+                    for operation in (window.install, window.launch):
+                        with self.subTest(key=key, place=place, action=operation.__name__), self.assertRaises(ValueError):
+                            operation(**flags)
+            self.assertEqual(self.entry.read_bytes(), NATIVE_DESKTOP)
+            prepare.assert_not_called()
+            start.assert_not_called()
 
     def test_allocation_stats_install_and_launch_require_explicit_flags(self):
         for operation in (window.install, window.launch):
@@ -550,6 +706,36 @@ class Window1080InstallTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 window.launch(profiled=True)
             self.assertEqual(prepare.call_count, 1)
+
+    def test_prefer_sysmem_checks_both_environments_and_only_changes_temporary_shortcut(self):
+        window.install()
+        container = self.root / window.HOME / ".container"
+        settings = b'{"id":4,"envVars":"TU_DEBUG=noconform","graphicsDriverConfig":"adrenotoolsTurnip=1"}'
+        container.write_bytes(settings)
+        with patch("scripts.window_hwvideo.prepare", return_value=("temp", "probe")) as prepare, \
+                patch.object(window, "start_shortcut") as start:
+            window.launch(prefer_sysmem=True)
+            expected = NATIVE_DESKTOP.replace(b"PRESENT=1\n", b"PRESENT=1 TU_AUTOTUNE_ALGO=prefer_sysmem\n")
+            self.assertEqual(prepare.call_args.args[0], expected)
+            self.assertEqual(container.read_bytes(), settings)
+            self.assertEqual(self.entry.read_bytes(), NATIVE_DESKTOP)
+            self.assertEqual(self.view_desktop.read_bytes(), DESKTOP)
+            window.launch()
+            self.assertEqual(prepare.call_args.args[0], NATIVE_DESKTOP)
+            for env in (b"tu_autotune_algo=bandwidth", b"TU_AUTOTUNE_ALGO=prefer_sysmem", b"TU_DEBUG=noconform,gmem",
+                        b"tu_autotune_flags=big_gmem", b"TU_DEBUG_FILE=debug.flags"):
+                with self.subTest(env=env):
+                    source = DESKTOP.replace(b"envVars=", b"envVars=" + env + b" ")
+                    with self.assertRaises(ValueError):
+                        window.shortcut(source, prefer_sysmem=True)
+                    container.write_bytes(settings.replace(b"TU_DEBUG=noconform", env))
+                    with self.assertRaises(ValueError):
+                        window.launch(prefer_sysmem=True)
+            container.write_bytes(settings.replace(b"adrenotoolsTurnip=1", b"adrenotoolsTurnip=0"))
+            with self.assertRaisesRegex(ValueError, "Turnip graphics driver"):
+                window.launch(prefer_sysmem=True)
+            self.assertEqual(prepare.call_count, 2)
+            self.assertEqual(start.call_count, 2)
 
     def test_four_images_only_changes_the_private_launch_profile(self):
         window.install()

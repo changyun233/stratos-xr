@@ -4,6 +4,7 @@ import argparse
 import json
 import re
 import subprocess
+import sys
 import time
 
 if __package__:
@@ -29,6 +30,8 @@ PREVIOUS_MEDIA = "8f3aab19c57195bbd80d4010f638e5ce7f42b6b15c29345feab9fac3211462
 PACE_WSI_SHA256 = "2a1be4935f3318211e4ee648484f3c3f9cf01b021f6b5f88091178806f97f276"
 ALLOC_STATS_SHA256 = "04877b0c4d7ddfe3a86b43e6b51ffddadb67d1aaa490228c604a2256854c3c6b"
 ALLOC_STATS_MARKER = b"VKD3D_WINDOW_ALLOC_STATS"
+GPU_QUEUE_SHA256 = "d7b96db907082cca122ad4bdd1f95409581dd1875a8035658166db6b1a2b20b8"
+GPU_QUEUE_MARKER = b"VKD3D_WINDOW_GPU_QUEUE"
 PACE_SHA256 = "a4244e04d575e7f4c6b880cd79e8c498a01ad62e0da151f976096952b0b92e62"
 WSI_SHA256 = "c7a1579bfaec509f7464209b8263522bc0bd5cc7e5cdeb47e0db09caeabaa1d1"
 LIBS = {
@@ -85,11 +88,13 @@ def environment_keys(fields):
     return keys
 
 
-def check_turnip_options(fields):
+def check_turnip_options(fields, *, prefer_sysmem=False):
     for field in fields:
         key, _, value = field.upper().partition(b"=")
         if key == b"TU_AUTOTUNE_ALGO":
             raise ValueError("Existing Turnip algorithm override")
+        if prefer_sysmem and key in {b"TU_AUTOTUNE_FLAGS", b"TU_DEBUG_FILE"}:
+            raise ValueError("Existing Turnip rendering mode override")
         if key == b"TU_DEBUG" and set(value.split(b",")) - {b"NOCONFORM", b""}:
             raise ValueError("Conflicting Turnip debug configuration")
 
@@ -99,8 +104,31 @@ def require_alloc_stats(alloc_stats, wsi, pace, control=False):
         raise ValueError("--alloc-stats requires --pace --wsi")
 
 
-def shortcut(original, *, wsi=False, pace=False, alloc_stats=False, memory_trace=False, four_images=False,
-             blit_timing=False, profiled=False, cache_stats=False, link_stats=False):
+def require_prefer_sysmem(prefer_sysmem, *, profiled, gpu_queue, alloc_stats):
+    if prefer_sysmem:
+        for enabled, option in ((profiled, "--turnip-profiled"), (gpu_queue, "--gpu-queue"),
+                                (alloc_stats, "--alloc-stats")):
+            if enabled:
+                raise ValueError("--turnip-prefer-sysmem conflicts with " + option)
+
+
+def require_gpu_queue(gpu_queue, wsi, pace, *, alloc_stats=False, blit_timing=False,
+                      four_images=False, profiled=False, control=False):
+    if not gpu_queue:
+        return
+    for enabled, option in ((alloc_stats, "--alloc-stats"), (blit_timing, "--blit-timing"),
+                            (four_images, "--four-images"), (profiled, "--turnip-profiled"), (control, "--control")):
+        if enabled:
+            raise ValueError("--gpu-queue conflicts with " + option)
+    if not (wsi and pace):
+        raise ValueError("--gpu-queue requires --pace --wsi")
+
+
+def shortcut(original, *, wsi=False, pace=False, alloc_stats=False, gpu_queue=False, memory_trace=False, four_images=False,
+             blit_timing=False, profiled=False, prefer_sysmem=False, cache_stats=False, link_stats=False):
+    require_prefer_sysmem(prefer_sysmem, profiled=profiled, gpu_queue=gpu_queue, alloc_stats=alloc_stats)
+    require_gpu_queue(gpu_queue, wsi, pace, alloc_stats=alloc_stats, blit_timing=blit_timing,
+                      four_images=four_images, profiled=profiled)
     require_alloc_stats(alloc_stats, wsi, pace)
     rows = original.splitlines()
     required = {b"screenSize=1280x720", b"stratosWindow=1", b"mapMergeShim=1", b"container_id=4"}
@@ -126,15 +154,19 @@ def shortcut(original, *, wsi=False, pace=False, alloc_stats=False, memory_trace
         trace += b" VKD3D_WINDOW_PACE=1"
     if alloc_stats:
         trace += b" " + ALLOC_STATS_MARKER + b"=1"
+    if gpu_queue:
+        if b"TU_AUTOTUNE_ALGO" in keys:
+            raise ValueError("Existing Turnip algorithm override")
+        trace += b" " + GPU_QUEUE_MARKER + b"=1"
     if cache_stats or link_stats:
         trace += b" STRATOS_FEX_CACHE_STATS=1"
     if link_stats:
         trace += b" STRATOS_FEX_LINK_STATS=1"
     if four_images:
         trace += b" " + SWAPCHAIN_IMAGES + b"=4"
-    if profiled:
-        check_turnip_options(fields)
-        trace += b" TU_AUTOTUNE_ALGO=profiled"
+    if profiled or prefer_sysmem:
+        check_turnip_options(fields, prefer_sysmem=prefer_sysmem)
+        trace += b" TU_AUTOTUNE_ALGO=" + (b"prefer_sysmem" if prefer_sysmem else b"profiled")
     if blit_timing:
         if not wsi:
             raise ValueError("Blit timestamps require WSI request tracking")
@@ -181,7 +213,8 @@ def normal_sync(desktop, driver_config):
     return b"".join(result)
 
 
-def alternate(name, *, diagnostic=False, pace=False, alloc_stats=False):
+def alternate(name, *, diagnostic=False, pace=False, alloc_stats=False, gpu_queue=False):
+    require_gpu_queue(gpu_queue, diagnostic, pace, alloc_stats=alloc_stats)
     require_alloc_stats(alloc_stats, diagnostic, pace)
     directory, original = LIBS[name]
     data = (ROOT / "build" / directory / name).read_bytes()
@@ -198,23 +231,31 @@ def alternate(name, *, diagnostic=False, pace=False, alloc_stats=False):
         data = data[:64] + b"Stratos local PE\0" + data[81:]
         accepted.update((PREVIOUS_MEDIA, sha(data)))
     elif (name != "d3d12core.dll" or b"VKD3D_WINDOW_PRESENT" not in data or
-          any(marker in data for marker in (b"VKD3D_WINDOW_PACE", b"VKD3D_WINDOW_WSI", ALLOC_STATS_MARKER))):
+          any(marker in data for marker in (b"VKD3D_WINDOW_PACE", b"VKD3D_WINDOW_WSI", ALLOC_STATS_MARKER, GPU_QUEUE_MARKER))):
         raise ValueError("Missing alternate " + name)
     else:
         # Keep the stock and measured baseline DLLs recoverable even when
         # the diagnostic build directory has been removed.
-        accepted.update((WSI_SHA256, PACE_SHA256, PACE_WSI_SHA256, ALLOC_STATS_SHA256))
+        accepted.update((WSI_SHA256, PACE_SHA256, PACE_WSI_SHA256, ALLOC_STATS_SHA256, GPU_QUEUE_SHA256))
         if pace or diagnostic:
-            folder, expected = ("window-alloc-stats", ALLOC_STATS_SHA256) if alloc_stats else {
-                (True, True): ("window-paced-wsi", PACE_WSI_SHA256),
-                (True, False): ("window-paced", PACE_SHA256),
-                (False, True): ("window-wsi-diagnostic", WSI_SHA256),
-            }[pace, diagnostic]
+            if gpu_queue:
+                folder, expected = "window-gpu-queue", GPU_QUEUE_SHA256
+            elif alloc_stats:
+                folder, expected = "window-alloc-stats", ALLOC_STATS_SHA256
+            else:
+                folder, expected = {
+                    (True, True): ("window-paced-wsi", PACE_WSI_SHA256),
+                    (True, False): ("window-paced", PACE_SHA256),
+                    (False, True): ("window-wsi-diagnostic", WSI_SHA256),
+                }[pace, diagnostic]
             data = (ROOT / "build" / folder / name).read_bytes()
+            marker_end = b"\0" if gpu_queue else b""
+            queue_marker = GPU_QUEUE_MARKER + marker_end
             alloc_marker = ALLOC_STATS_MARKER + b"\0" if alloc_stats else ALLOC_STATS_MARKER
-            if (sha(data) != expected or not data.startswith(b"MZ") or b"VKD3D_WINDOW_PRESENT" not in data or
-                    (b"VKD3D_WINDOW_PACE" in data) != pace or (b"VKD3D_WINDOW_WSI" in data) != diagnostic or
-                    (alloc_marker in data) != alloc_stats):
+            if (sha(data) != expected or not data.startswith(b"MZ") or b"VKD3D_WINDOW_PRESENT" + marker_end not in data or
+                    (b"VKD3D_WINDOW_PACE" + marker_end in data) != pace or
+                    (b"VKD3D_WINDOW_WSI" + marker_end in data) != diagnostic or
+                    (alloc_marker in data) != alloc_stats or (queue_marker in data) != gpu_queue):
                 raise ValueError("Unrecognized diagnostic build for " + folder)
     return data, "|".join(sorted(accepted))
 
@@ -228,14 +269,20 @@ def fex_mode(lifetime, helper_mib, cache_stats=False, link_stats=False, l1_layou
     return selected[0] if selected else "view"
 
 
-def install(*, wsi=False, pace=False, control=False, alloc_stats=False, fex_lifetime=False, helper_mib=None,
+def install(*, wsi=False, pace=False, control=False, alloc_stats=False, gpu_queue=False, fex_lifetime=False, helper_mib=None,
             cache_stats=False, link_stats=False, l1_layout=False):
+    require_gpu_queue(gpu_queue, wsi, pace, alloc_stats=alloc_stats, control=control)
     require_alloc_stats(alloc_stats, wsi, pace, control)
     check_build(fex_mode(fex_lifetime, helper_mib, cache_stats, link_stats, l1_layout))
-    files = {name: alternate(name, diagnostic=wsi or control, pace=pace, alloc_stats=alloc_stats) for name in LIBS}
-    desktop = shortcut(private("cat " + DESKTOP + "StratosView.desktop"))
-    if alloc_stats:
-        check_container_overrides()
+    files = {name: alternate(name, diagnostic=wsi or control, pace=pace, alloc_stats=alloc_stats, gpu_queue=gpu_queue)
+             for name in LIBS}
+    source = private("cat " + DESKTOP + "StratosView.desktop")
+    desktop = shortcut(source)
+    if gpu_queue:
+        # Validate the one-run GPU profile before staging the ordinary shortcut.
+        shortcut(source, wsi=wsi, pace=pace, gpu_queue=True)
+    if alloc_stats or gpu_queue:
+        check_container_overrides(gpu_queue=gpu_queue)
     original = private(f'test ! -L "{CFG}"; cat "{CFG}"')
     new = profile(original)
     private(f'test ! -L {SAVE}; mkdir -p {SAVE}')
@@ -336,7 +383,7 @@ def tray_launcher(instance, *, clock=False):
     return instance.replace(old, name.encode("ascii"))
 
 
-def check_container_overrides(*, profiled=False):
+def check_container_overrides(*, profiled=False, prefer_sysmem=False, gpu_queue=False):
     def unique_fields(pairs):
         data = dict(pairs)
         if len(data) != len(pairs):
@@ -352,8 +399,10 @@ def check_container_overrides(*, profiled=False):
     keys = environment_keys(fields)
     if keys.intersection({b"STRATOS_FEX_CACHE_STATS", b"STRATOS_FEX_LINK_STATS"}) or any(key.startswith(b"VKD3D_WINDOW_") for key in keys):
         raise ValueError("Existing container diagnostic override")
-    if profiled:
-        check_turnip_options(fields)
+    if gpu_queue and b"TU_AUTOTUNE_ALGO" in keys:
+        raise ValueError("Existing Turnip algorithm override")
+    if profiled or prefer_sysmem:
+        check_turnip_options(fields, prefer_sysmem=prefer_sysmem)
         driver = config.get("graphicsDriverConfig")
         if not isinstance(driver, str) or driver.split(";").count("adrenotoolsTurnip=1") != 1:
             raise ValueError("Expected the Turnip graphics driver")
@@ -384,12 +433,15 @@ mv {path} "$dest/"
 """)
 
 
-def launch(*, wsi=False, pace=False, control=False, alloc_stats=False, sync_normal=False, conversion_trace=False,
+def launch(*, wsi=False, pace=False, control=False, alloc_stats=False, gpu_queue=False, sync_normal=False, conversion_trace=False,
            conversion_meta=False, memory_trace=False, gpu_color=False, fex_lifetime=False, steam_tray=False,
            helper_mib=None, four_images=False, blit_timing=False, profiled=False, cache_stats=False, link_stats=False,
-           l1_layout=False, tray_clock=False):
+           l1_layout=False, tray_clock=False, prefer_sysmem=False):
+    require_prefer_sysmem(prefer_sysmem, profiled=profiled, gpu_queue=gpu_queue, alloc_stats=alloc_stats)
     if tray_clock and not (steam_tray and alloc_stats):
         raise ValueError("Clock samples require the allocation diagnostic and tray launcher")
+    require_gpu_queue(gpu_queue, wsi, pace, alloc_stats=alloc_stats, blit_timing=blit_timing,
+                      four_images=four_images, profiled=profiled, control=control)
     require_alloc_stats(alloc_stats, wsi, pace, control)
     if __package__:
         from .window_hwvideo import prepare
@@ -400,18 +452,19 @@ def launch(*, wsi=False, pace=False, control=False, alloc_stats=False, sync_norm
     original = private("cat " + DESKTOP + "StratosView.desktop")
     if base != shortcut(original):
         raise ValueError("Benchmark shortcut changed")
-    if alloc_stats or four_images or blit_timing or profiled or cache_stats or link_stats:
-        check_container_overrides(profiled=profiled)
+    if alloc_stats or gpu_queue or four_images or blit_timing or profiled or prefer_sysmem or cache_stats or link_stats:
+        check_container_overrides(profiled=profiled, prefer_sysmem=prefer_sysmem, gpu_queue=gpu_queue)
     raw = private(f'cat "{CFG}"')
     if profile(raw) != raw:
         raise ValueError("Restore native resolution before starting")
     for name in LIBS:
-        expected = sha(alternate(name, diagnostic=wsi or control, pace=pace, alloc_stats=alloc_stats)[0])
+        expected = sha(alternate(name, diagnostic=wsi or control, pace=pace, alloc_stats=alloc_stats, gpu_queue=gpu_queue)[0])
         target = f"{SYSTEM32}/{name}"
         private(LOCAL_PREFIX + f'test ! -L {target}; test "$(sha256sum {target} | cut -d" " -f1)" = {expected}')
     # Measurement flags live only in this launch's private hardware profile.
-    instance = shortcut(original, wsi=wsi, pace=pace, alloc_stats=alloc_stats, memory_trace=memory_trace, four_images=four_images,
-                        blit_timing=blit_timing, profiled=profiled, cache_stats=cache_stats, link_stats=link_stats)
+    instance = shortcut(original, wsi=wsi, pace=pace, alloc_stats=alloc_stats, gpu_queue=gpu_queue, memory_trace=memory_trace,
+                        four_images=four_images, blit_timing=blit_timing, profiled=profiled, prefer_sysmem=prefer_sysmem,
+                        cache_stats=cache_stats, link_stats=link_stats)
     if helper_mib is not None:
         instance = helper_profile(instance, helper_mib)
     if cache_stats or link_stats:
@@ -476,6 +529,8 @@ if __name__ == "__main__":
     parser.add_argument("--pace", action="store_true", help="pace a bounded startup burst of graphics allocations")
     parser.add_argument("--alloc-stats", action="store_true",
                         help="use the pinned allocation diagnostic with install or launch --pace --wsi")
+    parser.add_argument("--gpu-queue", action="store_true",
+                        help="use the pinned graphics queue diagnostic with install or launch --pace --wsi")
     fex_options = parser.add_mutually_exclusive_group()
     fex_options.add_argument("--helper-mib", type=int, choices=(32, 64),
                              help="require the helper FEX build and set the WebHelper JIT size target")
@@ -509,7 +564,26 @@ if __name__ == "__main__":
                         help="sample GPU timestamps every 31 presents in the private WSI log")
     parser.add_argument("--turnip-profiled", action="store_true",
                         help="use the profiled Turnip autotune algorithm for this launch")
+    parser.add_argument("--turnip-prefer-sysmem", action="store_true",
+                        help="prefer system-memory rendering in Turnip autotune for this launch")
     args = parser.parse_args()
+    if args.turnip_prefer_sysmem:
+        if args.action != "launch":
+            parser.error("--turnip-prefer-sysmem only applies to launch")
+        try:
+            require_prefer_sysmem(True, profiled=args.turnip_profiled, gpu_queue=args.gpu_queue, alloc_stats=args.alloc_stats)
+        except ValueError as exc:
+            parser.error(str(exc))
+    if args.gpu_queue:
+        if args.action not in ("install", "launch"):
+            parser.error("--gpu-queue only applies to install and launch")
+        try:
+            require_gpu_queue(True, args.wsi, args.pace, alloc_stats=args.alloc_stats, blit_timing=args.blit_timing,
+                              four_images=args.four_images, profiled=args.turnip_profiled, control=args.control)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if not {"--gpu-queue", "--pace", "--wsi"}.issubset(sys.argv[1:]):
+            parser.error("--gpu-queue requires the full option names --gpu-queue --pace --wsi")
     if args.tray_clock and not (args.action == "launch" and args.steam_tray and args.alloc_stats):
         parser.error("--tray-clock requires launch --steam-tray --alloc-stats")
     if args.alloc_stats and (args.action not in ("install", "launch") or not (args.pace and args.wsi)):
@@ -529,14 +603,15 @@ if __name__ == "__main__":
         parser.error("DLL options only apply to install and launch")
     try:
         if args.action == "launch":
-            launch(wsi=args.wsi, pace=args.pace, control=args.control, alloc_stats=args.alloc_stats, sync_normal=args.sync_normal,
+            launch(wsi=args.wsi, pace=args.pace, control=args.control, alloc_stats=args.alloc_stats, gpu_queue=args.gpu_queue,
+                   sync_normal=args.sync_normal,
                    conversion_trace=args.conversion_trace, conversion_meta=args.conversion_meta,
                    memory_trace=args.memory_trace, gpu_color=args.gpu_color, fex_lifetime=args.fex_lifetime,
                    steam_tray=args.steam_tray, helper_mib=args.helper_mib, four_images=args.four_images,
-                   blit_timing=args.blit_timing, profiled=args.turnip_profiled, cache_stats=args.cache_stats,
+                   blit_timing=args.blit_timing, profiled=args.turnip_profiled, prefer_sysmem=args.turnip_prefer_sysmem, cache_stats=args.cache_stats,
                    link_stats=args.link_stats, l1_layout=args.l1_layout, tray_clock=args.tray_clock)
         elif args.action == "install":
-            install(wsi=args.wsi, pace=args.pace, control=args.control, alloc_stats=args.alloc_stats,
+            install(wsi=args.wsi, pace=args.pace, control=args.control, alloc_stats=args.alloc_stats, gpu_queue=args.gpu_queue,
                     fex_lifetime=args.fex_lifetime, helper_mib=args.helper_mib, cache_stats=args.cache_stats,
                     link_stats=args.link_stats, l1_layout=args.l1_layout)
         else:
