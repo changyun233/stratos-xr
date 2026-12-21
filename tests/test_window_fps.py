@@ -1,4 +1,5 @@
 from contextlib import redirect_stderr, redirect_stdout
+from hashlib import sha256
 from io import StringIO
 from itertools import accumulate
 import json
@@ -10,6 +11,7 @@ from scripts import window_fps as fps
 
 
 MS = 1_000_000
+GRAPHICS = "a" * 64
 
 
 class PresentStatisticsTest(unittest.TestCase):
@@ -75,7 +77,8 @@ class WindowAcceptanceTest(unittest.TestCase):
                 stream.write(f"{sequence},{timestamp},1920,1080,{buffer_width},{buffer_height}\n")
         return path
 
-    def metadata(self, name="metadata.json", **settings):
+    def metadata(self, name="metadata.json", *, trace=None, **settings):
+        path = self.root / "present.csv" if trace is None else trace
         metadata = {
             "schema_version": 1,
             "scene": "main-menu",
@@ -85,7 +88,11 @@ class WindowAcceptanceTest(unittest.TestCase):
             "mode": "windowed-2d",
             "output_size": [1920, 1080],
             "render_size": [1920, 1080],
+            "render_size_source": "UserCfg TAA fixed at 100% of native output",
             "frame_generation": False,
+            "pid": 1234,
+            "graphics_sha256": GRAPHICS,
+            "timestamp_file_sha256": sha256(path.read_bytes()).hexdigest(),
             "start_ns": 0,
             "end_ns": fps.MIN_DURATION_NS,
         }
@@ -95,7 +102,7 @@ class WindowAcceptanceTest(unittest.TestCase):
         return path
 
     def test_full_native_run_and_insufficient_scene(self):
-        path = self.trace(range(0, fps.MIN_DURATION_NS + 1, 25 * MS))
+        path = self.trace(range(0, fps.MIN_DURATION_NS + 25 * MS + 1, 25 * MS))
         passed = fps.analyze(path, self.metadata())
         self.assertEqual(passed["verdict"], "pass")
         self.assertEqual(passed["metrics"]["slowest_25_percent_fps"], 40)
@@ -104,6 +111,9 @@ class WindowAcceptanceTest(unittest.TestCase):
         short = fps.analyze(path, self.metadata(end_ns=fps.MIN_DURATION_NS - 1))
         self.assertEqual(short["verdict"], "unverified")
         self.assertRegex(short["acceptance_issues"][0], "120 seconds")
+        longer = fps.analyze(path, self.metadata(end_ns=fps.MIN_DURATION_NS + 1))
+        self.assertEqual(longer["verdict"], "unverified")
+        self.assertRegex(longer["acceptance_issues"][0], "exactly 120 seconds")
 
     def test_capture_uses_full_boundary_interval_and_retains_sequence_gap(self):
         timestamps = [0] + list(range(2000 * MS, fps.MIN_DURATION_NS + 300 * MS + 1, 25 * MS))
@@ -133,30 +143,86 @@ class WindowAcceptanceTest(unittest.TestCase):
         for field in ("source", "render_size", "frame_generation", "swap-chain buffers"):
             self.assertTrue(any(field in issue for issue in report["acceptance_issues"]))
 
+    def test_capture_requires_recorded_graphics_source_log_digest_and_pid(self):
+        path = self.trace(range(0, fps.MIN_DURATION_NS + 1, 25 * MS))
+        report = fps.analyze(path, self.metadata(graphics_sha256=None, timestamp_file_sha256=None,
+                                                 render_size_source=None, pid=True))
+        self.assertEqual(report["verdict"], "unverified")
+        for field in ("graphics_sha256", "timestamp_file_sha256", "render_size_source", " pid"):
+            self.assertTrue(any(field in issue for issue in report["acceptance_issues"]))
+        changed = fps.analyze(path, self.metadata(timestamp_file_sha256="b" * 64))
+        self.assertEqual(changed["verdict"], "unverified")
+        self.assertIn("timestamp file SHA-256 does not match the metadata", changed["acceptance_issues"])
+
+    def test_capture_rejects_other_clock_and_compares_graphics_baseline(self):
+        path = self.trace(range(0, fps.MIN_DURATION_NS + 1, 25 * MS))
+        report = fps.analyze(path, self.metadata(timestamp_clock="android-uptime"))
+        self.assertEqual(report["verdict"], "unverified")
+        self.assertRegex(report["acceptance_issues"][0], "timestamp_clock")
+        good = self.metadata(timestamp_clock=fps.VKD3D_CLOCK)
+        self.assertEqual(fps.analyze(path, good, expected_graphics_sha256=GRAPHICS)["verdict"], "pass")
+        changed = fps.analyze(path, good, expected_graphics_sha256="b" * 64)
+        self.assertEqual(changed["verdict"], "unverified")
+        self.assertIn("graphics SHA-256 does not match the expected baseline", changed["acceptance_issues"])
+
+    def test_suite_requires_both_primary_scenes_and_shared_graphics(self):
+        duration = fps.MIN_DURATION_NS
+        path = self.trace(range(0, 2 * duration + 1, 25 * MS))
+        menu = self.metadata()
+        missing = fps.suite({"main-menu": (path, menu)})
+        self.assertEqual(missing["verdict"], "unverified")
+        self.assertIn("suite requires the free-flight-map scene", missing["acceptance_issues"])
+
+        map_scene = self.metadata("map.json", scene="free-flight-map", start_ns=duration, end_ns=2 * duration,
+                                  graphics_sha256="b" * 64)
+        report = fps.suite({"main-menu": (path, menu), "free-flight-map": (path, map_scene)})
+        self.assertEqual(report["verdict"], "unverified")
+        self.assertIn("desktop graphics SHA-256 differs across scenes", report["acceptance_issues"])
+        self.assertEqual(report["scenes"]["free-flight-map"]["verdict"], "pass")
+
+    def test_suite_rejects_adjacent_metadata_windows_that_share_a_present_interval(self):
+        duration = fps.MIN_DURATION_NS
+        path = self.trace(range(0, 2 * duration + 27 * MS, 27 * MS))
+        menu = self.metadata()
+        map_scene = self.metadata("map.json", scene="free-flight-map", start_ns=duration, end_ns=2 * duration)
+        report = fps.suite({"main-menu": (path, menu), "free-flight-map": (path, map_scene)})
+        self.assertEqual(report["verdict"], "unverified")
+        self.assertRegex(report["acceptance_issues"][0], "overlap in measured Present intervals")
+
     def test_suite_pass_fail_and_duplicate_capture(self):
         duration = fps.MIN_DURATION_NS
         path = self.trace(range(0, 2 * duration + 1, 25 * MS))
         menu = self.metadata()
         map_scene = self.metadata("map.json", scene="free-flight-map", start_ns=duration, end_ns=2 * duration)
         captures = {"main-menu": (path, menu), "free-flight-map": (path, map_scene)}
-        self.assertEqual(fps.suite(captures)["verdict"], "pass")
+        suite = fps.suite(captures)
+        self.assertEqual(suite["verdict"], "pass")
+        self.assertEqual(suite["graphics_sha256"], GRAPHICS)
 
         output = StringIO()
-        cockpit = self.trace(range(0, duration + 1, 40 * MS), name="cockpit.csv")
-        c172 = self.metadata("c172.json", scene="c172-runway", aircraft="Cessna 172")
+        cockpit = self.trace(range(2 * duration, 3 * duration + 1, 40 * MS), name="cockpit.csv")
+        c172 = self.metadata("c172.json", trace=cockpit, scene="c172-runway", aircraft="Cessna 172",
+                             start_ns=2 * duration, end_ns=3 * duration)
         with redirect_stdout(output):
             code = fps.main(["suite", "--main-menu", str(path), str(menu), "--free-flight-map", str(path),
                              str(map_scene), "--c172-runway", str(cockpit), str(c172)])
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(output.getvalue())["scenes"]["c172-runway"]["verdict"], "fail")
 
-        copied = self.root / "copied.csv"
-        copied.write_bytes(path.read_bytes())
-        self.metadata("map.json", scene="free-flight-map", start_ns=MS, end_ns=duration + MS)
-        captures["free-flight-map"] = (copied, map_scene)
+        later_snapshot = self.trace(range(0, 2 * duration + 25 * MS + 1, 25 * MS), name="new.csv")
+        map_scene = self.metadata("map.json", trace=later_snapshot, scene="free-flight-map", pid=1235,
+                                  start_ns=MS, end_ns=duration + MS)
+        captures["free-flight-map"] = (later_snapshot, map_scene)
         overlap = fps.suite(captures)
         self.assertEqual(overlap["verdict"], "unverified")
         self.assertRegex(overlap["acceptance_issues"][0], "overlap")
+
+    def test_c172_evidence_requires_aircraft_and_capture_of_own_scene(self):
+        path = self.trace(range(0, fps.MIN_DURATION_NS + 1, 25 * MS))
+        settings = self.metadata(scene="c172-runway", aircraft="Cessna 152")
+        report = fps.analyze(path, settings, scene="c172-runway")
+        self.assertEqual(report["verdict"], "unverified")
+        self.assertIn("metadata aircraft must be 'Cessna 172'", report["acceptance_issues"])
 
     def test_measure_cli_exits_cleanly_with_or_without_valid_capture(self):
         path = self.root / "timestamps.txt"

@@ -10,8 +10,13 @@ at or before the start and at or after the end.
 Metadata keys are schema_version (1), scene (main-menu, free-flight-map, or
 c172-runway), process (FlightSimulator2024.exe), source (vkd3d-present), api
 (d3d12), mode (windowed-2d), output_size and render_size ([1920, 1080]),
-frame_generation (false), start_ns and end_ns. For c172-runway, set aircraft
-to Cessna 172. You can bind metadata to the input file with timestamp_file_sha256.
+render_size_source (UserCfg TAA fixed at 100% of native output), frame_generation
+(false), pid, graphics_sha256, timestamp_file_sha256, start_ns and end_ns.
+For c172-runway, set aircraft to Cessna 172.
+
+Run a suite in one PICO boot so all native vkd3d timestamps share the Wine QPC
+clock. Scene intervals and the measured intervals they select must be disjoint.
+Use --expected-graphics-sha256 to compare to an independently recorded baseline.
 """
 
 import argparse
@@ -30,10 +35,13 @@ TARGET_FPS = 36
 MIN_DURATION_NS = 120 * NANOSECONDS
 MAX_U64 = (1 << 64) - 1
 UINT = re.compile(r"[0-9]{1,20}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
 SEQUENCE_HEADER = "timestamp_ns,sequence"
 VKD3D_HEADER = "present_count,timestamp_ns,width,height,buffer_width,buffer_height"
+VKD3D_CLOCK = "wine-qpc-ns"
 TARGET_SIZE = (1920, 1080)
 SCENES = ("main-menu", "free-flight-map", "c172-runway")
+REQUIRED_SCENES = SCENES[:2]
 
 
 @dataclass(frozen=True)
@@ -151,6 +159,10 @@ def select_window(presents, metadata):
     return presents[first:last + 1], end - start
 
 
+def is_sha256(value):
+    return isinstance(value, str) and SHA256.fullmatch(value) is not None
+
+
 def capture_issues(metadata, header, scene, surface_sizes, buffer_sizes):
     if metadata is None:
         return ["capture metadata is required for acceptance"]
@@ -162,13 +174,25 @@ def capture_issues(metadata, header, scene, surface_sizes, buffer_sizes):
         "mode": "windowed-2d",
         "output_size": list(TARGET_SIZE),
         "render_size": list(TARGET_SIZE),
+        "render_size_source": "UserCfg TAA fixed at 100% of native output",
     }
     if metadata.get("scene") == "c172-runway":
         expected_fields["aircraft"] = "Cessna 172"
     issues = [f"metadata {key} must be {expected!r}" for key, expected in expected_fields.items()
               if metadata.get(key) != expected]
+    for field in ("output_size", "render_size"):
+        size = metadata.get(field)
+        if size == list(TARGET_SIZE) and any(type(dimension) is not int for dimension in size):
+            issues.append(f"metadata {field} must contain integer dimensions")
     if metadata.get("frame_generation") is not False:
         issues.append("metadata frame_generation must be false")
+    if type(metadata.get("pid")) is not int or not 0 < metadata["pid"] <= MAX_U64:
+        issues.append("metadata pid must be a positive Android process ID")
+    for field in ("graphics_sha256", "timestamp_file_sha256"):
+        if not is_sha256(metadata.get(field)):
+            issues.append(f"metadata {field} must be a lowercase SHA-256 digest")
+    if metadata.get("timestamp_clock", VKD3D_CLOCK) != VKD3D_CLOCK:
+        issues.append(f"metadata timestamp_clock must be {VKD3D_CLOCK!r} for native vkd3d Present timing")
     if metadata.get("scene") not in SCENES:
         issues.append(f"metadata scene must be one of {', '.join(SCENES)}")
     if scene is not None and scene != metadata.get("scene"):
@@ -180,7 +204,9 @@ def capture_issues(metadata, header, scene, surface_sizes, buffer_sizes):
     return issues
 
 
-def analyze(path, metadata_path=None, scene=None):
+def analyze(path, metadata_path=None, scene=None, *, expected_graphics_sha256=None):
+    if expected_graphics_sha256 is not None and not is_sha256(expected_graphics_sha256):
+        raise ValueError("expected graphics SHA-256 must be a lowercase digest")
     data = path.read_bytes()
     presents, header = read_presents(StringIO(data.decode("ascii")))
     digest = hashlib.sha256(data).hexdigest()
@@ -194,11 +220,14 @@ def analyze(path, metadata_path=None, scene=None):
     surface_sizes = sorted({present.surface_size for present in presents if present.surface_size is not None})
     buffer_sizes = sorted({present.buffer_size for present in presents if present.buffer_size is not None})
     issues = capture_issues(metadata, header, scene, surface_sizes, buffer_sizes)
-    if metadata is not None and metadata.get("timestamp_file_sha256", digest) != digest:
-        issues.append("timestamp file SHA-256 does not match the metadata")
-    duration_ns = metrics["duration_ns"] if requested_duration_ns is None else requested_duration_ns
-    if duration_ns < MIN_DURATION_NS:
-        issues.append(f"at least {MIN_DURATION_NS // NANOSECONDS} seconds of scene coverage are required")
+    if metadata is not None:
+        recorded_digest = metadata.get("timestamp_file_sha256")
+        if is_sha256(recorded_digest) and recorded_digest != digest:
+            issues.append("timestamp file SHA-256 does not match the metadata")
+        if expected_graphics_sha256 is not None and metadata.get("graphics_sha256") != expected_graphics_sha256:
+            issues.append("graphics SHA-256 does not match the expected baseline")
+        if requested_duration_ns != MIN_DURATION_NS:
+            issues.append(f"exactly {MIN_DURATION_NS // NANOSECONDS} seconds of scene coverage are required")
     verdict = "unverified"
     if not issues:
         verdict = "pass" if metrics["slowest_25_percent_meets_target"] else "fail"
@@ -210,7 +239,9 @@ def analyze(path, metadata_path=None, scene=None):
         "target_slowest_25_percent_fps": TARGET_FPS,
         "timestamp_file": str(path),
         "timestamp_file_sha256": digest,
+        "timestamp_clock": VKD3D_CLOCK if header == VKD3D_HEADER else None,
         "input_columns": header.split(","),
+        "expected_graphics_sha256": expected_graphics_sha256,
         "scene_duration_ns": requested_duration_ns,
         "first_present_ns": timestamps[0],
         "last_present_ns": timestamps[-1],
@@ -222,18 +253,24 @@ def analyze(path, metadata_path=None, scene=None):
     }
 
 
-def suite(captures):
-    results = {scene: analyze(*paths, scene=scene) for scene, paths in captures.items()}
-    issues = []
+def suite(captures, *, expected_graphics_sha256=None):
+    results = {scene: analyze(*paths, scene=scene, expected_graphics_sha256=expected_graphics_sha256)
+               for scene, paths in captures.items()}
+    issues = [f"suite requires the {scene} scene" for scene in REQUIRED_SCENES if scene not in results]
+    graphics = [result["metadata"].get("graphics_sha256") for result in results.values() if result["metadata"] is not None]
+    digests = {digest for digest in graphics if is_sha256(digest)}
+    shared_graphics = None
+    if len(digests) > 1:
+        issues.append("desktop graphics SHA-256 differs across scenes")
+    elif len(digests) == 1 and len(graphics) == len(results) and all(is_sha256(item) for item in graphics):
+        shared_graphics = next(iter(digests))
     scene_results = list(results.items())
     for index, (scene, current) in enumerate(scene_results):
         for other_scene, other in scene_results[:index]:
-            start = max(current["metadata"]["start_ns"], other["metadata"]["start_ns"])
-            end = min(current["metadata"]["end_ns"], other["metadata"]["end_ns"])
-            same_span = (current["first_present_ns"], current["last_present_ns"], current["metrics"]) == (
-                other["first_present_ns"], other["last_present_ns"], other["metrics"])
-            if start < end and (current["timestamp_file_sha256"] == other["timestamp_file_sha256"] or same_span):
-                issues.append(f"{other_scene} and {scene} overlap on the same Present data")
+            first = max(current["first_present_ns"], other["first_present_ns"])
+            last = min(current["last_present_ns"], other["last_present_ns"])
+            if first < last:
+                issues.append(f"{other_scene} and {scene} overlap in measured Present intervals in the same clock")
 
     verdicts = {result["verdict"] for result in results.values()}
     verdict = "pass"
@@ -241,7 +278,9 @@ def suite(captures):
         verdict = "unverified"
     elif "fail" in verdicts:
         verdict = "fail"
-    return {"verdict": verdict, "acceptance_issues": issues, "scenes": results}
+    return {"verdict": verdict, "acceptance_issues": issues, "timestamp_clock": VKD3D_CLOCK,
+            "clock_scope": "one PICO device boot", "graphics_sha256": shared_graphics,
+            "expected_graphics_sha256": expected_graphics_sha256, "scenes": results}
 
 
 def main(argv=None):
@@ -255,17 +294,21 @@ def main(argv=None):
     single.add_argument("timestamps", type=Path)
     single.add_argument("--metadata", type=Path, help="JSON scene bounds and settings in the Present clock")
     group = commands.add_parser("suite", help="Require a pass in each scene")
+    for command in (single, group):
+        command.add_argument("--expected-graphics-sha256", help="Desktop graphics SHA-256 recorded before the benchmark")
     for scene in SCENES:
         group.add_argument(f"--{scene}", nargs=2, metavar=("TIMESTAMPS", "METADATA"), type=Path,
-                           required=scene != "c172-runway")
+                           required=scene in REQUIRED_SCENES)
     args = parser.parse_args(argv)
     try:
         if args.command == "measure":
-            report = analyze(args.timestamps, args.metadata)
+            if args.expected_graphics_sha256 is not None and args.metadata is None:
+                parser.error("--expected-graphics-sha256 requires --metadata")
+            report = analyze(args.timestamps, args.metadata, expected_graphics_sha256=args.expected_graphics_sha256)
         else:
             captures = {scene: getattr(args, scene.replace("-", "_")) for scene in SCENES
                         if getattr(args, scene.replace("-", "_")) is not None}
-            report = suite(captures)
+            report = suite(captures, expected_graphics_sha256=args.expected_graphics_sha256)
         print(json.dumps(report, indent=2, allow_nan=False))
     except (OSError, ValueError) as error:
         print(f"window_fps: {error}", file=sys.stderr)

@@ -35,7 +35,7 @@ class WindowCaptureTest(unittest.TestCase):
         self.read = mocks.enter_context(patch.object(capture, "read_point"))
         self.identify = mocks.enter_context(patch.object(capture, "identify", return_value=TOKEN))
         self.export = mocks.enter_context(patch.object(capture, "export_trace", return_value=self.trace(self.end)))
-        self.graphics = mocks.enter_context(patch.object(capture, "config_digest", return_value="graphics-digest"))
+        self.graphics = mocks.enter_context(patch.object(capture, "config_digest", return_value="a" * 64))
         mocks.enter_context(patch.object(capture, "ROOT", self.root))
         mocks.enter_context(patch.object(capture.time, "monotonic", lambda: self.time))
         mocks.enter_context(patch.object(capture.time, "sleep", self.advance))
