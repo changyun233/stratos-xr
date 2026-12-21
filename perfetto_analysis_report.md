@@ -1185,3 +1185,18 @@ awk 'NR>1 && $1>=35654.82 && $1<=35771.21 {if(!m){m=$2; a=$11; b=$12}
 07:15:08 截图仍是认证页，07:16:11 最后可读 Present 为 785。07:14:55 的 4.355 秒调度窗口内 Render 运行 3.854 秒，主线程 2.221 秒。UID 在 4.641 秒 GPU 窗口活跃 0.273 秒。07:15:38 起 99 Hz、5 秒 linux.perf 采样，渲染线程 469 个叶样本中有 184 个在 libc __ppoll。不能由此判断超时参数或改动同步语义。
 
 第 25 到 26 条分配快照跨过 232.373 秒，横跨第四组挂载末尾。仅知前一条仍无节流等待，后一条已有 99 次。挂载变快的原因不明。共取得 8 组配对时钟，末次节流完成约在进程年龄 334.606–335.366 秒。35 条样本中最后一条显示累计等待 107 次、请求时长 15187 毫秒，显式存量峰值 2457909632 字节，计费尚未耗尽。BOOTTIME 35654.91–35771.21，系统换入 / 换出 867334 / 2310793 页，最低可用 381.34 MiB，GfxTotal 最高 4043 MiB。07:16:32 调度组从 top-app 变为 foreground，07:16:41 系统结束应用，LOW_MEMORY，记录为低水位和 thrashing 113%。监视器随后停止，没有强制结束任何游戏进程。未进入主菜单，没有帧率成绩。此次延长计费区间未能防止回收。下一轮恢复普通 paced WSI。
+
+[按共同起点对照](scripts/window_pace_compare.py)限定在第四组完成观测后 +9.55 至 +114.39 秒。两轮各 94 个压力样本，hw25 与 hw28 最低可用内存分别 1286 / 381 MiB，换出计数每秒 1756 / 16889，大缺页计数每秒 897 / 4667。有效数据跨度分别 95.52 / 94.68 秒。hw28 的最后一次观察等待之后到 BOOTTIME 35771.21 只有两条压力样本，仅一个分配样本。两轮无共同分配有效覆盖，不把最后一次观察等待当成最终等待。
+
+```sh
+python3 -B scripts/window_pace_compare.py \
+  --baseline build/full/hw25-snapshot-final build/full/hw25-complete.json \
+  --baseline-watch build/pages/hw25.log \
+  --candidate build/full/hw28-snapshot-final build/full/hw28.json \
+  --candidate-watch build/pages/hw28.log \
+  --candidate-last-running-boottime 35771.21 --max-width 0.8
+```
+
+### hw29 与 hw30 优先使用系统内存的 Turnip 候选
+
+07:17:19 恢复普通 paced WSI、无时钟托盘，另加 TU_AUTOTUNE_ALGO=prefer_sysmem。07:17:52 Steam 云同步成功，未创建游戏进程。07:19:20 通过官方客户端重试一次，仍未创建。07:19:57 正常请求关闭，托盘记录退出码 0。07:20:33 关闭空闲的 Wine 服务。07:20:35 重试，游戏进程 28743，创建 tick 3606725，进程中确认 prefer_sysmem、映射合并和硬解标志。
