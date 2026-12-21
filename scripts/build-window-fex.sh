@@ -23,12 +23,17 @@ case ${1:-reuse} in
         prefix=helper64
         link=helper64-current
         ;;
+    link-stats)
+        patches=(arm64ec-foz-view.patch block-links-lifetime.patch window-cache-stats.patch block-links-stats.patch)
+        prefix=../link-stats
+        link=
+        ;;
     cache-stats)
         patches=(arm64ec-foz-view.patch block-links-lifetime.patch window-cache-stats.patch)
         prefix=../cache-stats
         link=
         ;;
-    *) echo 'Usage: scripts/build-window-fex.sh [reuse|view|view-tuned|lifetime|helper64|cache-stats]' >&2; exit 2 ;;
+    *) echo 'Usage: scripts/build-window-fex.sh [reuse|view|view-tuned|lifetime|helper64|cache-stats|link-stats]' >&2; exit 2 ;;
 esac
 patch_dir=$PWD/../../patches/fex
 if [[ ! -f "$src/Source/Windows/ARM64EC/Module.cpp" ]] ||
@@ -55,11 +60,13 @@ printf 'Wine builtin DLL\0' | cmp -n 17 -i 0:64 - fexbuild/Bin/libarm64ecfex.dll
 if [[ -z $link ]]; then
     # A fresh build may have a different PE timestamp. Never displace the
     # validated rollback candidate with a build the launcher would reject.
-    expected=$(sed -n 's/^CACHE_STATS_SHA256 = "\([0-9a-f]\{64\}\)"$/\1/p' "$patch_dir/../../scripts/window_fex.py")
+    stat_name=${prefix##*/}
+    key=${stat_name^^}
+    expected=$(sed -n "s/^${key//-/_}_SHA256 = \"\([0-9a-f]\{64\}\)\"$/\1/p" "$patch_dir/../../scripts/window_fex.py")
     if [[ $expected == "$(sha256sum fexbuild/Bin/libarm64ecfex.dll | cut -d' ' -f1)" ]]; then
-        ln -sfnT "${out##*/}" ../cache-stats-current
+        ln -sfnT "${out##*/}" "../$stat_name-current"
     else
-        echo "Build differs from pinned cache statistics DLL. Existing link unchanged." >&2
+        echo "Build differs from pinned $stat_name DLL. Existing link unchanged." >&2
     fi
     realpath fexbuild/Bin/libarm64ecfex.dll
     exit 0

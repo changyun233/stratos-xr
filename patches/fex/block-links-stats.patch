@@ -1,0 +1,159 @@
+--- /dev/null
++++ b/FEXCore/include/FEXCore/Core/WindowBlockLinksStats.h
+@@ -0,0 +1,99 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <FEXCore/Core/WindowCacheStats.h>
++#include <cstddef>
++#include <memory_resource>
++
++namespace FEXCore::WindowBlockLinksStats {
++using Counter = WindowCacheStats::Counter;
++enum class Key : uint32_t {
++  Clears, EmptyClears, NodesAtClear, PeakNodesAtClear, UsedAdded, UsedRemoved,
++  PeakLiveUsed, RetiredAdded, RetiredRemoved, PeakLiveRetired, Count
++};
++constexpr size_t Offset = 2048;
++constexpr uint64_t Magic = 0x31534b4e494c5846ULL; // "FXLINKS1" little endian
++constexpr uint32_t Count = static_cast<uint32_t>(Key::Count);
++struct Layout {
++  Counter Ready {};
++  uint32_t Version {1};
++  uint32_t Keys {Count};
++  Counter Values[Count] {};
++};
++static_assert(sizeof(WindowCacheStats::Layout) <= Offset);
++static_assert(Offset % alignof(Layout) == 0);
++static_assert(sizeof(Layout) == 16 + Count * 8);
++static_assert(Offset + sizeof(Layout) <= WindowCacheStats::SectionBytes);
++inline constinit std::atomic<Layout*> Active {};
++// The page contains only cumulative counts and maxima. These two gauges are private.
++inline constinit Counter LiveUsed {};
++inline constinit Counter LiveRetired {};
++
++inline void Attach(void* view) {
++  auto* data = static_cast<std::byte*>(view) + Offset;
++  auto* page = ::new (data) Layout {};
++  page->Ready.store(Magic, std::memory_order_release);
++  Active.store(page, std::memory_order_release);
++}
++
++inline void Add(Layout* page, Key key, uint64_t n) {
++  page->Values[static_cast<uint32_t>(key)].fetch_add(n, std::memory_order_relaxed);
++}
++inline void Peak(Layout* page, Key key, uint64_t value) {
++  auto& target = page->Values[static_cast<uint32_t>(key)];
++  auto old = target.load(std::memory_order_relaxed);
++  while (value > old && !target.compare_exchange_weak(old, value, std::memory_order_relaxed)) {}
++}
++
++// All accesses for a given map use the original owner/lock. The existing arena
++// continues to allocate, deallocate and reclaim storage at the original points.
++class Arena final : private std::pmr::memory_resource {
++public:
++  explicit Arena(std::pmr::memory_resource& upstream)
++    : backing(upstream), page(Active.load(std::memory_order_acquire)) {}
++
++  std::pmr::memory_resource* Resource() {
++    return page ? static_cast<std::pmr::memory_resource*>(this) : &backing;
++  }
++
++  void OnClear(size_t nodes) {
++    if (!page) return;
++    Add(page, Key::Clears, 1);
++    if (!nodes) Add(page, Key::EmptyClears, 1);
++    Add(page, Key::NodesAtClear, nodes);
++    Peak(page, Key::PeakNodesAtClear, nodes);
++    // All allocations up to here are unreachable from the replacement registry,
++    // including its old map header and nodes erased within this epoch.
++    const uint64_t bytes = used - retired;
++    retired = used;
++    Add(page, Key::RetiredAdded, bytes);
++    Peak(page, Key::PeakLiveRetired, LiveRetired.fetch_add(bytes, std::memory_order_relaxed) + bytes);
++  }
++
++  ~Arena() override {
++    if (!page) return;
++    LiveUsed.fetch_sub(used, std::memory_order_relaxed);
++    LiveRetired.fetch_sub(retired, std::memory_order_relaxed);
++    Add(page, Key::UsedRemoved, used);
++    Add(page, Key::RetiredRemoved, retired);
++  }
++
++private:
++  void* do_allocate(size_t bytes, size_t alignment) override {
++    void* result = backing.allocate(bytes, alignment);
++    used += bytes;
++    Add(page, Key::UsedAdded, bytes);
++    Peak(page, Key::PeakLiveUsed, LiveUsed.fetch_add(bytes, std::memory_order_relaxed) + bytes);
++    return result;
++  }
++  void do_deallocate(void* ptr, size_t bytes, size_t alignment) override {
++    backing.deallocate(ptr, bytes, alignment);
++  }
++  bool do_is_equal(const std::pmr::memory_resource& rhs) const noexcept override {
++    return this == &rhs;
++  }
++  std::pmr::memory_resource& backing;
++  Layout* const page;
++  uint64_t used {};
++  uint64_t retired {};
++};
++}
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #pragma once
+ #include "Interface/Context/Context.h"
++#include <FEXCore/Core/WindowBlockLinksStats.h>
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/SHMStats.h>
+ #include <FEXCore/Utils/WritePriorityMutex.h>
+@@ -78,6 +79,7 @@
+   //
+   // This makes `BlockLinks` look like a raw pointer that could memory leak, but since it is backed by the MBR, it won't.
+   fextl::pmr::named_monotonic_page_buffer_resource BlockLinks_mbr;
++  WindowBlockLinksStats::Arena BlockLinksStats {BlockLinks_mbr};
+   using BlockLinksMapType = std::pmr::map<BlockLinkTag, FEXCore::Context::BlockDelinkerFunc>;
+   fextl::unique_ptr<std::pmr::polymorphic_allocator<std::byte>> BlockLinks_pma;
+   BlockLinksMapType* BlockLinks;
+--- a/FEXCore/Source/Interface/Core/LookupCache.cpp
++++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
+@@ -16,7 +16,7 @@
+ namespace FEXCore {
+ GuestToHostMap::GuestToHostMap()
+   : BlockLinks_mbr {"FEXMem_BlockLinks"} {
+-  BlockLinks_pma = fextl::make_unique<std::pmr::polymorphic_allocator<std::byte>>(&BlockLinks_mbr);
++  BlockLinks_pma = fextl::make_unique<std::pmr::polymorphic_allocator<std::byte>>(BlockLinksStats.Resource());
+   // Setup our PMR map.
+   BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
+ }
+@@ -102,6 +102,7 @@
+ }
+
+ void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken&) {
++  BlockLinksStats.OnClear(BlockLinks->size());
+   // Allocate a new pointer from the BlockLinks pma again.
+   BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
+   // All code is gone, clear the block list
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -14,6 +14,7 @@
+ #include <FEXCore/Core/DebugRegisters.h>
+ #include <FEXCore/Core/DiskCacheFileMapper.h>
+ #include <FEXCore/Core/WindowCacheStats.h>
++#include <FEXCore/Core/WindowBlockLinksStats.h>
+ #include <cstdlib>
+ #include <FEXCore/Debug/InternalThreadState.h>
+ #include <FEXCore/HLE/SyscallHandler.h>
+@@ -802,6 +803,9 @@
+   NtClose(section);
+   if (NT_SUCCESS(status)) {
+     if (bytes >= Stats::SectionBytes) {
++      if (Stats::Requested(basename, std::getenv("STRATOS_FEX_LINK_STATS"))) {
++        FEXCore::WindowBlockLinksStats::Attach(view);
++      }
+       Stats::Attach(view);
+     } else {
+       NtUnmapViewOfSection(NtCurrentProcess(), view);

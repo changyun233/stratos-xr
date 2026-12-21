@@ -26,6 +26,9 @@ BUILDS = {"reuse": "window-current", "view": "view-current", "compact": "current
 LIFETIME_BUILD = "lifetime-current"
 HELPER_BUILD = "helper64-current"
 CACHE_STATS_BUILD = "cache-stats-current"
+LINK_STATS_BUILD = "link-stats-current"
+LINK_STATS_SHA256 = "fb16e4ac8169a996e2f42a26bf446c62f2b839e7de7155fd8e222040223cce54"
+LINK_STATS_MARKER = b"STRATOS_FEX_LINK_STATS\0"
 HELPER_SHA256 = "c99c3bb132b763db92eb79fdf3d04f3789cfe6de5e7f9b5a753e89d4a06e381b"
 VIEW_SHA256 = "1934e9f98b319cdd1d3dc0d3bb51009a3f716fc7256b6f62e37fe9640e47327e"
 LIFETIME_SHA256 = "14e3312c088d987b50e6686fb50ffa4335ee827ec7be39c1c4602175cbca22c5"
@@ -53,11 +56,13 @@ def lifetime_binary(mode):
         "lifetime": ("fibers/" + LIFETIME_BUILD, LIFETIME_SHA256),
         "helper": ("fibers/" + HELPER_BUILD, HELPER_SHA256),
         "cache-stats": (CACHE_STATS_BUILD, CACHE_STATS_SHA256),
+        "link-stats": (LINK_STATS_BUILD, LINK_STATS_SHA256),
     }[mode]
     data = (ROOT / "build" / name / BINARY).read_bytes()
     if (sha(data) != expected or not data.startswith(b"MZ")
             or data[64:81] != b"Wine builtin DLL\0" or b"SetSnapshotMapper" not in data
-            or (mode == "cache-stats" and CACHE_STATS_MARKER not in data)):
+            or (mode in ("cache-stats", "link-stats") and CACHE_STATS_MARKER not in data)
+            or (mode == "link-stats" and LINK_STATS_MARKER not in data)):
         raise ValueError(f"Unexpected {mode} emulator for the lifetime comparison")
     return data
 
@@ -67,9 +72,9 @@ def switch_lifetime(guard, mode):
     # remains possible using the pinned digest if the candidate file disappears.
     view = lifetime_binary("view")
     new = lifetime_binary(mode) if mode != "view" else view
-    if mode in ("helper", "cache-stats"):
+    if mode in ("helper", "cache-stats", "link-stats"):
         lifetime_binary("lifetime")
-    accepted = "|".join((VIEW_SHA256, LIFETIME_SHA256, HELPER_SHA256, CACHE_STATS_SHA256))
+    accepted = "|".join((VIEW_SHA256, LIFETIME_SHA256, HELPER_SHA256, CACHE_STATS_SHA256, LINK_STATS_SHA256))
     original = sha((ROOT / "build/fibers/current" / BINARY).read_bytes())
     expected = sha(new)
     private(f"""
@@ -124,7 +129,7 @@ mv -f "$tmp" "$t"
 """)
         return
     compare = {"install-lifetime": "lifetime", "restore-view": "view", "install-helper": "helper",
-               "install-cache-stats": "cache-stats"}
+               "install-cache-stats": "cache-stats", "install-link-stats": "link-stats"}
     if action in compare:
         switch_lifetime(guard, compare[action])
         return
@@ -211,7 +216,7 @@ def helper_profile(instance, mib):
 
 
 def check_build(mode):
-    if mode in ("lifetime", "helper", "cache-stats"):
+    if mode in ("lifetime", "helper", "cache-stats", "link-stats"):
         digest = sha(lifetime_binary(mode))
     else:
         digest = sha((ROOT / "build/fibers" / BUILDS[mode] / BINARY).read_bytes())
@@ -335,7 +340,7 @@ if __name__ == "__main__":
                 "restore recovers the original DLL."),
     )
     parser.add_argument("action", choices=["install", "install-view", "install-tuned", "install-lifetime",
-                                          "install-helper", "install-cache-stats", "restore-view", "restore", *BUILDS,
+                                          "install-helper", "install-cache-stats", "install-link-stats", "restore-view", "restore", *BUILDS,
                                           "probe-on", "probe-off", "probe-view", "probe-limit"])
     args = parser.parse_args()
     try:

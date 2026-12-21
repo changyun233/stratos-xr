@@ -1,5 +1,8 @@
 """Host tests of the guarded cache statistics file, counters and reader."""
 import os
+import json
+from copy import deepcopy
+from io import StringIO
 from pathlib import Path
 import subprocess
 import sys
@@ -11,10 +14,115 @@ ROOT = Path(__file__).resolve().parents[1]
 if __name__ == "__main__":
     sys.path.insert(0, str(ROOT))
 
-from scripts.window_cache_stats import KEYS, HEADER, ROW, decode, delta, capture, compare, timed_device
+from scripts.window_cache_stats import (
+    KEYS, HEADER, ROW, LINK_OFFSET, LINK_KEYS, LINK_VALUES, decode, decode_page, delta, capture, compare, timed_device, main,
+)
+from scripts.window_fex import CACHE_STATS_SHA256, LINK_STATS_SHA256
 
 
 class WindowCacheStatsTest(unittest.TestCase):
+    def link_page(self, **changes):
+        data = bytearray(4096)
+        HEADER.pack_into(data, 0, b"FXCACHE1", 1, len(KEYS))
+        HEADER.pack_into(data, LINK_OFFSET, b"FXLINKS1", 1, len(LINK_KEYS))
+        values = dict(Clears=3, EmptyClears=2, NodesAtClear=2, PeakNodesAtClear=2,
+                      UsedAdded=448, UsedRemoved=0, PeakLiveUsed=448,
+                      RetiredAdded=336, RetiredRemoved=0, PeakLiveRetired=336)
+        LINK_VALUES.pack_into(data, LINK_OFFSET + HEADER.size, *(values | changes).values())
+        return data
+
+    def test_archive_formats_and_reserved_bytes(self):
+        data = self.link_page()
+        self.assertEqual(decode_page(data)["links"]["RetiredAdded"], 336)
+        with self.assertRaises(ValueError):
+            decode(data)
+        base = data[:LINK_OFFSET] + bytes(4096 - LINK_OFFSET)
+        self.assertEqual(decode_page(base), {"counters": decode(base), "links": None})
+        for offset in (0, 8, 12, HEADER.size + ROW.size * len(KEYS), LINK_OFFSET - 1,
+                       LINK_OFFSET, LINK_OFFSET + 8, LINK_OFFSET + 12, LINK_OFFSET + HEADER.size + LINK_VALUES.size, 4095):
+            corrupt = data.copy()
+            corrupt[offset] ^= 1
+            with self.subTest(offset=offset), self.assertRaises(ValueError):
+                decode_page(corrupt)
+        for corrupt in (data[:-1], data + b"0"):
+            with self.assertRaises(ValueError):
+                decode_page(corrupt)
+        header = (ROOT / "patches/fex/block-links-stats.patch").read_text()
+        native = header.split("enum class Key : uint32_t {", 1)[1].split("+};", 1)[0]
+        self.assertEqual([s.strip() for s in native.replace("+", "").split(",")], LINK_KEYS + ["Count"])
+
+    def test_guarded_link_capture_and_live_accounting(self):
+        data = self.link_page()
+        def device(cmd):
+            self.assertIn(LINK_STATS_SHA256, cmd)
+            self.assertNotIn(CACHE_STATS_SHA256, cmd)
+            for flag in ("CACHE_STATS", "LINK_STATS"):
+                self.assertIn(f"grep -qx STRATOS_FEX_{flag}=1", cmd)
+            return b"8 22.00\n" + data + b"22.01\n"
+
+        snap = capture(4, 120, device, links=True)
+        self.assertEqual(snap["live"], {"live_used_bytes": 448, "live_retired_payload_bytes_estimate": 336})
+        with (patch.object(sys, "argv", ["reader", "--capture-links", "4", "120"]),
+              patch("scripts.window_cache_stats.timed_device", side_effect=device),
+              patch.object(sys, "stdout", new_callable=StringIO) as out):
+            main()
+            self.assertEqual(json.loads(out.getvalue()), snap)
+
+        def baseline_device(cmd):
+            self.assertIn(CACHE_STATS_SHA256, cmd)
+            self.assertNotIn(LINK_STATS_SHA256, cmd)
+            return b"8 22.00\n" + data + b"22.01\n"
+        with self.assertRaises(ValueError):
+            capture(4, 120, baseline_device)
+        data[LINK_OFFSET:] = bytes(4096 - LINK_OFFSET)
+        with self.assertRaises(ValueError):
+            capture(4, 120, device, links=True)
+        self.assertNotIn("links", capture(4, 120, baseline_device))
+        for change in (dict(UsedRemoved=500), dict(PeakLiveRetired=600), dict(PeakLiveUsed=200),
+                       dict(EmptyClears=4), dict(PeakNodesAtClear=1), dict(RetiredRemoved=1)):
+            data[:] = self.link_page(**change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                capture(4, 120, device, links=True)
+
+    def test_link_delta_and_invalid_snapshots(self):
+        def get(data, clock):
+            return capture(4, 120, lambda cmd: b"8 " + clock + b"\n" + data + clock + b"\n", links=True)
+        a = get(self.link_page(), b"22.00")
+        b = get(self.link_page(UsedRemoved=448, RetiredRemoved=336), b"23.00")
+        diff = compare(a, b)
+        self.assertEqual(set(diff), {"counters", "links"})
+        self.assertEqual(diff["links"]["change_in_live"], {"live_used_bytes": -448, "live_retired_payload_bytes_estimate": -336})
+        self.assertEqual(diff["links"]["lifetime_peaks_at_end"]["PeakLiveUsed"], 448)
+        self.assertEqual(diff["links"]["increments"]["RetiredRemoved"], 336)
+        with tempfile.TemporaryDirectory() as tmp:
+            args = [str(ROOT / "scripts/window_cache_stats.py"), "--delta"]
+            for name, snap in (("a", a), ("b", b)):
+                path = Path(tmp) / name
+                path.write_text(json.dumps(snap))
+                args.append(str(path))
+            output = subprocess.check_output([sys.executable, "-B", *args])
+            self.assertEqual(json.loads(output), diff)
+
+        old = {k: v for k, v in b.items() if k not in ("live", "links")}
+        for first, last in ((a, old), (old, a), (a, b | {"live": {}}), (a, b | {"links": None}),
+                            (a, b | {"inode": 9}), (a, b | {"uptime_cs": a["uptime_cs"]})):
+            with self.assertRaises(ValueError):
+                compare(first, last)
+        for field, key, bad in (("links", "PeakLiveRetired", 300), ("links", "UsedAdded", 2**64),
+                                ("links", "NodesAtClear", True), ("live", "live_used_bytes", 2),
+                                ("live", "live_used_bytes", False), ("links", "extra", 5)):
+            snap = deepcopy(b)
+            snap[field][key] = bad
+            with self.subTest(field=field, key=key, bad=bad), self.assertRaises(ValueError):
+                compare(a, snap)
+        regressed = get(self.link_page(EmptyClears=1, NodesAtClear=3), b"23.00")
+        with self.assertRaises(ValueError):
+            compare(a, regressed)
+        # Both endpoints are possible, but additional retired payload requires a clear.
+        inconsistent = get(self.link_page(RetiredAdded=340, PeakLiveRetired=340), b"23.00")
+        with self.assertRaises(ValueError):
+            compare(a, inconsistent)
+
     def test_clock_brackets_the_app_reader(self):
         data = (HEADER.pack(b"FXCACHE1", 1, len(KEYS)) + b"\n\n").ljust(4096, b"\0")
         with patch("subprocess.check_output", return_value=b"20.12\n301\n" + data + b"20.22\n") as read:

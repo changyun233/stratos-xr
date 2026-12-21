@@ -217,6 +217,27 @@ class WindowFexTest(unittest.TestCase):
         self.addCleanup(mock.stop)
         return view, lifetime, helper, stats, stats_path
 
+    def test_link_stats_requires_both_markers_and_preserves_rollback(self):
+        _, lifetime, _, stats, _ = self.setup_cache_stats()
+        binary = self.root / "build" / fex.LINK_STATS_BUILD / fex.BINARY
+        binary.parent.mkdir(parents=True)
+        fex.runtime("install-view")
+        fex.runtime("install-cache-stats")
+        for data in (stats, lifetime + fex.LINK_STATS_MARKER):
+            binary.write_bytes(data)
+            with patch.object(fex, "LINK_STATS_SHA256", fex.sha(data)), self.assertRaises(ValueError):
+                fex.runtime("install-link-stats")
+            self.assertEqual(self.target.read_bytes(), stats)
+        trial = stats + fex.LINK_STATS_MARKER
+        binary.write_bytes(trial)
+        with patch.object(fex, "LINK_STATS_SHA256", fex.sha(trial)):
+            fex.runtime("install-link-stats")
+            fex.check_build("link-stats")
+            self.assertEqual(self.target.read_bytes(), trial)
+            binary.unlink()
+            fex.runtime("install-lifetime")
+            self.assertEqual(self.target.read_bytes(), lifetime)
+
     def test_cache_stats_switches_both_ways_with_each_pinned_build(self):
         view, lifetime, helper, stats, stats_path = self.setup_cache_stats()
         fex.runtime("install-view")

@@ -68,3 +68,19 @@ SANITIZE=1 bash tests/test-fex-ra-seen.sh
 ```
 
 测试需先准备 lifetime-current 对应 FEX 源码及编译数据库。两个构建各自通过 132 组真实 FEX IR 夹具。比较包括寄存器分配、最后使用标志和溢出计数。地址和未定义行为检查通过，进程跟踪受限时未运行 LeakSanitizer。七轮同核交替的宿主合成对照中，密集样本的完整分配步骤 CPU 时间中位变化约 −2.2% 到 −5.4%，仍走位图的部分对照也降低约 3%。暂时无法分离字节表贡献。ARM64EC 目标文件代码段增加 648 字节，每个实例增加 2 KiB。没有据此推算游戏载入速度。
+
+## 通用链接索引分配统计
+
+[统计版 FEX](../patches/fex/block-links-stats.patch)在原计数页偏移 2048 处扩展 96 字节，标准构建和缓存统计构建不启用。只在试验游戏进程中且两个统计开关同时开启时记录。原分配器、整表清除时机、代码缓存查找及调试行为保持原样。统计导致额外原子操作，启动速度应另用关闭统计的版本测量。
+
+```sh
+bash scripts/build-window-fex.sh link-stats
+python3 -B scripts/window_fex.py install-link-stats
+python3 -B scripts/window_1080.py install --link-stats --pace --wsi
+python3 -B scripts/window_1080.py launch --link-stats --pace --wsi --steam-tray --gpu-color --conversion-meta
+python3 -B scripts/window_cache_stats.py --capture-links "$pid" "$ticks" > "$before"
+python3 -B scripts/window_cache_stats.py --capture-links "$pid" "$ticks" > "$after"
+python3 -B scripts/window_cache_stats.py --delta "$before" "$after"
+```
+
+两次采集应分别在需要比较的阶段前后运行。每次采集均核对独立构建、环境开关、映射、PID 和进程启动时刻。计数器的读数彼此独立，若恰好有计数更新使校验失败，应重新采集。Clears 为整表清除数，NodesAtClear 为清除时仍在表内的节点数之和。UsedAdded 减 UsedRemoved 是仍存活分配器曾经申请的字节数。RetiredAdded 减 RetiredRemoved 只含其中因整表清除已被丢弃的部分，包括清表前已经逐个删除的节点。历史峰值属于整个进程。以上均不包含分配器空闲空间，不能换算成物理常驻量。恢复流程与缓存统计相同。

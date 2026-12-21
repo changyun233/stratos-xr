@@ -92,7 +92,7 @@ def check_turnip_options(fields):
 
 
 def shortcut(original, *, wsi=False, pace=False, memory_trace=False, four_images=False,
-             blit_timing=False, profiled=False, cache_stats=False):
+             blit_timing=False, profiled=False, cache_stats=False, link_stats=False):
     rows = original.splitlines()
     required = {b"screenSize=1280x720", b"stratosWindow=1", b"mapMergeShim=1", b"container_id=4"}
     for item in required:
@@ -110,13 +110,15 @@ def shortcut(original, *, wsi=False, pace=False, memory_trace=False, four_images
     if (b"DXVK_CONFIG=dxgi.maxDeviceMemory=4096;dxgi.maxSharedMemory=5120" not in fields
             or b"FEX_APP_CONFIG=C:/stratos-xr/fex-view.json" not in fields
             or b"libstratos_pages.so" not in env or b"libmap_merge_shim.so" not in env
-            or b"STRATOS_FEX_CACHE_STATS" in keys or any(k.startswith(b"VKD3D_WINDOW_") for k in keys)):
+            or keys.intersection({b"STRATOS_FEX_CACHE_STATS", b"STRATOS_FEX_LINK_STATS"}) or any(k.startswith(b"VKD3D_WINDOW_") for k in keys)):
         raise ValueError("Unexpected benchmark environment")
     trace = b" VKD3D_WINDOW_WSI=1" if wsi else b""
     if pace:
         trace += b" VKD3D_WINDOW_PACE=1"
-    if cache_stats:
+    if cache_stats or link_stats:
         trace += b" STRATOS_FEX_CACHE_STATS=1"
+    if link_stats:
+        trace += b" STRATOS_FEX_LINK_STATS=1"
     if four_images:
         trace += b" " + SWAPCHAIN_IMAGES + b"=4"
     if profiled:
@@ -202,11 +204,13 @@ def alternate(name, *, diagnostic=False, pace=False):
     return data, "|".join(sorted(accepted))
 
 
-def fex_mode(lifetime, helper_mib, cache_stats=False):
-    if cache_stats:
+def fex_mode(lifetime, helper_mib, cache_stats=False, link_stats=False):
+    if cache_stats and link_stats:
+        raise ValueError("Select one FEX diagnostic build")
+    if cache_stats or link_stats:
         if lifetime or helper_mib is not None:
             raise ValueError("Select only the FEX cache statistics build")
-        return "cache-stats"
+        return "link-stats" if link_stats else "cache-stats"
     if helper_mib is None:
         return "lifetime" if lifetime else "view"
     if lifetime or type(helper_mib) is not int or helper_mib not in (32, 64):
@@ -215,8 +219,8 @@ def fex_mode(lifetime, helper_mib, cache_stats=False):
 
 
 def install(*, wsi=False, pace=False, control=False, fex_lifetime=False, helper_mib=None,
-            cache_stats=False):
-    check_build(fex_mode(fex_lifetime, helper_mib, cache_stats))
+            cache_stats=False, link_stats=False):
+    check_build(fex_mode(fex_lifetime, helper_mib, cache_stats, link_stats))
     desktop = shortcut(private("cat " + DESKTOP + "StratosView.desktop"))
     original = private(f'test ! -L "{CFG}"; cat "{CFG}"')
     new = profile(original)
@@ -332,7 +336,7 @@ def check_container_overrides(*, profiled=False):
         raise ValueError("Expected the isolated container environment")
     fields = config["envVars"].encode().split()
     keys = environment_keys(fields)
-    if b"STRATOS_FEX_CACHE_STATS" in keys or any(key.startswith(b"VKD3D_WINDOW_") for key in keys):
+    if keys.intersection({b"STRATOS_FEX_CACHE_STATS", b"STRATOS_FEX_LINK_STATS"}) or any(key.startswith(b"VKD3D_WINDOW_") for key in keys):
         raise ValueError("Existing container diagnostic override")
     if profiled:
         check_turnip_options(fields)
@@ -344,9 +348,9 @@ def check_container_overrides(*, profiled=False):
 def archive_cache_stats():
     """Only move a recognized 4 KiB v1 stats page while the prefix is idle."""
     if __package__:
-        from .window_cache_stats import decode
+        from .window_cache_stats import decode_page
     else:
-        from window_cache_stats import decode
+        from window_cache_stats import decode_page
     path = BASE + "/window-cache-stats-v1.bin"
     data = private(f"""
 test ! -L {path} || exit 1
@@ -357,7 +361,7 @@ fi
 """)
     if not data:
         return
-    decode(data)
+    decode_page(data)
     private(f"""
 test -d {SAVE} && test ! -L {SAVE} && test ! -L {path} || exit 1
 test "$(sha256sum {path} | cut -d' ' -f1)" = {sha(data)}
@@ -368,17 +372,17 @@ mv {path} "$dest/"
 
 def launch(*, wsi=False, pace=False, control=False, sync_normal=False, conversion_trace=False,
            conversion_meta=False, memory_trace=False, gpu_color=False, fex_lifetime=False, steam_tray=False,
-           helper_mib=None, four_images=False, blit_timing=False, profiled=False, cache_stats=False):
+           helper_mib=None, four_images=False, blit_timing=False, profiled=False, cache_stats=False, link_stats=False):
     if __package__:
         from .window_hwvideo import prepare
     else:
         from window_hwvideo import prepare
-    check_build(fex_mode(fex_lifetime, helper_mib, cache_stats))
+    check_build(fex_mode(fex_lifetime, helper_mib, cache_stats, link_stats))
     base = private(f"cat {ENTRY}")
     original = private("cat " + DESKTOP + "StratosView.desktop")
     if base != shortcut(original):
         raise ValueError("Benchmark shortcut changed")
-    if four_images or blit_timing or profiled or cache_stats:
+    if four_images or blit_timing or profiled or cache_stats or link_stats:
         check_container_overrides(profiled=profiled)
     raw = private(f'cat "{CFG}"')
     if profile(raw) != raw:
@@ -389,10 +393,10 @@ def launch(*, wsi=False, pace=False, control=False, sync_normal=False, conversio
         private(LOCAL_PREFIX + f'test ! -L {target}; test "$(sha256sum {target} | cut -d" " -f1)" = {expected}')
     # Measurement flags live only in this launch's private hardware profile.
     instance = shortcut(original, wsi=wsi, pace=pace, memory_trace=memory_trace, four_images=four_images,
-                        blit_timing=blit_timing, profiled=profiled, cache_stats=cache_stats)
+                        blit_timing=blit_timing, profiled=profiled, cache_stats=cache_stats, link_stats=link_stats)
     if helper_mib is not None:
         instance = helper_profile(instance, helper_mib)
-    if cache_stats:
+    if cache_stats or link_stats:
         archive_cache_stats()
     if steam_tray:
         instance = tray_launcher(instance)
@@ -457,6 +461,8 @@ if __name__ == "__main__":
                              help="require the helper FEX build and set the WebHelper JIT size target")
     fex_options.add_argument("--fex-lifetime", action="store_true",
                              help="require the separately installed FEX pool lifetime candidate instead of view")
+    fex_options.add_argument("--link-stats", action="store_true",
+                             help="require the FEX link stats build and record aggregate PMR usage")
     fex_options.add_argument("--cache-stats", action="store_true",
                              help="require the FEX cache stats build and collect aggregate game counters")
     timing.add_argument("--control", action="store_true", help="use the same WSI build without queue timing")
@@ -489,7 +495,7 @@ if __name__ == "__main__":
     if args.action != "launch" and any((args.sync_normal, args.conversion_trace, args.conversion_meta,
                                         args.memory_trace, args.gpu_color, args.steam_tray)):
         parser.error("sync, conversion, tray and memory options only apply to launch")
-    if (any((args.wsi, args.control, args.pace, args.fex_lifetime, args.helper_mib, args.cache_stats))
+    if (any((args.wsi, args.control, args.pace, args.fex_lifetime, args.helper_mib, args.cache_stats, args.link_stats))
             and args.action not in ("install", "launch")):
         parser.error("DLL options only apply to install and launch")
     try:
@@ -498,10 +504,12 @@ if __name__ == "__main__":
                    conversion_trace=args.conversion_trace, conversion_meta=args.conversion_meta,
                    memory_trace=args.memory_trace, gpu_color=args.gpu_color, fex_lifetime=args.fex_lifetime,
                    steam_tray=args.steam_tray, helper_mib=args.helper_mib, four_images=args.four_images,
-                   blit_timing=args.blit_timing, profiled=args.turnip_profiled, cache_stats=args.cache_stats)
+                   blit_timing=args.blit_timing, profiled=args.turnip_profiled, cache_stats=args.cache_stats,
+                   link_stats=args.link_stats)
         elif args.action == "install":
             install(wsi=args.wsi, pace=args.pace, control=args.control,
-                    fex_lifetime=args.fex_lifetime, helper_mib=args.helper_mib, cache_stats=args.cache_stats)
+                    fex_lifetime=args.fex_lifetime, helper_mib=args.helper_mib, cache_stats=args.cache_stats,
+                    link_stats=args.link_stats)
         else:
             actions[args.action]()
     except (OSError, subprocess.CalledProcessError, ValueError) as exc:

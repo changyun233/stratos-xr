@@ -239,6 +239,32 @@ class Window1080InstallTest(unittest.TestCase):
     def assert_dlls(self, expected):
         self.assertEqual({name: path.read_bytes() for name, path in self.targets.items()}, expected)
 
+    def test_link_stats_scoped_to_trial_and_existing_v1_archived(self):
+        window.install(link_stats=True)
+        self.check_build.assert_called_with("link-stats")
+        stats = self.root / window.BASE / "window-cache-stats-v1.bin"
+        page = struct.pack("<8sIIQ", b"FXCACHE1", 1, 44, 19).ljust(4096, b"\0")
+        page = bytearray(page)
+        struct.pack_into("<8sII", page, 2048, b"FXLINKS1", 1, 10)
+        stats.write_bytes(page)
+        container = self.root / window.HOME / ".container"
+        container.write_bytes(b'{"id":4,"envVars":""}')
+        with patch("scripts.window_hwvideo.prepare", return_value=("temp", "probe")) as prepare, \
+                patch.object(window, "start_shortcut"):
+            window.launch(link_stats=True)
+            self.check_build.assert_called_with("link-stats")
+            self.assertEqual(prepare.call_args.args[0], NATIVE_DESKTOP.replace(
+                b"PRESENT=1\n", b"PRESENT=1 STRATOS_FEX_CACHE_STATS=1 STRATOS_FEX_LINK_STATS=1\n"))
+            archived, = self.save.glob("cache-stats.*/window-cache-stats-v1.bin")
+            self.assertEqual(archived.read_bytes(), page)
+            self.assertEqual(self.entry.read_bytes(), NATIVE_DESKTOP)
+            container.write_bytes(b'{"id":4,"envVars":"stratos_fex_link_stats=1"}')
+            with self.assertRaises(ValueError):
+                window.launch(link_stats=True)
+        for options in (dict(fex_lifetime=True), dict(helper_mib=32), dict(cache_stats=True)):
+            with self.assertRaises(ValueError):
+                window.install(link_stats=True, **options)
+
     def test_cache_stats_scoped_to_trial_and_existing_v1_archived(self):
         window.install(cache_stats=True)
         self.check_build.assert_called_with("cache-stats")
