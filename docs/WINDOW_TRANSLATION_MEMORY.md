@@ -57,3 +57,14 @@ python3 -B scripts/window_cache_stats.py --delta "$before" "$after"
 ```
 
 `HitInstalled` 统计已经成功安装的缓存块，`JitCompleted` 统计最终完成的编译。`PostIRRace` 表示生成 IR 后复查时另一线程已经编译完成。单次请求可以检查多个候选，写线程可以在取样后才完成。不要把候选拒绝次数等同于未命中的请求数。结束后正常关闭客户端和 Wine，在空闲容器执行 `python3 -B scripts/window_fex.py install-lifetime` 复原，再使用原来带 `--fex-lifetime` 的启动命令。
+
+## 寄存器分配的离线对照
+
+[可选的存储补丁](../patches/fex/ra-seen-storage.patch)只用于独立构建，没有纳入默认转译库。SSA 槽不超过 2048 个，并且每条已解码指令平均不超过 32 个槽时，用 2048 字节的固定数组记录逆向扫描是否已见操作数。其他输入保留位图。平均槽数只用作粗略的密度指标。
+
+```sh
+bash tests/test-fex-ra-seen.sh
+SANITIZE=1 bash tests/test-fex-ra-seen.sh
+```
+
+测试需先准备 lifetime-current 对应 FEX 源码及编译数据库。两个构建各自通过 132 组真实 FEX IR 夹具。比较包括寄存器分配、最后使用标志和溢出计数。地址和未定义行为检查通过，进程跟踪受限时未运行 LeakSanitizer。七轮同核交替的宿主合成对照中，密集样本的完整分配步骤 CPU 时间中位变化约 −2.2% 到 −5.4%，仍走位图的部分对照也降低约 3%。暂时无法分离字节表贡献。ARM64EC 目标文件代码段增加 648 字节，每个实例增加 2 KiB。没有据此推算游戏载入速度。

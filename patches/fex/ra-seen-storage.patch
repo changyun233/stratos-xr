@@ -1,0 +1,78 @@
+diff --git a/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp b/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
+--- a/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
+@@ -16,6 +16,8 @@
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/Profiler.h>
+ #include <FEXCore/fextl/vector.h>
++#include <algorithm>
++#include <array>
+ #include <bit>
+ #include <cstdint>
+
+@@ -84,8 +86,9 @@
+   // Next-use distance relative to the block end of each source, last first.
+   fextl::vector<uint32_t> SourcesNextUses;
+
+-  // Sources that have been seen
+-  fextl::vector<bool> Seen;
++  // Sources seen in the backwards walk. Keep the byte table bounded.
++  std::array<uint8_t, 2048> SeenBytes;
++  fextl::vector<bool> SeenBits;
+
+   // SourcesNextUses is read backwards, this tracks the index
+   int64_t SourceIndex {};
+@@ -579,9 +582,20 @@
+   auto IR_ = IREmit->ViewIR();
+   IR = &IR_;
+
+-  PreferredReg.resize(IR->GetSSACount(), PhysicalRegister::Invalid());
+-  SSAToReg.resize(IR->GetSSACount(), PhysicalRegister::Invalid());
+-  Seen.resize(IR->GetSSACount(), false);
++  const auto SSACount = IR->GetSSACount();
++  PreferredReg.resize(SSACount, PhysicalRegister::Invalid());
++  SSAToReg.resize(SSACount, PhysicalRegister::Invalid());
++
++  // The header's NumHostInstructions counts decoded guest instructions.
++  // Use it as a cheap upper bound on slot inflation without walking the IR
++  // again. Missing counts and large or highly expanded lists use the bitset.
++  const uint64_t GuestInstructions = IR->GetHeader()->NumHostInstructions;
++  const bool UseByteSeen = SSACount <= SeenBytes.size() && SSACount <= GuestInstructions * 32;
++  if (UseByteSeen) {
++    std::fill_n(SeenBytes.begin(), SSACount, uint8_t {});
++  } else {
++    SeenBits.resize(SSACount, false);
++  }
+
+   for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
+     // Spilling is local, so reset this per-block
+@@ -595,7 +609,7 @@
+     auto BlockIROp = BlockHeader->CW<IR::IROp_CodeBlock>();
+
+     // Backwards pass: analyze kill bits and SRA affinities
+-    {
++    const auto AnalyzeBlock = [&](auto& Seen) {
+       // Reverse iteration is not yet working with the iterators
+       // We grab these nodes this way so we can iterate easily
+       auto CodeBegin = IR->at(BlockIROp->Begin);
+@@ -651,6 +665,11 @@
+         }
+         --CodeLast;
+       }
++    };
++    if (UseByteSeen) {
++      AnalyzeBlock(SeenBytes);
++    } else {
++      AnalyzeBlock(SeenBits);
+     }
+
+     // NextUses currently contains first use distances, the exact initialization
+@@ -784,7 +803,7 @@
+   SSAToReg.clear();
+   SpillSlots.clear();
+   NextUses.clear();
+-  Seen.clear();
++  SeenBits.clear();
+
+   IR->GetHeader()->PostRA = true;
+ }
