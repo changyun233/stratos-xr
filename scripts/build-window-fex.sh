@@ -4,17 +4,23 @@ set -euo pipefail
 cd "$(dirname "$0")/../build/fibers"
 src=$(readlink -f current/fex-src)
 flags=()
+prefix=window
 case ${1:-reuse} in
-    reuse) patch=window-debug-buffer.patch; link=window-current ;;
-    view) patch=arm64ec-foz-view.patch; link=view-current ;;
+    reuse) patches=(window-debug-buffer.patch); link=window-current ;;
+    view) patches=(arm64ec-foz-view.patch); link=view-current ;;
     view-tuned)
-        patch=arm64ec-foz-view.patch; link=view-tuned-current
+        patches=(arm64ec-foz-view.patch); link=view-tuned-current
         # Schedule the emulator for Oryon. Do not change the target ISA.
         flags=(-DCMAKE_C_FLAGS=-mtune=oryon-1 -DCMAKE_CXX_FLAGS=-mtune=oryon-1)
         ;;
-    *) echo 'Usage: scripts/build-window-fex.sh [reuse|view|view-tuned]' >&2; exit 2 ;;
+    lifetime)
+        patches=(arm64ec-foz-view.patch block-links-lifetime.patch)
+        prefix=lifetime
+        link=
+        ;;
+    *) echo 'Usage: scripts/build-window-fex.sh [reuse|view|view-tuned|lifetime]' >&2; exit 2 ;;
 esac
-patch=$PWD/../../patches/fex/$patch
+patch_dir=$PWD/../../patches/fex
 if [[ ! -f "$src/Source/Windows/ARM64EC/Module.cpp" ]] ||
    [[ $(git -C "$src" rev-parse HEAD) != 14c92681f4d62cf84d901460e0358de09c8847a7 ]] ||
    ! grep -q 'BOOL CurrentX64DebugContext' "$src/Source/Windows/ARM64EC/Module.cpp"; then
@@ -22,9 +28,11 @@ if [[ ! -f "$src/Source/Windows/ARM64EC/Module.cpp" ]] ||
     exit 1
 fi
 export PATH="$PWD/toolchain/bin:$PATH"
-out=$(mktemp -d "$PWD/window-XXXXXXXX")
+out=$(mktemp -d "$PWD/$prefix-XXXXXXXX")
 cp -a "$src" "$out/fex-src"
-git -C "$out/fex-src" apply "$patch"
+for patch in "${patches[@]}"; do
+    git -C "$out/fex-src" apply "$patch_dir/$patch"
+done
 cd "$out"
 cmake -G Ninja -S fex-src -B fexbuild -DCMAKE_TOOLCHAIN_FILE="$out/fex-src/Data/CMake/toolchain_mingw.cmake" \
     -DMINGW_TRIPLE=arm64ec-w64-mingw32 -DCMAKE_BUILD_TYPE=Release -DENABLE_LTO=False -DBUILD_TESTING=OFF \
@@ -34,4 +42,8 @@ if [[ $link == view-tuned-current ]]; then
     grep -q -- '-mtune=oryon-1' fexbuild/build.ninja
 fi
 printf 'Wine builtin DLL\0' | cmp -n 17 -i 0:64 - fexbuild/Bin/libarm64ecfex.dll
-ln -sfnT "${out##*/}" "../$link"
+if [[ -n $link ]]; then
+    ln -sfnT "${out##*/}" "../$link"
+else
+    printf '%s\n' "$out/fexbuild/Bin/libarm64ecfex.dll"
+fi
