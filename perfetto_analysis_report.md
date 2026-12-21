@@ -877,3 +877,50 @@ python3 -B scripts/window_startup.py build/pages/hw16.log
 python3 -B scripts/window_budget.py build/full/hw16-{budget,pressure}.log \
     --boot-record build/full/hw16.json --expect-truncation 120994 479
 ```
+
+### hw17 仅调整 Steam 网页辅助进程的 FEX 代码缓冲目标
+
+按[辅助进程对照步骤](docs/WINDOW_TRANSLATION_MEMORY.md#webhelper-单代代码缓冲对照)启用 32 MiB 目标，撤回四图试验。硬解、颜色转换、常规三图、即时呈现、节流、计时和托盘入口沿用 hw140 条件。程序 PID 6310，Wine PID 1764。确认容器内 DLL 匹配候选，六个辅助进程均继承本轮配置路径。05:22:27 截图为 2% 注册资源包，随后的硬件注册表审计通过，已有 c2.qti.avc.decoder 输出 730 帧。
+
+各轮每次覆盖 6 个辅助进程，下表均为 MiB。hw16 是四图对照，hw17 为三图。并非同轮复现，采样年龄接近，挂载进度不同。
+
+| 进程年龄约 | hw16 PSS | hw16 SwapPss | hw17 PSS | hw17 SwapPss | 两项合计变化 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 20 秒 | 2703.32 | 0 | 2830.88 | 0 | +127.56 |
+| 180 秒 | 415.22 | 1889.23 | 285.03 | 2192.66 | +173.23 |
+| 350 秒 | 387.15 | 1925.91 | 416.79 | 2041.40 | +145.14 |
+
+约 180 秒时，16、32、64、128 MiB 减一页的匿名可执行形状计数从 6/3/3/1 变为 6/8/2/1。不能把这些区间全部归为 FEX。按形状、PSS 和 SwapPss 均未发现降低总占用的证据。PSS 与 SwapPss 之和不能作为物理内存占用。
+
+第三组 7.5880 秒，第四组 233.9661 秒。首次看到第三和第四组完成的采样时刻为年龄 106 与 337 秒，两次间隔中主线程执行 157.548 秒，就绪等待 43.564 秒。BOOTTIME 29040.29 到 29047.07 之间系统压力采样中断，重新核实进程后继续，没有补值。第五分钟后期可用内存回升，不能归因于本次参数。05:28:11 及 05:28:33 的系统前台恢复均发生在正式场景采样以前。
+
+05:28:38 确认 Start，05:28:58 点击。紧随其后的取样仍可看到 Start。05:29:11 地球和主菜单已显示，窗口 35 毫秒响应。以设备时钟括住的总启动用时为 489.030–502.340 秒，含操作等待。第四组完成至菜单确认期间，系统换入约 73 万页、换出约 178 万页，最低可用内存样本 549.7 MiB。主机菜单时间仍未核实。
+
+通过同一链正式核验，未改画质。主菜单的 1265 个帧间隔平均 10.529 FPS，最慢 317 个共 31.787439 秒，为 9.972 FPS。赛斯纳 172 Skyhawk G1000 Cargo 实时全球地图的 1342 个间隔平均 11.176 FPS，最慢 336 个共 33.7390365 秒，为 9.959 FPS。两段都没有合格的单个间隔。窗口探针正常退出，两个场景各有 120/120 个有效前台、有焦点且未最小化的一秒区间。约在第 22、37 秒后转为稳定 10 FPS。下表为完整 WSI 桶，各列间的等待可重叠。
+
+| 场景与输入年龄 | 应用请求/秒 | Present 平均毫秒 | 队列提前获取图像毫秒/请求 | 等待线程 blit 毫秒/请求 |
+| --- | ---: | ---: | ---: | ---: |
+| 菜单 <60s | 12.908 | 49.349 | 48.695 | 77.457 |
+| 菜单 ≥60s | 10.000 | 0.670 | 0.028 | 0.216 |
+| 地图 <60s | 13.776 | 44.548 | 43.891 | 72.577 |
+| 地图 ≥60s | 10.000 | 0.750 | 0.026 | 2.346 |
+
+两段正式验收结束后，在静置地图及正常悬停返回按钮后收集独立轨迹。活动片段 4.640 秒，64 个呈现间隔，13.825 FPS，应用 UID GPU 活跃时间占 69.3%，折合 50.26 毫秒/间隔。系统 UID 另有 22.3%。主线程实际运行占比 25.6%。静置时接受三个不连续的片段，分别为 28、9、9 个间隔，应用 UID GPU 时间为 50.68、51.26、52.26 毫秒/间隔。两份轨迹各排除一个不完整的窗口。只能归属于同 UID，不能直接分离绘制和最终复制。
+
+```sh
+python3 -B scripts/boot_compare.py build/full/host2.json build/full/hw17-complete.json
+python3 -B scripts/window_budget.py build/full/hw17-{budget,pressure}.log \
+    --boot-record build/full/hw17.json --expect-truncation 70543 479
+menu=build/benchmarks/main-menu-29347320372300
+map=build/benchmarks/free-flight-map-29519481622000
+python3 -B scripts/window_fps.py suite --main-menu "$menu"/{*.csv,scene.json} \
+    --free-flight-map "$map"/{*.csv,scene.json} \
+    --expected-graphics-sha256 "$(cat build/benchmarks/graphics-baseline.txt)"
+python3 -B scripts/window_wsi_segments.py build/full/hw17-wsi.csv --idle build/full/hw17-idle.csv \
+    --age-ms 60000 --scene-json "$menu/scene.json" --scene-json "$map/scene.json"
+trace_processor query --format csv build/window/hw17-map-active.pftrace -f tools/xr/pressure.sql
+python3 -B scripts/window_trace.py --pid 6310 --render-tid 8411 --uid 10179 --other-uid 1000 \
+    --refresh-hz 60 build/full/hw17map-extended.csv build/window/hw17-map-{idle,active}.pftrace
+```
+
+05:36:44 Steam 报告游戏正常退出，05:36:47 云同步完成。主机进程轮询在菜单阶段中断，未把中断当成游戏退出。下一轮移除 helper 目标。
