@@ -1,0 +1,291 @@
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -194,6 +194,8 @@
+         <activity android:exported="false" android:screenOrientation="landscape" android:name="com.winlator.cmod.store.AmazonMainActivity" android:theme="@style/AppThemeFullscreen.Dark"/>
+         <activity android:exported="false" android:screenOrientation="landscape" android:name="com.winlator.cmod.store.AmazonLoginActivity" android:theme="@style/AppThemeFullscreen.Dark"/>
+         <activity android:exported="false" android:screenOrientation="landscape" android:name="com.winlator.cmod.store.AmazonGamesActivity" android:theme="@style/AppThemeFullscreen.Dark"/>
++        <activity android:name="com.winlator.cmod.StratosSteamActivity" android:exported="false"
++            android:screenOrientation="landscape" android:theme="@style/AppThemeFullscreen.Dark"/>
+         <activity android:exported="false" android:screenOrientation="landscape" android:name="com.winlator.cmod.store.SteamMainActivity" android:theme="@style/AppThemeFullscreen.Dark"/>
+         <activity android:exported="false" android:screenOrientation="landscape" android:name="com.winlator.cmod.store.SteamLoginActivity" android:theme="@style/AppThemeFullscreen.Dark"/>
+         <activity android:exported="false" android:screenOrientation="landscape" android:name="com.winlator.cmod.store.GogGameDetailActivity" android:theme="@style/AppThemeFullscreen.Dark"/>
+--- a/app/src/main/java/com/winlator/xr/utils/XrDevice.java
++++ b/app/src/main/java/com/winlator/xr/utils/XrDevice.java
+@@ -27,7 +27,7 @@
+ public class XrDevice {
+ 
+     public enum HmdModel {
+-        PICO_NEO_3_LINK, PICO_4, PICO_4_ULTRA, PICO_UNKNOWN,
++        PICO_NEO_3_LINK, PICO_4, PICO_4_ULTRA, PICO_SPACE_PRO, PICO_UNKNOWN,
+         PLAY_FOR_DREAM_UNKNOWN,
+         QUEST_1, QUEST_2, QUEST_3, QUEST_PRO, QUEST_UNKNOWN,
+         UNKNOWN_DEVICE
+@@ -60,6 +60,7 @@
+             case PICO_NEO_3_LINK -> "Pico Neo 3";
+             case PICO_4 -> "PICO 4";
+             case PICO_4_ULTRA -> "PICO 4 Ultra";
++            case PICO_SPACE_PRO -> "PICO Space Pro";
+             case QUEST_1 -> "Quest 1";
+             case QUEST_2 -> "Quest 2";
+             case QUEST_3 -> "Quest 3";
+@@ -99,6 +100,7 @@
+ 
+     private static XrDevice.HmdModel getPicoDevice() {
+         return switch (Build.PRODUCT) {
++            case "swan", "B3110" -> HmdModel.PICO_SPACE_PRO;
+             case "Pico Neo 3", "Pico_Neo_3", "A7P10", "A7H10" -> HmdModel.PICO_NEO_3_LINK;
+             case "Pico 4", "Pico_4", "PICO 4", "PICO_4", "Pico A8110", "PICO A8110", "Pico_A8110", "PICOA8110", "A8110", "pheonix" -> HmdModel.PICO_4;
+             case "PICO 4 Ultra", "Pico_A9210", "A9210", "sparrow" -> XrDevice.HmdModel.PICO_4_ULTRA;
+--- a/app/src/main/java/com/winlator/cmod/MainActivity.java
++++ b/app/src/main/java/com/winlator/cmod/MainActivity.java
+@@ -63,6 +63,7 @@
+ import com.winlator.cmod.container.ShortcutProfile;
+ import com.winlator.cmod.core.WineInfo;
+ import com.winlator.cmod.container.Container;
++import com.winlator.xr.utils.XrDevice;
+ import com.winlator.cmod.container.ContainerManager;
+ import com.winlator.cmod.inputcontrols.ControllerManager;
+ import com.winlator.cmod.saves.Save;
+@@ -182,6 +183,14 @@
+         containerManager = new ContainerManager(this);
+ 
+         Intent intent = getIntent();
++        if (XrDevice.getDevice() == XrDevice.HmdModel.PICO_SPACE_PRO
++                && intent.getBooleanExtra("stratosSteam", false)) {
++            intent.removeExtra("stratosSteam");
++            startActivity(new Intent(this, StratosSteamActivity.class)
++                    .putExtra("container_id", intent.getIntExtra("container_id", -1)));
++            finish();
++            return;
++        }
+         editInputControls = intent.getBooleanExtra("edit_input_controls", false);
+         if (editInputControls) {
+             selectedProfileId = intent.getIntExtra("selected_profile_id", 0);
+@@ -193,8 +202,9 @@
+             onNavigationItemSelected(navigationView.getMenu().findItem(menuItemId));
+             navigationView.setCheckedItem(menuItemId);
+ 
+-            // onCreate(), replace the two blocks with this single block
+-            boolean waitingForPerms = requestAppPermissions();
++            // The StratosXR bootstrap uses only app-private storage.
++            boolean waitingForPerms = XrDevice.getDevice() != XrDevice.HmdModel.PICO_SPACE_PRO
++                    && requestAppPermissions();
+             if (!waitingForPerms) {
+                 ImageFsInstaller.installIfNeeded(this, () ->
+                         checkForAndInstallAssetContents(this::onStorageAndAssetsReady));
+@@ -603,7 +613,7 @@
+ 
+     private void showStoragePromptOrCheckUpdates() {
+         if (isFinishing() || isDestroyed()) return;
+-        if (!allAccessFilesDialogDismissed
++        if (XrDevice.getDevice() != XrDevice.HmdModel.PICO_SPACE_PRO && !allAccessFilesDialogDismissed
+                 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                 && !Environment.isExternalStorageManager()) {
+             // The update check waits until this dialog (and the system page it opens) is dealt with
+@@ -859,6 +869,15 @@
+                 data.put("graphicsDriverConfig", Container.defaultGraphicsDriverConfig(DefaultVersion.PROTON11_WRAPPER));
+                 data.put("fexcoreVersion", DefaultVersion.PROTON11_FEXCORE);
+                 data.put("envVars", DefaultVersion.PROTON11_ENV_VARS);
++                if (XrDevice.getDevice() == XrDevice.HmdModel.PICO_SPACE_PRO) {
++                    data.put("graphicsDriverConfig", Container.defaultGraphicsDriverConfig("adrenotools-Turnip_Gen8_V37"));
++                    data.put("dxwrapper", "vkd3d");
++                    data.put("dxwrapperConfig", Container.defaultDXWrapperConfig(
++                            "2.7.1-1-gplasync-arm64ec-0", "arm64ec-3.0.1-0"));
++                    data.put("mapMergeShim", true);
++                    data.put("envVars", DefaultVersion.PROTON11_ENV_VARS
++                            + " DXVK_CONFIG=dxgi.maxDeviceMemory=4096;dxgi.maxSharedMemory=5120");
++                }
+             }
+ 
+             containerManager.createContainerAsync(data, contentsManager, (container) -> {
+--- a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
++++ b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+@@ -143,6 +143,7 @@
+ import com.winlator.xr.utils.GoldbergEmu;
+ import com.winlator.xr.utils.ModdingUtils;
+ import com.winlator.xr.utils.PcvrRuntime;
++import com.winlator.xr.utils.XrDevice;
+ 
+ import org.json.JSONArray;
+ import org.json.JSONException;
+@@ -197,6 +198,7 @@
+     private OnExtractFileListener onExtractFileListener;
+     private WinHandler winHandler;
+     private WineRequestHandler wineRequestHandler;
++    private StratosBrowser stratosBrowser;
+     private float globalCursorSpeed = 1.0f;
+     private MagnifierView magnifierView;
+     private DebugDialog debugDialog;
+@@ -533,7 +535,9 @@
+         ImageFsInstaller.repairEmptyLibLinks(imageFs.getLibDir());
+ 
+         ProcessHelper.removeAllDebugCallbacks();
+-        if (shortcut != null && LaunchReport.isEnabled(this)) ProcessHelper.addDebugCallback(LaunchReport.start(this, shortcut));
++        if (shortcut != null && (LaunchReport.isEnabled(this) || shortcut.getExtra("stratosDiagnostics").equals("1"))) {
++            ProcessHelper.addDebugCallback(LaunchReport.start(this, shortcut));
++        }
+         if (enableLogs) {
+             LogView.setFilename(getExecutable());
+             ProcessHelper.addDebugCallback(debugDialog = new DebugDialog(this));
+@@ -1016,6 +1020,7 @@
+ 
+     @Override
+     protected void onDestroy() {
++        if (stratosBrowser != null) stratosBrowser.close();
+         super.onDestroy();
+     }
+ 
+@@ -1042,6 +1047,7 @@
+             if (environment != null) environment.stopEnvironmentComponents();
+             if (midiHandler != null) midiHandler.stop();
+             if (winHandler != null) winHandler.stop();
++            if (stratosBrowser != null) stratosBrowser.close();
+             if (wineRequestHandler != null) wineRequestHandler.stop();
+             ProcessHelper.terminateAllWineProcesses();
+ 
+@@ -1738,6 +1744,16 @@
+ 
+             // Merge in shortcut environment variables if present
+             if (shortcut != null) envVars.putAll(shortcut.getExtra("envVars"));
++            if ("2537590".equals(envVars.get("MADEIRA_STEAM_HOST_APPID"))) {
++                if (shortcut != null && shortcut.file.equals(new File(container.getDesktopDirXuser(), "StratosSteam.desktop"))) {
++                    wineRequestHandler = null;
++                    stratosBrowser = StratosBrowser.start(this);
++                    if (stratosBrowser != null) envVars.put("WINE_OPEN_WITH_ANDROID_BROWSER", "1");
++                }
++                // EnvVars.putAll splits on spaces. Supply the full install path directly.
++                envVars.put("MADEIRA_STEAM_HOST_EXPECTED_INSTALL",
++                        "C:\\Program Files (x86)\\Steam\\steamapps\\common\\MSFS2024");
++            }
+ 
+             // ReShade for OpenGL sits beside the game as opengl32.dll and has to be loaded ahead of Wine's own
+             if (shortcut != null && shortcut.getExtra("useReshade", "0").equals("4")) {
+@@ -2557,8 +2573,12 @@
+ 
+         if (dxwrapper.contains("vkd3d")) {
+             ContentProfile profile = contentsManager.getProfileByEntryName(dxwrapper);
+-            Log.d(TAG, "Extracting DXVK 2.4.1");
+-            TarCompressorUtils.extract(TarCompressorUtils.Type.ZSTD, this, "dxwrapper/dxvk-2.4.1" + ".tzst", windowsDir, onExtractFileListener);
++            // VKD3D provides D3D12, but the adapter and budgets come from DXVK's DXGI.
++            String dxgiVersion = XrDevice.getDevice() == XrDevice.HmdModel.PICO_SPACE_PRO
++                    && wineInfo.isArm64EC() && dxwrapper.equals("vkd3d-arm64ec-3.0.1-0")
++                    ? "2.7.1-1-gplasync-arm64ec-0" : "2.4.1";
++            Log.d(TAG, "Extracting DXVK " + dxgiVersion);
++            TarCompressorUtils.extract(TarCompressorUtils.Type.ZSTD, this, "dxwrapper/dxvk-" + dxgiVersion + ".tzst", windowsDir, onExtractFileListener);
+             if (profile != null) {
+                 Log.d(TAG, "Applying user-defined VKD3D content profile: " + dxwrapper);
+                 contentsManager.applyContent(profile);
+--- a/app/src/main/cpp/xr/engine.c
++++ b/app/src/main/cpp/xr/engine.c
+@@ -38,10 +38,10 @@
+ void XrEngineInit(struct XrEngine* engine, void* system, const char* name, int version) {
+     if (engine->Initialized)
+         return;
+-    memset(engine, 0, sizeof(engine));
+-
+-#ifdef ANDROID
+-    PFN_xrInitializeLoaderKHR xrInitializeLoaderKHR;
++    // XrActivity_init has zeroed the engine and selected the platform flags.
++
++#ifdef ANDROID
++    PFN_xrInitializeLoaderKHR xrInitializeLoaderKHR = NULL;
+     xrGetInstanceProcAddr(XR_NULL_HANDLE, "xrInitializeLoaderKHR",
+                           (PFN_xrVoidFunction *) &xrInitializeLoaderKHR);
+     if (xrInitializeLoaderKHR != NULL) {
+@@ -66,19 +66,14 @@
+     if (engine->PlatformFlag[PLATFORM_EXTENSION_INSTANCE]) {
+         extensions[count++] = XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME;
+     }
+-    if (engine->PlatformFlag[PLATFORM_EXTENSION_PASSTHROUGH]) {
+-        extensions[count++] = XR_FB_PASSTHROUGH_EXTENSION_NAME;
+-    }
+-    if (engine->PlatformFlag[PLATFORM_EXTENSION_PERFORMANCE]) {
+-        extensions[count++] = XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME;
+-        extensions[count++] = XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME;
+-    }
+-    if (engine->PlatformFlag[PLATFORM_EXTENSION_REFRESHRATE]) {
+-        extensions[count++] = XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME;
+-    }
+-    if (engine->PlatformFlag[PLATFORM_CONTROLLER_PICO]) {
+-        extensions[count++] = XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME;
+-    }
++    // Optional functions must remain disabled if enumeration fails.
++    bool* flags = engine->PlatformFlag;
++    bool passthrough = flags[PLATFORM_EXTENSION_PASSTHROUGH];
++    bool performance = flags[PLATFORM_EXTENSION_PERFORMANCE];
++    bool refresh = flags[PLATFORM_EXTENSION_REFRESHRATE];
++    flags[PLATFORM_EXTENSION_PASSTHROUGH] = false;
++    flags[PLATFORM_EXTENSION_PERFORMANCE] = false;
++    flags[PLATFORM_EXTENSION_REFRESHRATE] = false;
+ #endif
+ 
+     // Enable optional extensions the runtime advertises: compositor layer settings
+@@ -91,6 +86,28 @@
+                 available[i].type = XR_TYPE_EXTENSION_PROPERTIES;
+             }
+             if (xrEnumerateInstanceExtensionProperties(NULL, available_count, &available_count, available) == XR_SUCCESS) {
++#ifdef ANDROID
++                if (flags[PLATFORM_CONTROLLER_PICO] && XrEngineHasExtension(available, available_count, XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME))
++                    extensions[count++] = XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME;
++                if (passthrough && XrEngineHasExtension(available, available_count, XR_FB_PASSTHROUGH_EXTENSION_NAME)) {
++                    flags[PLATFORM_EXTENSION_PASSTHROUGH] = true;
++                    extensions[count++] = XR_FB_PASSTHROUGH_EXTENSION_NAME;
++                }
++                if (performance && XrEngineHasExtension(available, available_count, XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME)
++                        && XrEngineHasExtension(available, available_count, XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME)) {
++                    flags[PLATFORM_EXTENSION_PERFORMANCE] = true;
++                    extensions[count++] = XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME;
++                    extensions[count++] = XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME;
++                }
++                if (refresh && XrEngineHasExtension(available, available_count, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME)) {
++                    flags[PLATFORM_EXTENSION_REFRESHRATE] = true;
++                    extensions[count++] = XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME;
++                }
++                __android_log_print(ANDROID_LOG_INFO, "StratosXR", "advertised gaze=%d depth=%d quad=%d",
++                      XrEngineHasExtension(available, available_count, XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME),
++                      XrEngineHasExtension(available, available_count, XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME),
++                      XrEngineHasExtension(available, available_count, XR_VARJO_QUAD_VIEWS_EXTENSION_NAME));
++#endif
+                 if (XrEngineHasExtension(available, available_count, XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME)) {
+                     engine->PlatformFlag[PLATFORM_EXTENSION_LAYER_SETTINGS] = true;
+                     extensions[count++] = XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME;
+@@ -151,14 +168,10 @@
+         exit(1);
+     }
+ 
+-    XrInstanceProperties instance_properties;
+-    instance_properties.type = XR_TYPE_INSTANCE_PROPERTIES;
+-    instance_properties.next = NULL;
+-    OXR(xrGetInstanceProperties(engine->Instance, &instance_properties));
+-    ALOGV("Runtime %s: Version : %d.%d.%d", instance_properties.runtimeName,
+-          XR_VERSION_MAJOR(instance_properties.runtimeVersion),
+-          XR_VERSION_MINOR(instance_properties.runtimeVersion),
+-          XR_VERSION_PATCH(instance_properties.runtimeVersion));
++    XrInstanceProperties instance_properties = {XR_TYPE_INSTANCE_PROPERTIES};
++    if (XR_SUCCEEDED(xrGetInstanceProperties(engine->Instance, &instance_properties))) {
++        __android_log_print(ANDROID_LOG_INFO, "StratosXR", "runtime %s", instance_properties.runtimeName);
++    }
+ 
+     XrSystemGetInfo system_info;
+     memset(&system_info, 0, sizeof(system_info));
+--- a/app/src/main/cpp/xr/renderer.c
++++ b/app/src/main/cpp/xr/renderer.c
+@@ -183,7 +183,8 @@
+     }
+ 
+     // Update passthrough
+-    if (renderer->PassthroughRunning != renderer->ConfigInt[CONFIG_PASSTHROUGH])
++    if (engine->PlatformFlag[PLATFORM_EXTENSION_PASSTHROUGH] &&
++        renderer->PassthroughRunning != renderer->ConfigInt[CONFIG_PASSTHROUGH])
+     {
+         if (renderer->ConfigInt[CONFIG_PASSTHROUGH])
+         {
+@@ -939,7 +940,7 @@
+         XrResult result;
+         OXR(result = xrBeginSession(engine->Session, &session_begin_info));
+         renderer->SessionActive = (result == XR_SUCCESS);
+-        ALOGV("Session active = %d", renderer->SessionActive);
++        __android_log_print(ANDROID_LOG_INFO, "StratosXR", "xrBeginSession result=%d", (int)result);
+ 
+         if (renderer->SessionActive && engine->PlatformFlag[PLATFORM_EXTENSION_REFRESHRATE])
+         {

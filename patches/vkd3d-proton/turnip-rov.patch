@@ -1,0 +1,13 @@
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -10014,7 +10014,9 @@
+ 
+     if (fl_override >= D3D_FEATURE_LEVEL_12_1)
+     {
+-        caps->options.ROVsSupported = TRUE;
++        /* A feature-level override must not undo an explicit interlock opt-out. */
++        if (!is_extension_disabled(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME))
++            caps->options.ROVsSupported = TRUE;
+         caps->options.ConservativeRasterizationTier = max(caps->options.ConservativeRasterizationTier, D3D12_CONSERVATIVE_RASTERIZATION_TIER_1);
+     }
+ 

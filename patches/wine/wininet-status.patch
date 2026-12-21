@@ -1,0 +1,49 @@
+--- a/dlls/wininet/http.c
++++ b/dlls/wininet/http.c
+@@ -57,6 +57,29 @@
+ #include "wine/exception.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(wininet);
++WINE_DECLARE_DEBUG_CHANNEL(stratoshttp);
++
++/* Fixed labels only. No paths, arbitrary hosts, credentials, headers or bodies. */
++static const char *service_group( const WCHAR *host )
++{
++    const WCHAR *domain = host;
++    if (!domain) return "other";
++    do
++    {
++        if (!wcsicmp( domain, L"data.microsoft.com" ) || !wcsicmp( domain, L"events.data.microsoft.com" )) return "telemetry";
++        if (!wcsicmp( domain, L"microsoft.com" )) return "ms";
++        if (!wcsicmp( domain, L"xboxservices.com" ) || !wcsicmp( domain, L"xbox.com" )) return "xboxservices";
++        if (!wcsicmp( domain, L"msauth.net" ) || !wcsicmp( domain, L"msftauth.net" )) return "msauth";
++        if (!wcsicmp( domain, L"azure.com" ) || !wcsicmp( domain, L"azure.net" ) || !wcsicmp( domain, L"windows.net" )) return "azure";
++        if (!wcsicmp( domain, L"xboxlive.com" )) return "xbox";
++        if (!wcsicmp( domain, L"live.com" ) || !wcsicmp( domain, L"microsoftonline.com" )) return "microsoft";
++        if (!wcsicmp( domain, L"playfabapi.com" )) return "playfab";
++        if (!wcsicmp( domain, L"flightsimulator.com" )) return "msfs";
++        if (!wcsicmp( domain, L"steampowered.com" )) return "steam";
++        if (!(domain = wcschr( domain, '.' ))) break;
++    } while (*++domain);
++    return "other";
++}
+ 
+ #define HTTP_ADDHDR_FLAG_REQ				0x02000000
+ 
+@@ -4995,6 +5018,7 @@
+     TRACE("--> %p\n", request);
+ 
+     assert(request->hdr.htype == WH_HHTTPREQ);
++    TRACE_(stratoshttp)("service=%s sending\n", service_group(request->server->name));
+ 
+     /* if the verb is NULL default to GET */
+     if (!request->verb)
+@@ -5305,6 +5329,8 @@
+     while (loop_next);
+ 
+ lend:
++    if (res) TRACE_(stratoshttp)("service=%s send_error=%lu\n", service_group(request->server->name), res);
++    else TRACE_(stratoshttp)("service=%s http=%lu\n", service_group(request->server->name), (DWORD)request->status_code);
+     /* TODO: send notification for P3P header */
+ 
+     if(res == ERROR_SUCCESS)

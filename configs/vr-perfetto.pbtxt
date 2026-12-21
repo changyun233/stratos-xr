@@ -1,0 +1,25 @@
+buffers { size_kb: 8192 fill_policy: RING_BUFFER }
+duration_ms: 6000
+data_sources { config {
+  name: "linux.ftrace"
+  ftrace_config {
+    ftrace_events: "sched/sched_switch"
+    ftrace_events: "sched/sched_waking"
+    ftrace_events: "power/cpu_frequency"
+    ftrace_events: "gpu_mem/gpu_mem_total"
+    ftrace_events: "power/gpu_work_period"
+    compact_sched { enabled: true }
+  }
+} }
+data_sources { config { name: "linux.sys_stats"
+  sys_stats_config {
+    meminfo_period_ms: 250
+    meminfo_counters: MEMINFO_MEM_AVAILABLE
+    meminfo_counters: MEMINFO_MEM_FREE
+    meminfo_counters: MEMINFO_SWAP_FREE
+    vmstat_period_ms: 250
+    vmstat_counters: VMSTAT_PSWPIN
+    vmstat_counters: VMSTAT_PSWPOUT
+    vmstat_counters: VMSTAT_PGMAJFAULT
+  }
+} }

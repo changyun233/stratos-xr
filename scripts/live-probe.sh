@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Query the same prefix and desktop as the running title. Only toggle-vr sends input.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+case "${1:-window}" in
+    window) exe=StratosWindow.exe; report=window.txt ;;
+    toggle-vr) exe=StratosToggleVR.exe; report=window.txt ;;
+    mirror-small) exe=StratosMirror.exe; report=mirror.txt ;;
+    mirror-restore) exe=StratosRestore.exe; report=mirror.txt ;;
+    sm67) exe=StratosSM67.exe; report=sm67.txt ;;
+    progress) exe= ;;
+    *) echo 'Usage: scripts/live-probe.sh [window|sm67|progress|toggle-vr|mirror-small|mirror-restore] [SERIAL]' >&2; exit 2 ;;
+esac
+serial=${2:-$(adb get-serialno)}
+device=(adb -s "$serial")
+pid=$("${device[@]}" shell -T ps -A -o PID,NAME | awk '/MSFS2024.*FlightSimulator2024[.]exe$/ { print $1 }')
+[[ $pid =~ ^[0-9]+$ ]] || { echo "Expected one running MSFS 2024 process" >&2; exit 1; }
+# The script is sent on stdin to avoid a second round of command-line quoting.
+app=(shell -T run-as com.winlator.cmod)
+base=files/imagefs/home/xuser/.wine/drive_c/stratos-xr
+"${device[@]}" "${app[@]}" sh -ec "'test -s $base/MSFS2024.build && test -r /proc/$pid/maps && grep -q libmap_merge_shim.so /proc/$pid/maps'"
+if [[ $exe == StratosToggleVR.exe || $exe == StratosMirror.exe || $exe == StratosRestore.exe ]]; then
+    "${device[@]}" "${app[@]}" sh -es <<'GUARD'
+cd files/imagefs/home
+test "$(readlink xuser)" = ./xuser-4
+test -f xuser-4/.stratos-ui-test
+cd xuser-4/.wine
+test "$(readlink dosdevices/d:)" = ../stratos-drive-d
+test -f drive_c/stratos-xr/vr/.verified
+if ps -A -o NAME | grep -Eiq '(hello_xr|Handshake)[.]exe$'; then exit 1; fi
+GUARD
+fi
+if [[ -z $exe ]]; then
+    # Read the active prefix, including a separately provisioned UI test session.
+    # Guest reports are snapshots. Sample CPU and streamed data independently.
+    "${device[@]}" "${app[@]}" sh -es "$pid" <<'PROGRESS'
+date
+grep -E '^(MemAvailable|SwapFree):' /proc/meminfo
+grep -E '^(VmRSS|VmSwap|Threads):' "/proc/$1/status"
+awk '{print "Main thread CPU time (ms):",int($1/1000000)}' "/proc/$1/schedstat"
+cache_dir=vkd3d-cache
+if tr '\000' '\n' < "/proc/$1/environ" | grep -Fxq 'VKD3D_SHADER_CACHE_PATH=C:\stratos-xr\vkd3d-spirv'; then
+    cache_dir=vkd3d-spirv
+fi
+cache=files/imagefs/home/xuser/.wine/drive_c/stratos-xr/$cache_dir/vkd3d-proton.FlightSimulator2024.exe.cache
+for f in "$cache" "$cache.write"; do
+    if test -f "$f"; then echo "$cache_dir/${f##*/} $(wc -c < "$f") bytes"; fi
+done
+dir="files/imagefs/home/xuser/.wine/drive_c/users/xuser/AppData/Roaming/Microsoft Flight Simulator 2024"
+test -d "$dir" || exit 0
+cd "$dir"
+for f in ROLLINGCACHE.CCC Packages/StreamedPackages; do
+    if test -e "$f"; then du -sk "$f" | awk '{print $2, $1, "KiB allocated"}'; fi
+done
+if test -f VFSTimings.csv; then wc -c VFSTimings.csv; fi
+report=AsoboReport-RunningSession.txt
+if test -s "$report"; then
+    ls -l "$report"
+    grep -E '^(Where|FrameCount|TimeSpentRunningMs|LastStates|ExitApp)=' "$report" | cut -c1-160
+fi
+PROGRESS
+    exit 0
+fi
+[[ -s build/$exe ]] || { echo "Build $exe with scripts/build-probe.sh first" >&2; exit 1; }
+"${device[@]}" "${app[@]}" sh -ec "'umask 077; cat > $base/$exe.tmp && mv -f $base/$exe.tmp $base/$exe'" <"build/$exe"
+"${device[@]}" "${app[@]}" sh -es "$pid" "$exe" "$report" <<'DEVICE'
+dir="$PWD/files/imagefs"
+proton="$PWD/files/contents/Proton/11.0-2-arm64ec-7"
+shim=$(grep -m1 libmap_merge_shim.so /proc/"$1"/maps | sed -E 's/.* (\/data\/app\/.*libmap_merge_shim.so)$/\1/')
+test -f "$shim"
+# Wine clients must use the running server's synchronization mode.
+esync=0
+fsync=0
+tr '\000' '\n' < /proc/"$1"/environ | grep -qx WINEESYNC=1 && esync=1
+tr '\000' '\n' < /proc/"$1"/environ | grep -qx WINEFSYNC=1 && fsync=1
+cd "$dir"
+base=home/xuser/.wine/drive_c/stratos-xr
+cache_dir=vkd3d-cache
+disabled=VK_EXT_fragment_shader_interlock
+if test "$2" = StratosSM67.exe; then
+    # Use the same cache mode as the active game. Never copy arbitrary guest
+    # environment values into the test process.
+    if tr '\000' '\n' < /proc/"$1"/environ | grep -Fxq 'VKD3D_SHADER_CACHE_PATH=C:\stratos-xr\vkd3d-spirv'; then
+        test -f home/xuser/.stratos-ui-test
+        disabled=$disabled,VK_EXT_shader_module_identifier
+        tr '\000' '\n' < /proc/"$1"/environ | grep -Fxq "VKD3D_DISABLE_EXTENSIONS=$disabled"
+        cache_dir=vkd3d-spirv
+    fi
+    test ! -L "$base/$cache_dir"
+    mkdir -p "$base/$cache_dir"
+fi
+: > "$base/$3"
+result=0
+env LD_LIBRARY_PATH="$dir/usr/lib:/system/lib64" \
+    LD_PRELOAD="$dir/usr/lib/libandroid-sysvshm.so:$dir/usr/lib/libevshim.so:$shim" \
+    HOME="$dir/home/xuser" USER=xuser TMPDIR="$dir/usr/tmp" WINEPREFIX="$dir/home/xuser/.wine" \
+    PREFIX="$dir/usr" PATH="$proton/bin:$dir/usr/bin:/system/bin" FONTCONFIG_PATH="$dir/usr/etc/fonts" \
+    WINEESYNC="$esync" WINEFSYNC="$fsync" WINEDEBUG=-all HODLL=libwow64fex.dll \
+    ANDROID_SYSVSHM_SERVER="$dir/usr/tmp/.sysvshm/SM0" DISPLAY=:0 WINE_NO_DUPLICATE_EXPLORER=1 \
+    PROTON_DISABLE_LSTEAMCLIENT=1 'DXVK_CONFIG=dxgi.maxDeviceMemory=4096;dxgi.maxSharedMemory=5120' \
+    VK_ICD_FILENAMES="$dir/usr/share/vulkan/icd.d/wrapper_icd.aarch64.json" \
+    VKD3D_CONFIG=no_upload_hvv VKD3D_SHADER_CACHE_PATH="C:\\stratos-xr\\$cache_dir" VKD3D_FEATURE_LEVEL=12_1 \
+    VKD3D_DISABLE_EXTENSIONS="$disabled" \
+    VKD3D_SHADER_MODEL=6_7 VKD3D_DEBUG=info TU_DEBUG=noconform \
+    "$proton/bin/wine" "C:\\stratos-xr\\$2" >"$base/$3.log" 2>&1 || result=$?
+cat "$base/$3"
+if test "$2" = StratosToggleVR.exe; then grep -q '^Ctrl+Tab sent' "$base/$3" || exit 1; fi
+test -s "$base/$3"
+exit "$result"
+DEVICE

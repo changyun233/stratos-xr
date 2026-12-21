@@ -224,6 +224,7 @@ flowchart TD
 ## 6. 四阶段实施路线图与里程碑验收标准
 
 ### Phase 1：2D 虚拟巨幕基线打通（预计第 1~2 周）
+* **2026-12-21 实测**见 [Phase 1 真机记录](PHASE1.md)。Steam build 27142086 的本地客户端为 10.63 GB。PICO OS 6.3.3 报告眼动和深度扩展可用，未报告 `XR_VARJO_quad_views`。后续容器端四视图与宿主合成必须区分，不能依赖头显原生接收四视图。Steam 已启动游戏，使用者确认可用 PICO 手柄操作 Xbox Network 关联页。当前尚未完成自由飞行验收。
 * **核心任务**：
   1. 编译 `external/WinlatorXR` (`cmod_bionic`) 生成基础 APK 安装至 PICO Space Pro。
   2. 通过内置 `JavaSteam`（或 PC 端下载后 `adb push`）部署 Steam 版 MSFS 2024 薄客户端（约 30~50GB）。
@@ -233,6 +234,8 @@ flowchart TD
   * 在头显 2D 虚拟屏幕（`1280×720` 或 `1920×1080`）下成功进入自由飞行座舱，连续飞行 30 分钟不触发 16GB OOM 闪退，整机 `dumpsys meminfo` 稳定在 `14.5 GB` 以内，2D 帧率达到 `30+ FPS`。
 
 ### Phase 2：D3D12 → `vkd3d-proton` → `AHardwareBuffer` 双目 VR 零拷贝闭环（预计第 3~5 周）
+
+* 2026-12-21 的[双眼基线](PHASE2.md)已在头显验证游戏的立体画面和头部追踪，使用 WinlatorXR 预览复制。性能见 [Perfetto 报告](../perfetto_analysis_report.md)。AHB 跨驱动链路仍待实现。
 * **核心任务**：
   1. 执行 `./scripts/sync-submodules.sh --with-vkd3d --with-wine` 拉取所需底层源码。
   2. 为 `vkd3d-proton` 打上 `VK_ANDROID_external_memory_android_hardware_buffer` 扩展注入补丁（归档于 `patches/vkd3d-proton/`）。
@@ -252,7 +255,7 @@ flowchart TD
 
 ### Phase 4：着色器预编译缓存、深度层 SSW 插帧与动态 LOD 稳帧（预计第 8 周+）
 * **核心任务**：
-  1. 提取并固化 `vkd3d-proton` 持久化管线缓存（`VKD3D_CONFIG=pipeline_library_app_cache`），消除飞行途中编译 SM 6.6+ 着色器的卡顿。
+  1. 通过 `VKD3D_SHADER_CACHE_PATH` 将 `vkd3d-proton` 的管线缓存保存在容器私有目录，比较冷启动和再次载入同一场景。当前版本的 `pipeline_library_app_cache` 会关闭内部缓存，只依赖游戏自己的缓存。
   2. 打通 `XR_KHR_composition_layer_depth` 深度缓冲提交，锁定游戏引擎帧率上限为 `36 FPS`（72Hz 模式）或 `45 FPS`（90Hz 模式），激活 PICO Spatial Engine 硬件 SSW 空间插帧。
   3. （进阶可选）在容器内集成轻量级动态内存/帧率守护进程（基于 SimConnect 实时监测可用物理内存与帧耗时，自动在起降繁忙机场将 TLOD 下调至 `25`，高空巡航自动回升至 `65`）。
 * **里程碑验收标准 (Exit Criteria)**：
@@ -265,6 +268,6 @@ flowchart TD
 | 风险项 | 触发概率 | 现象与根因 | 工程应对与降级预案 |
 | :--- | :--- | :--- | :--- |
 | **Adreno Gen8 驱动兼容性 Bug** | 高 | MSFS 2024 复杂大气散射/地形 Compute Shader 在 `Turnip_Gen8_V37` 下出现贴图闪烁或 GMEM Page Fault | 1. 持续跟进 `whitebelyash/mesa-unified (turnip/gen8)` 最新构建；<br/>2. 通过 `TU_DEBUG` 或 `VKD3D_CONFIG` 对特定出错 PSO 降级规避；<br/>3. 测试 `adrenotools` 包装高通官方 `v863+` 驱动作为对照备份。 |
-| **Xbox Live WebView 登录弹窗黑屏** | 中 | Wine/Proton 下缺少完整 Edge WebView2 或系统浏览器回调失败，卡在首次微软账号绑定 | 1. 在同版本 Proton 的桌面 Linux 环境完成首次 Steam+Xbox 登录生成持久化 Token/Registry 后，将凭证目录迁入一体机容器；<br/>2. 升级容器内 `wine-gecko` 并打齐 Proton 11 最新 MSA 登录补丁。 |
+| **Xbox Network 登录页无法显示** | 高 | 首次登录依赖 Steam 内嵌网页。轻量容器实测停在关联页，独立测试容器使用官方 Steam CEF 后已完成认证并到达游戏主菜单。 | 由用户在头显的官方页面登录，保留各端独立的账号会话。评估轻量容器对 Steam HTML Surface 的支持和网页进程内存开销。详见[真机记录](PHASE1.md#xbox-登录排查)。 |
 | **超大型枢纽机场内存尖峰 (>16GB)** | 高 | 在希思罗 (EGLL) / 肯尼迪 (KJFK) 等复杂机场 + 实时交通全开时瞬间突破 16GB 被 `lmkd` 强杀 | 1. 关闭 AI 实时空中交通与机场地面杂项车辆；<br/>2. 进一步将 `dxgi.maxDeviceMemory` 下调至 `3584MB`；<br/>3. 部署 SimConnect 动态 TLOD 内存水位保护脚本。 |
 | **纯端侧性能上限无法满足极致画质场景** | 中 | 当用户希望开启全高画质 + 摄影测量城市 + 满血双目 4K 时，移动端 SoC 物理算力见顶 | **保留端云/局域网混合模式（Plan B）**：同一台 PICO Space Pro 在户外/差旅时用 `StratosXR` 纯端侧独立飞行；居家/有高配主机时切换 `WiVRn / Virtual Desktop VDXR` 走 Luna 眼动注视点串流，满血跑满双目 `3840×3552` 45.82 PPD。 |

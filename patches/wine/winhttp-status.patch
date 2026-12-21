@@ -1,0 +1,64 @@
+--- a/dlls/winhttp/request.c
++++ b/dlls/winhttp/request.c
+@@ -40,6 +40,29 @@
+ #include "winhttp_private.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(winhttp);
++WINE_DECLARE_DEBUG_CHANNEL(stratoshttp);
++
++/* Fixed labels only. No paths, arbitrary hosts, credentials, headers or bodies. */
++static const char *service_group( const WCHAR *host )
++{
++    const WCHAR *domain = host;
++    if (!domain) return "other";
++    do
++    {
++        if (!wcsicmp( domain, L"data.microsoft.com" ) || !wcsicmp( domain, L"events.data.microsoft.com" )) return "telemetry";
++        if (!wcsicmp( domain, L"microsoft.com" )) return "ms";
++        if (!wcsicmp( domain, L"xboxservices.com" ) || !wcsicmp( domain, L"xbox.com" )) return "xboxservices";
++        if (!wcsicmp( domain, L"msauth.net" ) || !wcsicmp( domain, L"msftauth.net" )) return "msauth";
++        if (!wcsicmp( domain, L"azure.com" ) || !wcsicmp( domain, L"azure.net" ) || !wcsicmp( domain, L"windows.net" )) return "azure";
++        if (!wcsicmp( domain, L"xboxlive.com" )) return "xbox";
++        if (!wcsicmp( domain, L"live.com" ) || !wcsicmp( domain, L"microsoftonline.com" )) return "microsoft";
++        if (!wcsicmp( domain, L"playfabapi.com" )) return "playfab";
++        if (!wcsicmp( domain, L"flightsimulator.com" )) return "msfs";
++        if (!wcsicmp( domain, L"steampowered.com" )) return "steam";
++        if (!(domain = wcschr( domain, '.' ))) break;
++    } while (*++domain);
++    return "other";
++}
+ 
+ #define DEFAULT_KEEP_ALIVE_TIMEOUT 30000
+ 
+@@ -2265,6 +2288,7 @@
+     int bytes_sent;
+     BOOL chunked;
+ 
++    TRACE_(stratoshttp)( "service=%s sending\n", service_group( request->connect->hostname ) );
+     TRACE( "request state %d.\n", request->state );
+ 
+     request->read_reply_status = ERROR_WINHTTP_INCORRECT_HANDLE_STATE;
+@@ -2381,6 +2405,7 @@
+     }
+ 
+ end:
++    if (ret) TRACE_(stratoshttp)( "service=%s send_error=%lu\n", service_group( request->connect->hostname ), ret );
+     if (async)
+     {
+         if (!ret) send_callback( &request->hdr, WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, NULL, 0 );
+@@ -3017,6 +3042,7 @@
+     query = WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER;
+     if ((ret = query_headers( request, query, NULL, &status, &size, NULL ))) goto done;
+ 
++    TRACE_(stratoshttp)( "service=%s http=%lu\n", service_group( request->connect->hostname ), status );
+     set_content_length( request, status );
+ 
+     if (!(request->hdr.disable_flags & WINHTTP_DISABLE_COOKIES)) record_cookies( request );
+@@ -3052,6 +3078,7 @@
+     return async_mode ? queue_receive_response( request ) : receive_response( request );
+ 
+ done:
++    if (ret) TRACE_(stratoshttp)( "service=%s receive_error=%lu\n", service_group( request->connect->hostname ), ret );
+     if (!ret)
+     {
+         request->state = REQUEST_RESPONSE_STATE_RESPONSE_RECEIVED;

@@ -1,14 +1,14 @@
 {
   "Config": {
-    "Multiblock": true,
-    "MaxInst": 5000,
-    "TSOEnabled": true,
-    "VectorTSOEnabled": false,
-    "MemcpySetTSOEnabled": false,
-    "HalfBarrierTSOEnabled": true,
-    "VolatileMetadata": true,
+    "Multiblock": "1",
+    "MaxInst": "5000",
+    "TSOEnabled": "1",
+    "VectorTSOEnabled": "0",
+    "MemcpySetTSOEnabled": "0",
+    "HalfBarrierTSOEnabled": "1",
+    "VolatileMetadata": "1",
+    "X87ReducedPrecision": "0",
     "SMCChecks": "mtrack",
-    "CacheObjectCodeCompilation": true,
-    "Threads": 0
+    "DiskCache": "1"
   }
 }

@@ -1,0 +1,113 @@
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -63,6 +63,9 @@
+ static void     (WINAPI *pThreadTerm)(HANDLE,LONG);
+ static void     (WINAPI *pUpdateProcessorInformation)(SYSTEM_CPU_INFORMATION*);
+ 
++/* Optional PE-to-PE callback. The Android Wine Unix ABI has no x64 DR fields. */
++static BOOL (WINAPI *pCurrentX64DebugContext)(CONTEXT *, BOOL);
++
+ static BOOLEAN emulated_processor_features[PROCESSOR_FEATURE_MAX];
+ static BYTE KiUserExceptionDispatcher_orig[16]; /* to detect patching */
+ extern void KiUserExceptionDispatcher_thunk(void) asm("EXP+#KiUserExceptionDispatcher");
+@@ -220,6 +223,7 @@
+     GET_PTR( ThreadInit );
+     GET_PTR( ThreadTerm );
+     GET_PTR( UpdateProcessorInformation );
++    GET_PTR( CurrentX64DebugContext );
+ #undef GET_PTR
+ 
+     RtlGetCurrentPeb()->ChpeV2ProcessInfo = info;
+@@ -663,11 +667,19 @@
+     return status;
+ }
+ 
++static BOOL current_debug_context( HANDLE handle, CONTEXT *context, BOOL write )
++{
++    return handle == NtCurrentThread() && pCurrentX64DebugContext &&
++           (context->ContextFlags & CONTEXT_DEBUG_REGISTERS) == CONTEXT_DEBUG_REGISTERS &&
++           pCurrentX64DebugContext( context, write );
++}
++
+ NTSTATUS SYSCALL_API NtContinue( CONTEXT *context, BOOLEAN alertable )
+ {
+     ARM64_NT_CONTEXT arm_ctx;
+ 
+     context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context );
++    current_debug_context( NtCurrentThread(), context, TRUE );
+     return syscall_NtContinue( &arm_ctx, alertable );
+ }
+ 
+@@ -676,6 +688,7 @@
+     ARM64_NT_CONTEXT arm_ctx;
+ 
+     context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context );
++    current_debug_context( NtCurrentThread(), context, TRUE );
+     return syscall_NtContinueEx( &arm_ctx, args );
+ }
+ 
+@@ -719,9 +732,19 @@
+ NTSTATUS SYSCALL_API NtGetContextThread( HANDLE handle, CONTEXT *context )
+ {
+     ARM64_NT_CONTEXT arm_ctx = { .ContextFlags = ctx_flags_x64_to_arm( context->ContextFlags ) };
+-    NTSTATUS status = syscall_NtGetContextThread( handle, &arm_ctx );
++    DWORD requested = context->ContextFlags;
++    NTSTATUS status;
+ 
+-    if (!status) context_arm_to_x64( (ARM64EC_NT_CONTEXT *)context, &arm_ctx );
++    if (requested == CONTEXT_DEBUG_REGISTERS && current_debug_context( handle, context, FALSE ))
++        return STATUS_SUCCESS;
++    status = syscall_NtGetContextThread( handle, &arm_ctx );
++    if (!status)
++    {
++        context_arm_to_x64( (ARM64EC_NT_CONTEXT *)context, &arm_ctx );
++        if (handle == NtCurrentThread() && pCurrentX64DebugContext &&
++            (requested & CONTEXT_DEBUG_REGISTERS) == CONTEXT_DEBUG_REGISTERS)
++            pCurrentX64DebugContext( context, FALSE );
++    }
+     return status;
+ }
+ 
+@@ -835,6 +858,9 @@
+     ARM64_NT_CONTEXT arm_ctx;
+ 
+     context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context );
++    if (current_debug_context( handle, (CONTEXT *)context, TRUE ) &&
++        context->ContextFlags == CONTEXT_DEBUG_REGISTERS)
++        return STATUS_SUCCESS;
+     return syscall_NtSetContextThread( handle, &arm_ctx );
+ }
+ 
+@@ -1313,6 +1339,20 @@
+     if (rec->ExceptionCode == STATUS_EMULATION_SYSCALL) dispatch_syscall( arm_ctx );
+     RtlInitializeExtendedContext( context, ctx_flags_arm_to_x64( arm_ctx->ContextFlags ), &xctx );
+     context_arm_to_x64( &context->context, arm_ctx );
++    /* Highball FEX packs x64 DR0..3, DR6, DR7 into a tagged exception frame.
++     * Only decode an emulator frame here, never ARM hardware debug registers. */
++    if (pCurrentX64DebugContext && arm_ctx->Bcr[7] == 0x52443436 &&
++        (arm_ctx->ContextFlags & CONTEXT_ARM64_DEBUG_REGISTERS) == CONTEXT_ARM64_DEBUG_REGISTERS)
++    {
++        CONTEXT *ctx = &context->context.AMD64_Context;
++        ctx->Dr0 = arm_ctx->Bvr[0];
++        ctx->Dr1 = arm_ctx->Bvr[1];
++        ctx->Dr2 = arm_ctx->Bvr[2];
++        ctx->Dr3 = arm_ctx->Bvr[3];
++        ctx->Dr6 = arm_ctx->Bvr[4];
++        ctx->Dr7 = arm_ctx->Bvr[5];
++        ctx->ContextFlags |= CONTEXT_DEBUG_REGISTERS;
++    }
+     if (pResetToConsistentState) pResetToConsistentState( rec, &context->context.AMD64_Context, arm_ctx );
+     /* call x64 dispatcher if the thunk or the function pointer was modified */
+     if (pWow64PrepareForException || memcmp( KiUserExceptionDispatcher_thunk, KiUserExceptionDispatcher_orig,
+@@ -1412,6 +1452,11 @@
+ {
+     const UINT64 *map = (const UINT64 *)NtCurrentTeb()->Peb->EcCodeBitMap;
+     ULONG_PTR page = ptr / page_size;
++
++    /* Highball: the map covers the user address space only (unix/virtual.c's address_space_limit). Above it no
++     * address is EC code, as on Windows; reading the map there faulted, and when the unwinder met a garbage return
++     * address that fault was dispatched through the same unwind and faulted again until the stack ran out. */
++    if (ptr >= 0x7fffffff0000) return FALSE;
+     return (map[page / 64] >> (page & 63)) & 1;
+ }
+ 

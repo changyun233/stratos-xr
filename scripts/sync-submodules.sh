@@ -12,6 +12,8 @@ Manage stratos-xr submodules without pulling ~20GB of unused desktop Proton sub-
 Options:
   --base          Initialize/update WinlatorXR (with OpenXR-SDK & SDL2) and top-level Proton ONLY [default]
   --with-vkd3d    Also shallow-clone Proton's nested vkd3d-proton submodule (for Phase 2 AHB interop)
+  --with-vkd3d-build  Include vkd3d-proton's DXIL translator and graphics headers
+  --with-dxvk     Also shallow-clone Proton's DXVK for D3D11 interoperability
   --with-wine     Also shallow-clone Proton's nested wine submodule (for cross-compiling wineopenxr)
   --status        Show current submodule commit status and disk footprint
   -h, --help      Show this help message
@@ -19,6 +21,8 @@ EOF
 }
 
 WITH_VKD3D=0
+WITH_VKD3D_BUILD=0
+WITH_DXVK=0
 WITH_WINE=0
 SHOW_STATUS_ONLY=0
 
@@ -33,6 +37,15 @@ while [[ $# -gt 0 ]]; do
             ;;
         --with-vkd3d)
             WITH_VKD3D=1
+            shift
+            ;;
+        --with-vkd3d-build)
+            WITH_VKD3D=1
+            WITH_VKD3D_BUILD=1
+            shift
+            ;;
+        --with-dxvk)
+            WITH_DXVK=1
             shift
             ;;
         --with-wine)
@@ -81,11 +94,28 @@ git -C "$ROOT_DIR" -c submodule.recurse=false submodule update --init external/P
 if [[ "$WITH_VKD3D" -eq 1 ]]; then
     echo "[+] Shallow-initializing external/Proton/vkd3d-proton..."
     git -C "$ROOT_DIR/external/Proton" submodule update --init --depth 1 vkd3d-proton
+    if [[ "$WITH_VKD3D_BUILD" -eq 1 ]]; then
+        git -C "$ROOT_DIR/external/Proton/vkd3d-proton" submodule update --init --depth 1 --jobs 3 -- \
+            khronos/SPIRV-Headers khronos/Vulkan-Headers subprojects/dxil-spirv
+        dxil="$ROOT_DIR/external/Proton/vkd3d-proton/subprojects/dxil-spirv"
+        git -C "$dxil" submodule update --init --depth 1 --jobs 2 -- third_party/spirv-headers subprojects/dxbc-spirv
+        git -C "$dxil/subprojects/dxbc-spirv" submodule update --init --depth 1 submodules/spirv_headers
+    fi
+fi
+
+if [[ "$WITH_DXVK" -eq 1 ]]; then
+    echo "[+] Shallow-initializing external/Proton/dxvk..."
+    git -C "$ROOT_DIR/external/Proton" submodule update --init --depth 1 dxvk
+    git -C "$ROOT_DIR/external/Proton/dxvk" submodule update --init --depth 1 --jobs 4 -- \
+        include/vulkan include/spirv subprojects/libdisplay-info subprojects/dxbc-spirv
+    git -C "$ROOT_DIR/external/Proton/dxvk/subprojects/dxbc-spirv" submodule update --init --depth 1 submodules/spirv_headers
 fi
 
 if [[ "$WITH_WINE" -eq 1 ]]; then
     echo "[+] Shallow-initializing external/Proton/wine..."
-    git -C "$ROOT_DIR/external/Proton" submodule update --init --depth 1 wine
+    # Proton uses ../wine. Resolve the fork-relative URL only for this command.
+    git -C "$ROOT_DIR/external/Proton" -c url.https://github.com/ValveSoftware/wine.git.insteadOf=git@github.com:changyun233/wine \
+        submodule update --init --depth 1 wine
 fi
 
 echo "[2/2] Done."

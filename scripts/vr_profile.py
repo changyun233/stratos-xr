@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Back up and apply the low-load VR profile inside the isolated PICO test only."""
+import argparse
+import hashlib
+import re
+import shlex
+import subprocess
+import sys
+
+# No wildcards or user supplied paths. Keep the backup outside the synced tree.
+CHECK = r'''
+set -eu
+umask 077
+cd files/imagefs/home
+test "$(readlink xuser)" = ./xuser-4
+cd xuser-4
+test -f .stratos-ui-test
+test -s .wine/drive_c/stratos-xr/MSFS2024.build
+cfg=".wine/drive_c/users/xuser/AppData/Roaming/Microsoft Flight Simulator 2024/UserCfg.opt"
+backup=.stratos-original-vr.opt
+test -s "$cfg" && test ! -L "$cfg" || exit 1
+'''
+IDLE = r'''
+if ps -A -o NAME | grep -qi 'FlightSimulator2024[.]exe'; then
+    echo 'Close MSFS normally and wait for sync before changing settings.' >&2
+    exit 1
+fi
+'''
+
+
+def low_profile(raw, *, light_mirror=False):
+    """Use version 66's actual low defaults. Leave desktop and package paths intact."""
+    if not raw.startswith(b"Version 66\n") and not raw.startswith(b"Version 66\r\n"):
+        raise ValueError("Unrecognized UserCfg version")
+    output = []
+    stack = []
+    low = {}
+    changed = set()
+    video = {b"PrimaryScalingVR": b"0.750000", b"TargetFrameRateVR": b"36",
+             b"DynamicSettingsVR": b"1"}
+    if light_mirror:
+        # This affects the desktop loading screen before the game enters VR.
+        video.update({b"PrimaryScaling": b"0.700000", b"HDR10": b"0", b"TargetFrameRate": b"24"})
+    for line in raw.splitlines(keepends=True):
+        key = line.strip()
+        if key.startswith(b"{"):
+            stack.append(key[1:])
+        elif key == b"}":
+            if not stack:
+                raise ValueError("Unexpected closing brace")
+            stack.pop()
+        elif stack and key:
+            m = re.fullmatch(rb"([ \t]*)(\w+)([ \t]+)(\S+)([ \t\r\n]*)", line)
+            if m:
+                field, value = m[2], m[4]
+                path = tuple(stack[1:]) + (field,)
+                new = None
+                if stack == [b"Video"] and field in video:
+                    new = video[field]
+                elif stack[0] == b"Graphics":
+                    low[path] = value
+                elif stack[0] == b"GraphicsVR":
+                    if path == (b"Preset",):
+                        new = b"VRLow"
+                    elif path in low and len(path) > 1:
+                        new = low[path]
+                if new is not None:
+                    if path in changed:
+                        raise ValueError("Duplicate setting in profile")
+                    changed.add(path)
+                    line = m[1] + field + m[3] + new + m[5]
+        output.append(line)
+    expected = {(x,) for x in video} | {(b"Preset",), (b"Texture", b"Quality"),
+                (b"Terrain", b"LoDFactor"), (b"SSR", b"Enabled"), (b"SSAO", b"Enabled")}
+    if (stack or not expected <= changed or low.get((b"Preset",)) != b"Low"
+            or low.get((b"Texture", b"Quality")) != b"3"):
+        raise ValueError("Expected complete version 66 with a Low desktop preset")
+    return b"".join(output)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["check", "apply", "restore"])
+    parser.add_argument("--light-mirror", action="store_true",
+                        help="Also reduce 2D startup and mirror cost (70%% TAA, SDR, dynamic target 24)")
+    args = parser.parse_args()
+
+    def device(cmd, data=None):
+        return subprocess.check_output(["adb", "shell", "-T", shlex.join(
+            ["run-as", "com.winlator.cmod", "sh", "-ec", CHECK + cmd])], input=data)
+
+    if args.action == "restore":
+        device(IDLE + r'''
+test -s "$backup"
+test ! -L "$backup"
+cp "$cfg" .stratos-before-restore.opt
+cp "$backup" "$cfg.restore" && mv "$cfg.restore" "$cfg"
+cmp "$cfg" "$backup"
+''')
+        print("Original UserCfg restored. Previous copy kept.")
+        return
+    raw = device('cat "$cfg"')
+    profile = low_profile(raw, light_mirror=args.light_mirror)
+    for line in raw.splitlines():
+        if line.strip().split(maxsplit=1)[:1] in ([b"Preset"], [b"PrimaryScalingVR"], [b"TargetFrameRateVR"],
+                                                  [b"PrimaryScaling"], [b"HDR10"], [b"TargetFrameRate"]):
+            print(line.strip().decode("ascii"))
+    if raw == profile:
+        print("Low-load VR profile already active on disk")
+    elif args.action == "apply":
+        # Reject races with the game or cloud sync. No deletion of original settings.
+        digest = device(IDLE + 'sha256sum "$cfg"').split()[0].decode()
+        if hashlib.sha256(raw).hexdigest() != digest:
+            raise ValueError("Settings changed during preparation")
+        device(IDLE + r'''
+test ! -L "$backup"
+if ! test -e "$backup"; then cp "$cfg" "$backup"; fi
+test -s "$backup"
+cp "$cfg" .stratos-before-apply.opt
+cat > "$cfg.stratos"
+test "$(sha256sum "$cfg" | cut -d' ' -f1)" = ''' + digest + '\nmv "$cfg.stratos" "$cfg"', profile)
+        if device('cat "$cfg"') != profile:
+            raise ValueError("Settings changed during verification")
+        print("Applied VRLow, 75% TAA scaling, dynamic target 36. Original backed up.")
+    else:
+        print("Profile compatible. No writes.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, subprocess.CalledProcessError) as exc:
+        sys.exit(str(exc) if isinstance(exc, ValueError) else "PICO profile check failed")

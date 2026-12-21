@@ -1,0 +1,50 @@
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1354,3 +1354,28 @@
+ void UpdateProcessorInformation(SYSTEM_CPU_INFORMATION* Info) {
+   CPUFeatures->UpdateInformation(Info);
+ }
++
++// PE-only ARM64EC interface for Wine builds whose Unix side does not store x64
++// debug state. Operate on the caller's stopped JIT thread, never a remote TEB.
++BOOL CurrentX64DebugContext(CONTEXT* Context, BOOL Write) {
++  auto* Thread = GetCPUArea().ThreadState();
++  if (!Thread) {
++    return FALSE;
++  }
++  if (Write) {
++    const uint64_t DR[4] = {Context->Dr0, Context->Dr1, Context->Dr2, Context->Dr3};
++    ScopedCallbackDisable Guard;
++    CTX->SetDebugRegisters(Thread, DR, Context->Dr7);
++  } else {
++    const auto& State = Thread->CurrentFrame->State;
++    const auto Regs = FEXCore::X86State::DebugRegistersForContext(State.dr, State.dr6, State.dr7);
++    Context->Dr0 = Regs.DR[0];
++    Context->Dr1 = Regs.DR[1];
++    Context->Dr2 = Regs.DR[2];
++    Context->Dr3 = Regs.DR[3];
++    Context->Dr6 = Regs.DR6;
++    Context->Dr7 = Regs.DR7;
++    Context->ContextFlags |= CONTEXT_DEBUG_REGISTERS;
++  }
++  return TRUE;
++}
+--- a/Source/Windows/ARM64EC/BTInterface.h
++++ b/Source/Windows/ARM64EC/BTInterface.h
+@@ -25,6 +25,7 @@
+ // Extensions used by Wine's ntdll, not in the Windows interface
+ void STDMETHODCALLTYPE GetX87State(XMM_SAVE_AREA32* FltSave);
+ void STDMETHODCALLTYPE KeepX64DebugRegisters(CONTEXT* Context);
++BOOL STDMETHODCALLTYPE CurrentX64DebugContext(CONTEXT* Context, BOOL Write);
+ BOOL STDMETHODCALLTYPE GetX64Mxcsr(UINT32* Mxcsr);
+ BOOL STDMETHODCALLTYPE SetX64Mxcsr(UINT32 Mxcsr);
+ }
+--- a/Source/Windows/ARM64EC/libarm64ecfex.def
++++ b/Source/Windows/ARM64EC/libarm64ecfex.def
+@@ -23,5 +23,6 @@
+   UpdateProcessorInformation
+   GetX87State
+   KeepX64DebugRegisters
++  CurrentX64DebugContext
+   GetX64Mxcsr
+   SetX64Mxcsr

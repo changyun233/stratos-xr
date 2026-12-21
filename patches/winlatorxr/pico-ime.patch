@@ -1,0 +1,59 @@
+--- a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
++++ b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+@@ -412,6 +412,11 @@
+             menu.findItem(R.id.main_menu_pip_mode).setVisible(false);
+             menu.findItem(R.id.main_menu_relative_mouse).setVisible(false);
+             menu.findItem(R.id.main_menu_touchpad_help).setVisible(false);
++            if (XrDevice.getDevice() == XrDevice.HmdModel.PICO_SPACE_PRO) {
++                menu.findItem(R.id.main_menu_keyboard).setTitle("PICO 键盘");
++                menu.add(0, StratosTouchpad.FALLBACK_MENU_ID, 0, "Winlator 键盘")
++                        .setIcon(R.drawable.icon_keyboard);
++            }
+         } else {
+             menu.findItem(R.id.main_menu_xr).setVisible(false);
+         }
+@@ -1341,6 +1346,11 @@
+         final GLRenderer renderer = xServerView.getRenderer();
+         final int id = item.getItemId();
+         final Menu menu = navigationView.getMenu();
++        if (id == StratosTouchpad.FALLBACK_MENU_ID) {
++            drawerLayout.closeDrawers();
++            XrActivity.getInstance().callMenuAction(R.id.main_menu_keyboard);
++            return true;
++        }
+ 
+         switch (id) {
+             // ---- Section headers (toggle, do NOT close drawer) ----
+@@ -1400,7 +1410,8 @@
+             case R.id.main_menu_keyboard:
+                 if (XrActivity.isEnabled(this)) {
+                     drawerLayout.closeDrawers();
+-                    XrActivity.getInstance().callMenuAction(id);
++                    if (touchpadView instanceof StratosTouchpad pico) pico.showKeyboard();
++                    else XrActivity.getInstance().callMenuAction(id);
+                 } else {
+                     AppUtils.showKeyboard(this);
+                     drawerLayout.closeDrawers();
+@@ -2007,7 +2018,9 @@
+         ScreenEffectDialog.restore(this, renderer);
+ 
+         globalCursorSpeed = preferences.getFloat("cursor_speed", 1.0f);
+-        touchpadView = new TouchpadView(this, xServer, timeoutHandler, hideControlsRunnable);
++        touchpadView = XrActivity.isEnabled(this) && XrDevice.getDevice() == XrDevice.HmdModel.PICO_SPACE_PRO
++                ? new StratosTouchpad(this, xServer, timeoutHandler, hideControlsRunnable)
++                : new TouchpadView(this, xServer, timeoutHandler, hideControlsRunnable);
+         isMouseDisabled = preferences.getBoolean("touchscreen_mouse_disabled", false);
+         touchpadView.setTouchscreenMouseDisabled(isMouseDisabled);
+         touchpadView.setSensitivity(globalCursorSpeed);
+@@ -2504,6 +2517,11 @@
+ 
+     @Override
+     public boolean dispatchKeyEvent(KeyEvent event) {
++        if (event.getKeyCode() == KeyEvent.KEYCODE_SYM && touchpadView instanceof StratosTouchpad pico) {
++            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0)
++                pico.showKeyboard();
++            return true;
++        }
+ 
+         // Handle the PlayStation or Xbox Home button to open the drawer
+         if (event.getAction() == KeyEvent.ACTION_DOWN) {

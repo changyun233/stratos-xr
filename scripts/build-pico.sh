@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Rebuild dawn-42 in an isolated tree. Never add the large release assets to Git.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root=$PWD
+src=external/WinlatorXR
+work=build/wxr
+release=build/WinlatorXR-dawn-42.apk
+sha=94416eafc629a3a6a8937d0098c577b6020f7a5f9e25f47e3338d5accdf7eedb
+
+if [[ ! -f $src/app/src/main/cpp/OpenXR-SDK/CMakeLists.txt ||
+      ! -f $src/app/src/main/cpp/sdl2/CMakeLists.txt ]]; then
+    ./scripts/sync-submodules.sh --base
+fi
+if git -C "$src" submodule status | grep -E '^[-+U]'; then
+    echo 'Unexpected native dependency revision. Run ./scripts/sync-submodules.sh --base.' >&2
+    exit 1
+fi
+if [[ -d build/android-sdk/platforms/android-34 ]]; then
+    export ANDROID_HOME="$root/build/android-sdk" ANDROID_SDK_ROOT="$root/build/android-sdk"
+fi
+if [[ -x /usr/lib/jvm/java-17-openjdk/bin/java ]]; then
+    export JAVA_HOME=/usr/lib/jvm/java-17-openjdk
+fi
+
+mkdir -p "$work"
+if [[ ! -f "$release" ]]; then
+    curl -fL --retry 3 -C - -o "$release.part" \
+        https://github.com/WinlatorXR/WinlatorXR/releases/download/winlatorxr_dawn42/WinlatorXR-dawn-42.apk
+    echo "$sha  $release.part" | sha256sum -c -
+    mv "$release.part" "$release"
+else
+    echo "$sha  $release" | sha256sum -c -
+fi
+git -C "$src" ls-files --recurse-submodules -z |
+    rsync -a --from0 --files-from=- --exclude='app/src/main/cpp/jniLibs/arm64-v8a/libevshim.so' "$src/" "$work/"
+# Normalize the upstream CRLF sources only in the build tree.
+sed -i 's/\r$//' "$work/app/src/main/"{AndroidManifest.xml,java/com/winlator/cmod/MainActivity.java}
+cp tools/android/Stratos{SteamActivity,SessionStore,Browser,LoginUri,Touchpad}.java "$work/app/src/main/java/com/winlator/cmod/"
+patch --batch --forward --fuzz=0 -d "$work" -p1 <patches/winlatorxr/space-pro.patch
+patch --batch --forward --fuzz=0 -d "$work" -p1 <patches/winlatorxr/pico-ime.patch
+unzip -oq "$release" assets/imagefs.tzst assets/proton-9.0-{arm64ec,x86_64}.tzst -d "$work/app/src/main"
+cd "$work"
+./gradlew --no-configuration-cache --max-workers=6 :app:assembleDebug "$@"
+apk=app/build/outputs/apk/debug/app-debug.apk
+for entry in assets/imagefs.tzst assets/contents/proton-11.0-2-arm64ec-wxr-vr.wcp \
+             lib/arm64-v8a/lib{xr,winlator,map_merge_shim,evshim}.so; do
+    unzip -Z1 "$apk" "$entry"
+done
+echo "APK: $PWD/$apk"
