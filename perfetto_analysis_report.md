@@ -930,3 +930,62 @@ python3 -B scripts/window_trace.py --pid 6310 --render-tid 8411 --uid 10179 --ot
 恢复常规辅助进程代码缓冲，在 lifetime 基础上使用缓存统计候选，去掉逐次显存预算日志，独立启用 GPU 时间戳。用于同时定位两个阶段的耗时。所有画质保持原样。设备上 FEX 及计时变量已设置，确认 4096 字节数据页以读写共享方式映射，进程创建 tick 2988637。PICO 的应用 UID 不能读取系统 uptime，改由 ADB shell 在运行私有读取器前后取时，应用 UID 仅校验进程及读取计数页。
 
 年龄 34.34–34.47 秒及 41.61–41.73 秒两次采样一致。共 4332 个慢路径请求，252 个内存命中，4080 个磁盘查询全部成功安装。05:39:32 Steam 记录游戏退出码 −1073741819，图形日志长度仍为旧的 107183 字节，未看到新交换链，退出前可用内存约 3.2 GiB。05:39:33 云同步完成。客户端退出后检查同 inode 统计页，4441 个慢路径请求，4189 次查询，其中 4188 次安装成功、1 次前缀被拒绝且最终完成 1 次 JIT。不能据此建立该次编译与异常的因果关系。下轮启动前保留此页。
+
+### hw19 成功取得热缓存及挂载计数
+
+沿用 hw18 配置。游戏进程 30658，创建 tick 3005574，Wine PID 1388，链 1。05:42:34 确认创建本轮时长查询，vkd3d 已返回非零 GPU 纳秒记录。05:42:56 观察到认证 22/22。05:43:04 硬解证据为高通 c2.qti.avc.decoder 至少 634 帧，插件、映射和注册表匹配。第三组于进程年龄 103 秒左右观测完成，计时 7.3657 秒。窗口为原生 1920×1080，驱动实际返回 3 张图像。
+
+```sh
+python3 -B scripts/window_fex.py install-cache-stats
+python3 -B scripts/window_1080.py install --cache-stats --pace --wsi
+python3 -B scripts/window_1080.py launch --steam-tray --cache-stats --pace --wsi \
+    --gpu-color --blit-timing --conversion-meta
+python3 -B scripts/window_cache_stats.py --capture 30658 3005574
+python3 -B scripts/window_cache_stats.py --delta build/full/hw19-{first,mid}-counts.json
+python3 -B scripts/window_cache_stats.py --delta build/full/hw19-{active,midend}-counts.json
+python3 -B scripts/fex_samples.py build/cache-stats-current/fexbuild/Bin/libarm64ecfex.dll \
+    30658 0x6ffc411000 build/window/hw19-middle.pftrace
+```
+
+进程年龄 15.45–15.58 秒，共 4080 次磁盘查询，全部命中并完成安装。到 101.84–102.05 秒，累计 91417 次查询，91414 次成功安装，3 次写入，43584 次跳过磁盘缓存。下表为分段计数。计数跨线程汇总，开始、结束均为独立计数器快照，允许少量在途差异。按快照前界报告时间，单位为秒。
+
+| 进程年龄 | 内存命中 | 磁盘查询 | 命中安装 | 跳过磁盘 | 已完成 JIT | 生成 IR 后复用另一线程结果 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 101.84–115.97 | 248897 | 2332 | 2331 | 155560 | 155559 | 1 |
+| 115.97–136.75 | 7751036 | 408 | 408 | 286182 | 286182 | 0 |
+| 136.75–166.21 | 535339 | 345 | 345 | 333614 | 333614 | 0 |
+| 166.21–206.44 | 811156 | 906 | 906 | 465728 | 465728 | 0 |
+| 206.44–234.56 | 614787 | 0 | 0 | 495948 | 495948 | 0 |
+
+05:45:01 另采集 5 秒、99 Hz 的 linux.perf。使用本次候选的本机符号表和对应唯一长度 0x228000 的可执行区间，333 个主线程有效叶帧样本中有 260 个落在 FEX，约 38 个位于 ConstrainedRAPass::Run 附近。可优先衡量一般 JIT 编译器效率。跳过的次数不能作为磁盘未命中次数，增加磁盘上限不能直接改善这些编译。保留 FEX 原有的线程私有语义和查找条件。
+
+| 进程年龄 | 内存命中 | 磁盘查询 | 命中安装 | 跳过磁盘 | 已完成 JIT | 生成 IR 后复用另一线程结果 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 234.56–277.85 | 881957 | 275 | 275 | 413938 | 413939 | 0 |
+| 277.85–356.75 | 1112442 | 2906 | 2906 | 467169 | 467169 | 0 |
+| 356.75–369.80 | 1870191 | 386 | 386 | 619 | 619 | 0 |
+
+第四组挂载用时 251.7229 秒，首次发现完成时游戏进程年龄约 356 秒。覆盖该阶段的 101.84–369.80 秒计数差分为 7,558 次查询、7,557 次成功安装、2,618,758 次跳过和 2,618,758 次完成编译。进程年龄约 390 秒，画面显示 49% Loading SimObjects (1212/1229)。未把四组完成当成主菜单就绪。
+
+```sh
+python3 -B scripts/window_cache_stats.py --delta build/full/hw19-{midend,late}-counts.json
+python3 -B scripts/window_cache_stats.py --delta build/full/hw19-{late,tail}-counts.json
+python3 -B scripts/window_cache_stats.py --delta build/full/hw19-{tail,mounted}-counts.json
+python3 -B scripts/window_cache_stats.py --delta build/full/hw19-{mount,mounted}-counts.json
+```
+
+05:48:51 截图为 68% Loading world data。05:50:14.862 系统 lowmemorykiller 记录 adj 0、critical pressure and device is low on memory，05:50:14.934 对应退出类型 LOW_MEMORY。窗口宿主 PID 16570，末次游戏采样约 530 秒，仍属 top-app。约 517.92 至 529.31 秒，系统换入 366822 页、换出 774914 页。最后一个存活样本的 GfxTotal 为 3915968 KiB。日志中可见 93 笔等待，累计请求 12868 ms，最后三个 GPU 计时约 0.224–0.252 ms。它们仅代表加载期。未确认主菜单，不能算作完整启动或两个场景的帧率结果。独立备份保留日志，复核配置后相较 hw14 初始值只有 VSync 从 1 变为 0。
+
+### hw20 重新出现 Wine 程序初始化期间持续扫描
+
+首次设置 TU_AUTOTUNE_ALGO=profiled。进程 13244，创建 tick 3070650。没有到达本次图形初始化，上一轮 54263 字节的图形日志未刷新。不能把这次启动作为驱动的图形性能对照。进程年龄约 67 至 180 秒，磁盘查询数一直是 4189，成功安装 4188，另一次前缀拒绝，完成 1 次编译。同期慢路径中的内存命中仍从 20178 增至 191871。
+
+复用 hw8 的 99 Hz 采样配置和 Wine 库分类 SQL，只更换 PID。05:54:17 和 05:54:36 采样各五秒，445 个样本有 409 个、450 个样本有 406 个落在同一开源 Wine 循环，六级调用来源统计相同。仍是三个线程、436 MiB 匿名常驻。未发现可见游戏窗口或对话框。TERM 未生效，05:55:29 复核进程创建、窗口、图形日志和线程状态后只结束本次游戏。05:55:33 Steam 完成同步，客户端正常退出。
+
+```sh
+for f in build/window/hw20-{init,repeat}; do
+    trace_processor query --format csv "$f.pftrace" -f "$f.sql"
+    trace_processor query --format csv "$f.pftrace" -f "$f-parents.sql"
+done
+python3 -B scripts/window_cache_stats.py --delta build/full/hw20-{early,term}-counts.json
+```
