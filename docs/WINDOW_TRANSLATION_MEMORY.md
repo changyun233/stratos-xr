@@ -34,3 +34,26 @@ python3 -B scripts/window_1080.py launch --pace --wsi --helper-mib 32 --steam-tr
 ```
 
 比较另一档时，安装及启动的数值都改为 64。同一份已校验的 DLL 支持两档。每个目标使用各自独立的配置文件，保留原游戏磁盘缓存。确认游戏正常退出、云同步完成并关闭 Steam 和 Wine 后，用 `python3 -B scripts/window_fex.py install-lifetime` 恢复上一个回收版，或用 `restore-view` 恢复 view。两者均不覆盖最初保存的原库。
+
+## FEX 缓存统计
+
+[独立候选](../patches/fex/window-cache-stats.patch)沿用 lifetime 版，未采用 WebHelper 的缓冲目标。候选要求独立 DLL、指定游戏进程名和本次临时环境开关同时匹配。使用 Wine 的共享映射记录固定大小的整数计数，不写路径、块地址、缓存键或游戏内容。只有 4 KiB 数据页，44 项事件各有三列，分别对应未分类、已确定的文件映射和其他来源。启用诊断会增加原子操作，整轮用作定位开销。
+
+```sh
+bash scripts/build-window-fex.sh cache-stats
+python3 -B scripts/window_fex.py install-cache-stats
+python3 -B scripts/window_1080.py install --cache-stats --pace --wsi
+python3 -B scripts/window_1080.py launch --cache-stats --pace --wsi --steam-tray \
+    --gpu-color --memory-trace --conversion-meta
+```
+
+新构建若和固定 SHA-256 不符，不会替换 `build/cache-stats-current`。安装前核对原始库备份和候选。只有 Wine 空闲时才会在下次诊断前将已识别的旧统计页移入独立备份目录。旧文件无法验证时拒绝启动。每份快照要用实际 game PID 和本轮启动记录中的 start_ticks。取样先验证进程、映射及候选摘要。仅在同一进程、同一文件且计数单调时才比较差值。
+
+```sh
+python3 -B scripts/window_cache_stats.py --capture "$pid" "$ticks" > "$before"
+# 在另一个加载里程碑再次采样
+python3 -B scripts/window_cache_stats.py --capture "$pid" "$ticks" > "$after"
+python3 -B scripts/window_cache_stats.py --delta "$before" "$after"
+```
+
+`HitInstalled` 统计已经成功安装的缓存块，`JitCompleted` 统计最终完成的编译。`PostIRRace` 表示生成 IR 后复查时另一线程已经编译完成。单次请求可以检查多个候选，写线程可以在取样后才完成。不要把候选拒绝次数等同于未命中的请求数。结束后正常关闭客户端和 Wine，在空闲容器执行 `python3 -B scripts/window_fex.py install-lifetime` 复原，再使用原来带 `--fex-lifetime` 的启动命令。

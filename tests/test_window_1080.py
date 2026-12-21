@@ -1,5 +1,6 @@
 from pathlib import Path
 import subprocess
+import struct
 import sys
 import tempfile
 import unittest
@@ -237,6 +238,47 @@ class Window1080InstallTest(unittest.TestCase):
 
     def assert_dlls(self, expected):
         self.assertEqual({name: path.read_bytes() for name, path in self.targets.items()}, expected)
+
+    def test_cache_stats_scoped_to_trial_and_existing_v1_archived(self):
+        window.install(cache_stats=True)
+        self.check_build.assert_called_with("cache-stats")
+        stats = self.root / window.BASE / "window-cache-stats-v1.bin"
+        page = struct.pack("<8sIIQ", b"FXCACHE1", 1, 44, 19).ljust(4096, b"\0")
+        container = self.root / window.HOME / ".container"
+        container.write_bytes(b'{"id":4,"envVars":""}')
+        with patch("scripts.window_hwvideo.prepare", return_value=("temp", "probe")) as prepare, \
+                patch.object(window, "start_shortcut"):
+            window.launch(cache_stats=True)
+            self.check_build.assert_called_with("cache-stats")
+            self.assertEqual(prepare.call_args.args[0], NATIVE_DESKTOP.replace(
+                b"PRESENT=1\n", b"PRESENT=1 STRATOS_FEX_CACHE_STATS=1\n"))
+            self.assertFalse(stats.exists())
+            stats.write_bytes(page)
+            window.launch(cache_stats=True)
+            self.assertFalse(stats.exists())
+            archived, = self.save.glob("cache-stats.*/window-cache-stats-v1.bin")
+            self.assertEqual(archived.read_bytes(), page)
+            stats.write_bytes(page)
+            window.launch(fex_lifetime=True)
+            self.assertEqual(stats.read_bytes(), page)
+            self.assertEqual(prepare.call_args.args[0], NATIVE_DESKTOP)
+            self.assertEqual(self.entry.read_bytes(), NATIVE_DESKTOP)
+            for bad in (bytes(4096), page[:-1], page[:-1] + b"x"):
+                stats.write_bytes(bad)
+                with self.assertRaises((ValueError, subprocess.CalledProcessError)):
+                    window.launch(cache_stats=True)
+                self.assertEqual(stats.read_bytes(), bad)
+            stats.unlink()
+            stats.symlink_to(archived)
+            with self.assertRaises(subprocess.CalledProcessError):
+                window.launch(cache_stats=True)
+            self.assertEqual(archived.read_bytes(), page)
+            self.assertEqual(prepare.call_count, 3)
+        for options in (dict(fex_lifetime=True), dict(helper_mib=32)):
+            with self.assertRaises(ValueError):
+                window.install(cache_stats=True, **options)
+        with self.assertRaises(ValueError):
+            window.shortcut(DESKTOP.replace(b"envVars=", b"envVars=stratos_fex_cache_stats=0 "))
 
     def test_helper_candidate_requires_own_build_and_isolated_profile(self):
         for target in (32, 64):

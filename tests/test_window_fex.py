@@ -203,6 +203,104 @@ class WindowFexTest(unittest.TestCase):
             fex.runtime("restore")
             self.assertEqual(self.target.read_bytes(), b"test")
 
+    def setup_cache_stats(self):
+        view, lifetime = self.setup_lifetime()
+        helper = lifetime + b"Helper"
+        stats = lifetime + fex.CACHE_STATS_MARKER
+        helper_path = self.root / "build/fibers" / fex.HELPER_BUILD / fex.BINARY
+        stats_path = self.root / "build" / fex.CACHE_STATS_BUILD / fex.BINARY
+        for path, data in ((helper_path, helper), (stats_path, stats)):
+            path.parent.mkdir(parents=True)
+            path.write_bytes(data)
+        mock = patch.multiple(fex, HELPER_SHA256=fex.sha(helper), CACHE_STATS_SHA256=fex.sha(stats))
+        mock.start()
+        self.addCleanup(mock.stop)
+        return view, lifetime, helper, stats, stats_path
+
+    def test_cache_stats_switches_both_ways_with_each_pinned_build(self):
+        view, lifetime, helper, stats, stats_path = self.setup_cache_stats()
+        fex.runtime("install-view")
+        save = self.root / fex.SAVE
+        original = save / "original.dll"
+        original_digest = save / "original.dll.sha256"
+        saved = (original.read_bytes(), original_digest.read_bytes())
+
+        for action, mode, baseline in (("restore-view", "view", view),
+                                       ("install-lifetime", "lifetime", lifetime),
+                                       ("install-helper", "helper", helper)):
+            with self.subTest(mode=mode):
+                fex.runtime(action)
+                self.assertEqual(self.target.read_bytes(), baseline)
+                with self.assertRaises(subprocess.CalledProcessError):
+                    fex.check_build("cache-stats")
+                fex.runtime("install-cache-stats")
+                fex.runtime("install-cache-stats")
+                fex.check_build("cache-stats")
+                self.assertEqual(self.target.read_bytes(), stats)
+                self.assertEqual((save / "installed").read_text().strip(), fex.sha(stats))
+                with self.assertRaises(subprocess.CalledProcessError):
+                    fex.check_build(mode)
+
+                stats_path.unlink()
+                fex.runtime(action)
+                self.assertEqual(self.target.read_bytes(), baseline)
+                self.assertEqual((save / "installed").read_text().strip(), fex.sha(baseline))
+                fex.check_build(mode)
+                self.assertEqual((original.read_bytes(), original_digest.read_bytes()), saved)
+                stats_path.write_bytes(stats)
+
+        fex.runtime("install-cache-stats")
+        fex.runtime("restore")
+        self.assertEqual(self.target.read_bytes(), b"test")
+
+    def test_cache_stats_rejects_unknown_target_marker_and_backup(self):
+        view, _, _, stats, _ = self.setup_cache_stats()
+        with self.assertRaises(subprocess.CalledProcessError):
+            fex.runtime("install-cache-stats")
+        self.assertEqual(self.target.read_bytes(), b"test")
+        fex.runtime("install-view")
+        save = self.root / fex.SAVE
+        installed = save / "installed"
+
+        self.target.write_bytes(stats)
+        fex.runtime("install-cache-stats")
+        self.assertEqual(installed.read_text().strip(), fex.sha(stats))
+        self.target.write_bytes(view)
+        fex.runtime("restore-view")
+        self.assertEqual(installed.read_text().strip(), fex.sha(view))
+
+        self.target.write_bytes(b"unknown target")
+        with self.assertRaises(subprocess.CalledProcessError):
+            fex.runtime("install-cache-stats")
+        self.assertEqual(self.target.read_bytes(), b"unknown target")
+        self.assertEqual(installed.read_text().strip(), fex.sha(view))
+        self.target.write_bytes(view)
+        installed.write_text("unknown marker\n")
+        with self.assertRaises(subprocess.CalledProcessError):
+            fex.runtime("install-cache-stats")
+        self.assertEqual(self.target.read_bytes(), view)
+        self.assertEqual(installed.read_text(), "unknown marker\n")
+        installed.write_text(fex.sha(view) + "\n")
+        backup = save / "original.dll"
+        backup.write_bytes(b"unknown backup")
+        with self.assertRaises(subprocess.CalledProcessError):
+            fex.runtime("install-cache-stats")
+        self.assertEqual(self.target.read_bytes(), view)
+        self.assertEqual(backup.read_bytes(), b"unknown backup")
+
+    def test_cache_stats_rejects_local_hash_or_diagnostic_marker_before_device_access(self):
+        _, _, _, stats, stats_path = self.setup_cache_stats()
+        for data, digest in ((stats + b"changed", fex.sha(stats)),
+                             (stats.removesuffix(fex.CACHE_STATS_MARKER), None)):
+            stats_path.write_bytes(data)
+            with patch.object(fex, "CACHE_STATS_SHA256", digest or fex.sha(data)), \
+                    patch.object(fex, "private") as device:
+                with self.assertRaisesRegex(ValueError, "Unexpected cache-stats emulator"):
+                    fex.runtime("install-cache-stats")
+                with self.assertRaisesRegex(ValueError, "Unexpected cache-stats emulator"):
+                    fex.check_build("cache-stats")
+                device.assert_not_called()
+
     def test_profile(self):
         self.assertEqual(fex.variant(self.desktop), self.desktop.replace(b"fex-window", b"fex-reuse"))
         for marker in (b"stratosWindow=1", b"mapMergeShim=1", b"libstratos_pages.so", b"fex-window"):

@@ -25,9 +25,12 @@ BINARY = Path("fexbuild/Bin/libarm64ecfex.dll")
 BUILDS = {"reuse": "window-current", "view": "view-current", "compact": "current"}
 LIFETIME_BUILD = "lifetime-current"
 HELPER_BUILD = "helper64-current"
+CACHE_STATS_BUILD = "cache-stats-current"
 HELPER_SHA256 = "c99c3bb132b763db92eb79fdf3d04f3789cfe6de5e7f9b5a753e89d4a06e381b"
 VIEW_SHA256 = "1934e9f98b319cdd1d3dc0d3bb51009a3f716fc7256b6f62e37fe9640e47327e"
 LIFETIME_SHA256 = "14e3312c088d987b50e6686fb50ffa4335ee827ec7be39c1c4602175cbca22c5"
+CACHE_STATS_SHA256 = "da71345c2440f694163da5a507ba72f21273e01b7a87df1047865c55ec677771"
+CACHE_STATS_MARKER = b"STRATOS_FEX_CACHE_STATS\0"
 DESKTOP = DRIVE + "/users/xuser/Desktop/"
 READY = CHECK + IDLE + """
 test "$(readlink files/imagefs/home/xuser)" = ./xuser-4
@@ -46,13 +49,15 @@ def sha(data):
 
 def lifetime_binary(mode):
     name, expected = {
-        "view": (BUILDS["view"], VIEW_SHA256),
-        "lifetime": (LIFETIME_BUILD, LIFETIME_SHA256),
-        "helper": (HELPER_BUILD, HELPER_SHA256),
+        "view": ("fibers/" + BUILDS["view"], VIEW_SHA256),
+        "lifetime": ("fibers/" + LIFETIME_BUILD, LIFETIME_SHA256),
+        "helper": ("fibers/" + HELPER_BUILD, HELPER_SHA256),
+        "cache-stats": (CACHE_STATS_BUILD, CACHE_STATS_SHA256),
     }[mode]
-    data = (ROOT / "build/fibers" / name / BINARY).read_bytes()
+    data = (ROOT / "build" / name / BINARY).read_bytes()
     if (sha(data) != expected or not data.startswith(b"MZ")
-            or data[64:81] != b"Wine builtin DLL\0" or b"SetSnapshotMapper" not in data):
+            or data[64:81] != b"Wine builtin DLL\0" or b"SetSnapshotMapper" not in data
+            or (mode == "cache-stats" and CACHE_STATS_MARKER not in data)):
         raise ValueError(f"Unexpected {mode} emulator for the lifetime comparison")
     return data
 
@@ -62,9 +67,9 @@ def switch_lifetime(guard, mode):
     # remains possible using the pinned digest if the candidate file disappears.
     view = lifetime_binary("view")
     new = lifetime_binary(mode) if mode != "view" else view
-    if mode == "helper":
+    if mode in ("helper", "cache-stats"):
         lifetime_binary("lifetime")
-    accepted = "|".join((VIEW_SHA256, LIFETIME_SHA256, HELPER_SHA256))
+    accepted = "|".join((VIEW_SHA256, LIFETIME_SHA256, HELPER_SHA256, CACHE_STATS_SHA256))
     original = sha((ROOT / "build/fibers/current" / BINARY).read_bytes())
     expected = sha(new)
     private(f"""
@@ -118,7 +123,8 @@ test "$(digest "$tmp")" = "$(digest "$b")"
 mv -f "$tmp" "$t"
 """)
         return
-    compare = {"install-lifetime": "lifetime", "restore-view": "view", "install-helper": "helper"}
+    compare = {"install-lifetime": "lifetime", "restore-view": "view", "install-helper": "helper",
+               "install-cache-stats": "cache-stats"}
     if action in compare:
         switch_lifetime(guard, compare[action])
         return
@@ -205,7 +211,7 @@ def helper_profile(instance, mib):
 
 
 def check_build(mode):
-    if mode in ("lifetime", "helper"):
+    if mode in ("lifetime", "helper", "cache-stats"):
         digest = sha(lifetime_binary(mode))
     else:
         digest = sha((ROOT / "build/fibers" / BUILDS[mode] / BINARY).read_bytes())
@@ -324,11 +330,12 @@ awk '/stratos-xr\\/{directory_name}\\/.*[.]foz/ {{if ($2 !~ /^r--/) exit 1; ++n}
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         description=__doc__,
-        epilog=("install-lifetime and install-helper switch between the pinned builds after install-view. "
-                "restore-view switches back to the pinned view build. restore recovers the original DLL."),
+        epilog=("install-lifetime, install-helper and install-cache-stats switch between the pinned builds "
+                "after install-view. restore-view switches back to the pinned view build. "
+                "restore recovers the original DLL."),
     )
     parser.add_argument("action", choices=["install", "install-view", "install-tuned", "install-lifetime",
-                                          "install-helper", "restore-view", "restore", *BUILDS,
+                                          "install-helper", "install-cache-stats", "restore-view", "restore", *BUILDS,
                                           "probe-on", "probe-off", "probe-view", "probe-limit"])
     args = parser.parse_args()
     try:
