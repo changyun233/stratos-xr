@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p build
 clang --target=x86_64-w64-mingw32 --sysroot="$PWD/build/mingw/usr/x86_64-w64-mingw32" \
-    -fuse-ld=lld -std=c11 -O2 -Wall -Wextra -nostdlib -mwindows -Wl,-e,mainCRTStartup \
+    -fuse-ld=lld -std=c11 -O2 -Wall -Wextra -nostdlib -mwindows -Wl,--no-insert-timestamp,-e,mainCRTStartup \
     tools/probes/window-media.c -o build/StratosMediaProbe.exe -lkernel32
 
 # Optional offline check with the original and patched ARM64X samples.
