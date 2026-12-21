@@ -13,17 +13,25 @@ MSFS 2024 (x86_64, DX12, Native OpenXR Quad-Views + FSR 2/3)
         └── 算力削减 ~78%: PICO Luna 10ms 眼动追踪 -> Quad-Views ETFR + 36->72Hz SSW
 ```
 
+## 详细设计文档
+
+完整的硬件约束分析、子模块源码级差距审计（Gap Analysis）、跨驱动 `AHardwareBuffer` 零拷贝链路、PICO Luna 眼动 Quad-Views 方案、16GB UMA 内存配额规划及四阶段里程碑路线图，请参阅：
+
+- **[docs/PORTING_PLAN.md](docs/PORTING_PLAN.md) — StratosXR 详细移植架构与实施计划**
+
 ## 目录结构
 
 ```text
 stratos-xr/
+├── docs/
+│   └── PORTING_PLAN.md # 完整架构设计、源码差距分析、16GB 内存预算与四阶段实施路线图
 ├── external/
-│   ├── WinlatorXR/   # [Submodule] git@github.com:changyun233/WinlatorXR.git (branch: cmod_bionic)
-│   └── Proton/       # [Submodule] git@github.com:changyun233/Proton.git (branch: proton_11.0, 默认非递归)
-├── bridge/           # 跨层零拷贝桥接器设计、AHardwareBuffer 互操作与 Luna 眼动 Quad-Views 胶水代码
-├── configs/          # 16GB UMA 显存防爆钳制配置 (dxvk.conf)、Oryon Gen3 FEX 配置与容器环境变量
-├── patches/          # 针对 wineopenxr 去 SteamVR 化、vkd3d-proton AHB 扩展注入等独立补丁集
-└── scripts/          # 按需浅拉取子模块、构建与设备部署脚本
+│   ├── WinlatorXR/     # [Submodule] git@github.com:changyun233/WinlatorXR.git (branch: cmod_bionic)
+│   └── Proton/         # [Submodule] git@github.com:changyun233/Proton.git (branch: proton_11.0, 默认非递归)
+├── bridge/             # 跨层零拷贝桥接器设计、AHardwareBuffer 互操作与 Luna 眼动 Quad-Views 胶水代码
+├── configs/            # 16GB UMA 显存防爆钳制配置 (dxvk.conf)、Oryon Gen3 FEX 配置与容器环境变量
+├── patches/            # 针对 wineopenxr 去 SteamVR 化、vkd3d-proton AHB 扩展注入等独立补丁集
+└── scripts/            # 按需浅拉取子模块、构建与设备部署脚本
 ```
 
 ## 子模块管理（省空间非递归策略）
