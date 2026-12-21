@@ -5,18 +5,23 @@ cd "$(dirname "$0")/.."
 root=$PWD
 src=external/WinlatorXR
 work=build/wxr
-if [[ ${1:-} == --window-present ]]; then
-    shift
-    work=build/wxr-present
-fi
+case ${1:-} in
+    --window-present) work=build/wxr-present; shift ;;
+    --window-observe) work=build/wxr-observe; shift ;;
+esac
 release=build/WinlatorXR-dawn-42.apk
 sha=94416eafc629a3a6a8937d0098c577b6020f7a5f9e25f47e3338d5accdf7eedb
 
 if [[ ! -f $src/app/src/main/cpp/OpenXR-SDK/CMakeLists.txt ||
       ! -f $src/app/src/main/cpp/sdl2/CMakeLists.txt ]]; then
+    if [[ $work == build/wxr-observe ]]; then
+        echo 'window-observe requires the existing local OpenXR-SDK and SDL2 checkouts.' >&2
+        exit 1
+    fi
     ./scripts/sync-submodules.sh --base
 fi
-if git -C "$src" submodule status | grep -E '^[-+U]'; then
+native_revisions=$(git -C "$src" submodule status)
+if grep -E '^[-+U]' <<<"$native_revisions"; then
     echo 'Unexpected native dependency revision. Run ./scripts/sync-submodules.sh --base.' >&2
     exit 1
 fi
@@ -27,14 +32,28 @@ if [[ -x /usr/lib/jvm/java-17-openjdk/bin/java ]]; then
     export JAVA_HOME=/usr/lib/jvm/java-17-openjdk
 fi
 
-mkdir -p "$work"
 if [[ ! -f "$release" ]]; then
+    if [[ $work == build/wxr-observe ]]; then
+        echo "window-observe requires the verified local release $release." >&2
+        exit 1
+    fi
     curl -fL --retry 3 -C - -o "$release.part" \
         https://github.com/WinlatorXR/WinlatorXR/releases/download/winlatorxr_dawn42/WinlatorXR-dawn-42.apk
     echo "$sha  $release.part" | sha256sum -c -
     mv "$release.part" "$release"
 else
     echo "$sha  $release" | sha256sum -c -
+fi
+if [[ $work == build/wxr-observe ]]; then
+    if [[ -L $work ]]; then
+        echo "window-observe requires a dedicated build directory at $work." >&2
+        exit 1
+    fi
+    mkdir -p "$work"
+    exec 9>"$work/.build.lock"
+    flock -n 9 || { echo 'A window-observe build is already running.' >&2; exit 1; }
+else
+    mkdir -p "$work"
 fi
 git -C "$src" ls-files --recurse-submodules -z |
     rsync -a --from0 --files-from=- --exclude='app/src/main/cpp/jniLibs/arm64-v8a/libevshim.so' "$src/" "$work/"
@@ -49,6 +68,17 @@ if [[ $work == build/wxr-present ]]; then
     sed -i 's/\r$//' "$work/app/src/main/"{cpp/winlator/gpu_image.c,java/com/winlator/cmod/xserver/extensions/PresentExtension.java}
     patch --batch --forward --fuzz=0 -d "$work" -p1 <patches/winlatorxr/window-present-lifetime.patch
     patch --batch --forward --fuzz=0 -d "$work" -p1 <patches/winlatorxr/window-present-stats.patch
+elif [[ $work == build/wxr-observe ]]; then
+    java_src="$work/app/src/main/java/com/winlator/cmod"
+    sed -i 's/\r$//' "$java_src/"{renderer/{GLRenderer,GPUImage,Texture},xserver/{Drawable,XServer,extensions/{DRI3Extension,PresentExtension,SyncExtension}}}.java
+    # rsync restores tracked files. Drop the one generated source before reapplying.
+    rm -f "$java_src/xserver/WindowPresentStats.java"
+    patch --batch --forward --fuzz=0 --no-backup-if-mismatch -d "$work" -p1 <patches/winlatorxr/window-observe.patch
+    offline=0
+    for arg in "$@"; do
+        if [[ $arg == --offline ]]; then offline=1; break; fi
+    done
+    if (( !offline )); then set -- --offline "$@"; fi
 fi
 unzip -oq "$release" assets/imagefs.tzst assets/proton-9.0-{arm64ec,x86_64}.tzst -d "$work/app/src/main"
 cd "$work"

@@ -1,0 +1,454 @@
+diff --git a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+--- a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
++++ b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+@@ -136,6 +136,7 @@
+ import com.winlator.cmod.xserver.ScreenInfo;
+ import com.winlator.cmod.xserver.Window;
+ import com.winlator.cmod.xserver.WindowManager;
++import com.winlator.cmod.xserver.WindowPresentStats;
+ import com.winlator.cmod.xserver.XServer;
+ import com.winlator.xr.io.XrRenderer;
+ import com.winlator.xr.ui.XrStartupDialog;
+@@ -645,7 +646,10 @@
+
+
+         inputControlsManager = new InputControlsManager(this);
+-        xServer = new XServer(new ScreenInfo(screenSize));
++        WindowPresentStats presentStats = !XrActivity.isEnabled(null)
++                && getFileStreamPath("window-present-stats").isFile() ? new WindowPresentStats() : null;
++        xServer = new XServer(new ScreenInfo(screenSize), presentStats);
++        if (presentStats != null) presentStats.start(row -> Log.i("WxrPresentStats", row));
+         xServer.setWinHandler(winHandler);
+
+         boolean[] winStarted = {false};
+@@ -1027,6 +1031,7 @@
+
+     @Override
+     protected void onDestroy() {
++        if (xServer != null && xServer.presentStats != null) xServer.presentStats.close();
+         if (stratosBrowser != null) stratosBrowser.close();
+         super.onDestroy();
+     }
+diff --git a/app/src/main/java/com/winlator/cmod/renderer/GLRenderer.java b/app/src/main/java/com/winlator/cmod/renderer/GLRenderer.java
+--- a/app/src/main/java/com/winlator/cmod/renderer/GLRenderer.java
++++ b/app/src/main/java/com/winlator/cmod/renderer/GLRenderer.java
+@@ -22,6 +22,7 @@
+ import com.winlator.cmod.xserver.Window;
+ import com.winlator.cmod.xserver.WindowAttributes;
+ import com.winlator.cmod.xserver.WindowManager;
++import com.winlator.cmod.xserver.WindowPresentStats;
+ import com.winlator.cmod.xserver.XLock;
+ import com.winlator.cmod.xserver.XServer;
+
+@@ -54,6 +55,8 @@
+     public int surfaceWidth;
+     public int surfaceHeight;
+     private final EffectComposer effectComposer;
++    private int presentStatsDraws;
++    private int presentStatsUploads;
+
+
+     public GLRenderer(XServerView xServerView, XServer xServer) {
+@@ -98,6 +101,13 @@
+
+     @Override
+     public void onDrawFrame(GL10 gl) {
++        WindowPresentStats stats = xServer.presentStats;
++        long started = 0;
++        if (stats != null) {
++            presentStatsDraws = 0;
++            presentStatsUploads = 0;
++            started = System.nanoTime();
++        }
+         preFrame();
+         if (effectComposer.hasEffects()) {
+             effectComposer.render();  // <-- This line applies the effects
+@@ -105,6 +115,9 @@
+             drawFrame();
+         }
+         postFrame();
++        if (stats != null && presentStatsDraws != 0) {
++            stats.recordGl(presentStatsDraws, presentStatsUploads, System.nanoTime() - started);
++        }
+     }
+
+     protected void preFrame() {
+@@ -254,8 +267,12 @@
+             if (!preDrawable(material, drawable)) return;
+
+             Texture texture = drawable.getTexture();
+-            texture.updateFromDrawable(drawable);
++            boolean uploaded = texture.updateFromDrawable(drawable);
+             renderTexture(texture, material);
++            if (xServer.presentStats != null && WindowPresentStats.isTarget(drawable.width, drawable.height)) {
++                presentStatsDraws++;
++                if (uploaded) presentStatsUploads++;
++            }
+         }
+     }
+
+diff --git a/app/src/main/java/com/winlator/cmod/renderer/GPUImage.java b/app/src/main/java/com/winlator/cmod/renderer/GPUImage.java
+--- a/app/src/main/java/com/winlator/cmod/renderer/GPUImage.java
++++ b/app/src/main/java/com/winlator/cmod/renderer/GPUImage.java
+@@ -61,12 +61,13 @@
+     }
+
+     @Override
+-    public void updateFromDrawable(Drawable drawable) {
++    public boolean updateFromDrawable(Drawable drawable) {
+         if (!isAllocated()) {
+             allocateTexture(drawable.width, drawable.height, null);
+             if (virtualData == null) drawable.setData(ByteBuffer.allocateDirect(stride * drawable.height * 4).order(ByteOrder.LITTLE_ENDIAN));
+         }
+         needsUpdate = false;
++        return false;
+     }
+
+     public short getStride() {
+diff --git a/app/src/main/java/com/winlator/cmod/renderer/Texture.java b/app/src/main/java/com/winlator/cmod/renderer/Texture.java
+--- a/app/src/main/java/com/winlator/cmod/renderer/Texture.java
++++ b/app/src/main/java/com/winlator/cmod/renderer/Texture.java
+@@ -88,22 +88,26 @@
+         this.needsUpdate = needsUpdate;
+     }
+
+-    public void updateFromBuffer(ByteBuffer data, short width, short height) {
+-        if (data == null) return;
++    // Returns true when pixels backed by a CPU ByteBuffer were passed to GL.
++    public boolean updateFromBuffer(ByteBuffer data, short width, short height) {
++        if (data == null) return false;
+
+         if (!isAllocated()) {
+             allocateTexture(width, height, data);
++            return true;
+         }
+         else if (needsUpdate) {
+             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId);
+             GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, width, height, format, GLES20.GL_UNSIGNED_BYTE, data);
+             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0);
+             needsUpdate = false;
++            return true;
+         }
++        return false;
+     }
+
+-    public void updateFromDrawable(Drawable drawable) {
+-        updateFromBuffer(drawable.getData(), drawable.width, drawable.height);
++    public boolean updateFromDrawable(Drawable drawable) {
++        return updateFromBuffer(drawable.getData(), drawable.width, drawable.height);
+     }
+
+     public boolean isAllocated() {
+diff --git a/app/src/main/java/com/winlator/cmod/xserver/Drawable.java b/app/src/main/java/com/winlator/cmod/xserver/Drawable.java
+--- a/app/src/main/java/com/winlator/cmod/xserver/Drawable.java
++++ b/app/src/main/java/com/winlator/cmod/xserver/Drawable.java
+@@ -14,6 +14,8 @@
+     public final short width;
+     public final short height;
+     public final Visual visual;
++    // Original X11 AHB pixmap width, tracked only by the opt-in Present diagnostic.
++    public short presentStatsDri3Width;
+     private Texture texture = new Texture();
+     private ByteBuffer data;
+     private Runnable onDrawListener;
+diff --git a/app/src/main/java/com/winlator/cmod/xserver/WindowPresentStats.java b/app/src/main/java/com/winlator/cmod/xserver/WindowPresentStats.java
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/java/com/winlator/cmod/xserver/WindowPresentStats.java
+@@ -0,0 +1,135 @@
++package com.winlator.cmod.xserver;
++
++import java.util.concurrent.ScheduledThreadPoolExecutor;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicLongArray;
++import java.util.function.Consumer;
++
++/** Opt-in counters. One X11 request writer and one GL callback writer per X server. */
++public final class WindowPresentStats implements AutoCloseable {
++    public static final int FENCE_NO_SYNC = 0;
++    public static final int FENCE_NONE = 1;
++    public static final int FENCE_UNKNOWN = 2;
++    public static final int FENCE_READY = 3;
++    public static final int FENCE_AFTER_POLL = 4;
++    public static final int FENCE_TIMEOUT = 5;
++    public static final int FENCE_INTERRUPTED = 6;
++
++    private static final int FLIP = 1;
++    private static final int COPY = 2;
++    private static final int COPY_OFFSET = 3;
++    private static final int COPY_WIDTH = 4;
++    private static final int COPY_HEIGHT = 5;
++    private static final int COPY_SOURCE = 6;
++    private static final int COPY_TARGET = 7;
++    private static final int COPY_PITCH_ONLY = 8;
++    private static final int SOURCE_STRIDE_MIN = 9;
++    private static final int SOURCE_STRIDE_MAX = 10;
++    private static final int TARGET_STRIDE_MIN = 11;
++    private static final int TARGET_STRIDE_MAX = 12;
++    private static final int FENCE_BASE = 13;
++    private static final int FENCE_NS = 20;
++    private static final int FENCE_MAX_NS = 21;
++    private static final int COPY_NS = 22;
++    private static final int COPY_MAX_NS = 23;
++
++    // Element zero is the sequence. All accesses are volatile; the reader skips
++    // a busy lane instead of retrying or making the writer wait.
++    private final AtomicLongArray present = new AtomicLongArray(COPY_MAX_NS + 1);
++    private final AtomicLongArray gl = new AtomicLongArray(5);
++    private ScheduledThreadPoolExecutor reporter;
++
++    public static boolean isTarget(int width, int height) {
++        return width == 1920 && height == 1080;
++    }
++
++    public void recordPresent(boolean flip, boolean offset, boolean widthMismatch, boolean heightMismatch,
++                              boolean sourceIsGpu, boolean targetIsGpu, int dri3Width, int sourceStride,
++                              int targetStride, int fence, long fenceNs, long copyNs) {
++        long sequence = begin(present);
++        add(present, flip ? FLIP : COPY, 1);
++        if (!flip) {
++            if (offset) add(present, COPY_OFFSET, 1);
++            if (widthMismatch) add(present, COPY_WIDTH, 1);
++            if (heightMismatch) add(present, COPY_HEIGHT, 1);
++            if (!sourceIsGpu) add(present, COPY_SOURCE, 1);
++            if (!targetIsGpu) add(present, COPY_TARGET, 1);
++            if (!offset && widthMismatch && !heightMismatch && sourceIsGpu && targetIsGpu
++                    && dri3Width == 1920 && sourceStride > dri3Width) {
++                add(present, COPY_PITCH_ONLY, 1);
++            }
++            add(present, COPY_NS, copyNs);
++            max(present, COPY_MAX_NS, copyNs);
++        }
++        range(present, SOURCE_STRIDE_MIN, SOURCE_STRIDE_MAX, sourceStride);
++        range(present, TARGET_STRIDE_MIN, TARGET_STRIDE_MAX, targetStride);
++        add(present, FENCE_BASE + fence, 1);
++        add(present, FENCE_NS, fenceNs);
++        max(present, FENCE_MAX_NS, fenceNs);
++        present.set(0, sequence + 2);
++    }
++
++    public void recordGl(int draws, int uploads, long callbackNs) {
++        long sequence = begin(gl);
++        add(gl, 1, 1);
++        add(gl, 2, draws);
++        add(gl, 3, uploads);
++        add(gl, 4, callbackNs);
++        gl.set(0, sequence + 2);
++    }
++
++    public synchronized void start(Consumer<String> sink) {
++        if (reporter != null) throw new IllegalStateException();
++        reporter = new ScheduledThreadPoolExecutor(1, job -> {
++            Thread thread = new Thread(job, "WindowPresentStats");
++            thread.setDaemon(true);
++            return thread;
++        });
++        reporter.scheduleWithFixedDelay(() -> {
++            String row = snapshot();
++            if (row != null) sink.accept(row);
++        }, 2, 2, TimeUnit.SECONDS);
++    }
++
++    @Override
++    public synchronized void close() {
++        if (reporter != null) reporter.shutdown();
++    }
++
++    // Called only by the reporter in the app. Numeric payload with a fixed schema.
++    String snapshot() {
++        long started = System.nanoTime();
++        StringBuilder row = new StringBuilder(384);
++        row.append(1).append(',').append(started);
++        if (!appendLane(row, present) || !appendLane(row, gl)) return null;
++        return row.append(',').append(System.nanoTime() - started).toString();
++    }
++
++    private static boolean appendLane(StringBuilder row, AtomicLongArray lane) {
++        long sequence = lane.get(0);
++        if ((sequence & 1) != 0) return false;
++        for (int i = 1; i < lane.length(); i++) row.append(',').append(lane.get(i));
++        return sequence == lane.get(0);
++    }
++
++    private static long begin(AtomicLongArray lane) {
++        long sequence = lane.get(0);
++        lane.set(0, sequence + 1);
++        return sequence;
++    }
++
++    private static void add(AtomicLongArray lane, int index, long value) {
++        lane.set(index, lane.get(index) + value);
++    }
++
++    private static void max(AtomicLongArray lane, int index, long value) {
++        if (value > lane.get(index)) lane.set(index, value);
++    }
++
++    private static void range(AtomicLongArray lane, int min, int max, int value) {
++        if (value <= 0) return;
++        long previous = lane.get(min);
++        if (previous == 0 || value < previous) lane.set(min, value);
++        max(lane, max, value);
++    }
++}
+diff --git a/app/src/main/java/com/winlator/cmod/xserver/XServer.java b/app/src/main/java/com/winlator/cmod/xserver/XServer.java
+--- a/app/src/main/java/com/winlator/cmod/xserver/XServer.java
++++ b/app/src/main/java/com/winlator/cmod/xserver/XServer.java
+@@ -23,6 +23,7 @@
+     public static final Charset LATIN1_CHARSET = Charset.forName("latin1");
+     public final SparseArray<Extension> extensions = new SparseArray<>();
+     public final ScreenInfo screenInfo;
++    public final WindowPresentStats presentStats;
+     public final PixmapManager pixmapManager;
+     public final ResourceIDs resourceIDs = new ResourceIDs(128);
+     public final GraphicsContextManager graphicsContextManager = new GraphicsContextManager();
+@@ -45,7 +46,12 @@
+     private XClient grabbingClient = null;
+
+     public XServer(ScreenInfo screenInfo) {
++        this(screenInfo, null);
++    }
++
++    public XServer(ScreenInfo screenInfo, WindowPresentStats presentStats) {
+         this.screenInfo = screenInfo;
++        this.presentStats = presentStats;
+         cursorLocker = new CursorLocker(this);
+         for (Lockable lockable : Lockable.values()) locks.put(lockable, new ReentrantLock());
+
+diff --git a/app/src/main/java/com/winlator/cmod/xserver/extensions/DRI3Extension.java b/app/src/main/java/com/winlator/cmod/xserver/extensions/DRI3Extension.java
+--- a/app/src/main/java/com/winlator/cmod/xserver/extensions/DRI3Extension.java
++++ b/app/src/main/java/com/winlator/cmod/xserver/extensions/DRI3Extension.java
+@@ -143,6 +143,7 @@
+         try {
+             GPUImage gpuImage = new GPUImage(fd);
+             Drawable drawable = client.xServer.drawableManager.createDrawable(pixmapId, gpuImage.getStride(), height, depth);
++            if (client.xServer.presentStats != null) drawable.presentStatsDri3Width = width;
+             drawable.setTexture(gpuImage);
+             client.xServer.pixmapManager.createPixmap(drawable);
+         }
+diff --git a/app/src/main/java/com/winlator/cmod/xserver/extensions/PresentExtension.java b/app/src/main/java/com/winlator/cmod/xserver/extensions/PresentExtension.java
+--- a/app/src/main/java/com/winlator/cmod/xserver/extensions/PresentExtension.java
++++ b/app/src/main/java/com/winlator/cmod/xserver/extensions/PresentExtension.java
+@@ -13,6 +13,7 @@
+ import com.winlator.cmod.xserver.Drawable;
+ import com.winlator.cmod.xserver.Pixmap;
+ import com.winlator.cmod.xserver.Window;
++import com.winlator.cmod.xserver.WindowPresentStats;
+ import com.winlator.cmod.xserver.XClient;
+ import com.winlator.cmod.xserver.XLock;
+ import com.winlator.cmod.xserver.XServer;
+@@ -139,16 +140,38 @@
+         // real wait-fence here (instead of discarding it) is what makes a zero-copy flip
+         // safe below - without it the GL consumer can sample a buffer before the producer's
+         // write to it has actually completed on the GPU.
+-        if (syncExtension != null) syncExtension.awaitFenceById(waitFence, WAIT_FENCE_TIMEOUT_MS);
+-
+-        boolean canFlip = xOff == 0 && yOff == 0
+-                && pixmap.drawable.width == content.width && pixmap.drawable.height == content.height
+-                && content.getTexture() instanceof GPUImage && pixmap.drawable.getTexture() instanceof GPUImage;
++        WindowPresentStats stats = client.xServer.presentStats;
++        boolean trace = stats != null && WindowPresentStats.isTarget(content.width, content.height);
++        int fenceStatus = WindowPresentStats.FENCE_NO_SYNC;
++        long fenceNs = 0;
++        if (syncExtension != null) {
++            if (trace) {
++                long started = System.nanoTime();
++                fenceStatus = syncExtension.awaitFenceStatus(waitFence, WAIT_FENCE_TIMEOUT_MS);
++                fenceNs = System.nanoTime() - started;
++            } else {
++                syncExtension.awaitFenceById(waitFence, WAIT_FENCE_TIMEOUT_MS);
++            }
++        }
++
++        boolean offset = xOff != 0 || yOff != 0;
++        boolean widthMismatch = pixmap.drawable.width != content.width;
++        boolean heightMismatch = pixmap.drawable.height != content.height;
++        boolean targetIsGpu = content.getTexture() instanceof GPUImage;
++        boolean sourceIsGpu = pixmap.drawable.getTexture() instanceof GPUImage;
++        boolean canFlip = !offset && !widthMismatch && !heightMismatch && targetIsGpu && sourceIsGpu;
+
+         long ust = System.nanoTime() / 1000;
+         long msc = ust / FAKE_INTERVAL;
+
++        int sourceStride = 0;
++        int targetStride = 0;
++        long copyNs = 0;
+         synchronized (content.renderLock) {
++            if (trace) {
++                sourceStride = pixmap.drawable.getStride();
++                targetStride = content.getStride();
++            }
+             if (canFlip) {
+                 // Alias content directly onto the pixmap's own buffer - do NOT reassign
+                 // pixmap.drawable's texture. The client keeps writing into this same
+@@ -182,10 +205,16 @@
+                 current.idleFence = idleFence;
+                 pendingIdles.put(windowId, current);
+             } else {
++                long started = trace ? System.nanoTime() : 0;
+                 content.copyArea((short)0, (short)0, xOff, yOff, pixmap.drawable.width, pixmap.drawable.height, pixmap.drawable);
++                if (trace) copyNs = System.nanoTime() - started;
+                 sendIdleNotify(window, pixmap, serial, idleFence);
+                 sendCompleteNotify(window, serial, Kind.PIXMAP, Mode.COPY, ust, msc);
+             }
++        }
++        if (trace) {
++            stats.recordPresent(canFlip, offset, widthMismatch, heightMismatch, sourceIsGpu, targetIsGpu,
++                    pixmap.drawable.presentStatsDri3Width, sourceStride, targetStride, fenceStatus, fenceNs, copyNs);
+         }
+     }
+
+diff --git a/app/src/main/java/com/winlator/cmod/xserver/extensions/SyncExtension.java b/app/src/main/java/com/winlator/cmod/xserver/extensions/SyncExtension.java
+--- a/app/src/main/java/com/winlator/cmod/xserver/extensions/SyncExtension.java
++++ b/app/src/main/java/com/winlator/cmod/xserver/extensions/SyncExtension.java
+@@ -5,6 +5,7 @@
+ import com.winlator.cmod.xconnector.XInputStream;
+ import com.winlator.cmod.xconnector.XOutputStream;
+ import com.winlator.cmod.xserver.XClient;
++import com.winlator.cmod.xserver.WindowPresentStats;
+ import com.winlator.cmod.xserver.errors.BadFence;
+ import com.winlator.cmod.xserver.errors.BadIdChoice;
+ import com.winlator.cmod.xserver.errors.BadImplementation;
+@@ -55,27 +56,35 @@
+      * Blocks the calling thread until the given SYNC fence is triggered by its client
+      * (e.g. a Present "wait-fence" signalling the client's GPU write to a pixmap is done).
+      * Returns immediately (true) if id is 0 (X11 "None") or already triggered.
+-     * Returns false without blocking if the fence id is unknown or the wait times out,
+-     * so a misbehaving/older client can never hang the compositor.
++     * Unknown fences are treated as ready; a timeout or interruption returns false.
+      */
+     public boolean awaitFenceById(int id, long timeoutMillis) {
+-        if (id == 0) return true;
++        int result = awaitFenceStatus(id, timeoutMillis);
++        return result != WindowPresentStats.FENCE_TIMEOUT && result != WindowPresentStats.FENCE_INTERRUPTED;
++    }
++
++    int awaitFenceStatus(int id, long timeoutMillis) {
++        if (id == 0) return WindowPresentStats.FENCE_NONE;
+
+         long deadline = System.currentTimeMillis() + timeoutMillis;
++        boolean polled = false;
+         while (System.currentTimeMillis() < deadline) {
+             synchronized (fences) {
+                 int index = fences.indexOfKey(id);
+-                if (index < 0) return true;
+-                if (fences.valueAt(index)) return true;
++                if (index < 0) return WindowPresentStats.FENCE_UNKNOWN;
++                if (fences.valueAt(index)) {
++                    return polled ? WindowPresentStats.FENCE_AFTER_POLL : WindowPresentStats.FENCE_READY;
++                }
+             }
+             try {
+                 Thread.sleep(1);
++                polled = true;
+             } catch (InterruptedException e) {
+                 Thread.currentThread().interrupt();
+-                return false;
++                return WindowPresentStats.FENCE_INTERRUPTED;
+             }
+         }
+-        return false;
++        return WindowPresentStats.FENCE_TIMEOUT;
+     }
+
+     private void createFence(XClient client, XInputStream inputStream, XOutputStream outputStream) throws IOException, XRequestError {
