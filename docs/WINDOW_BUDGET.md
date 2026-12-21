@@ -143,3 +143,17 @@ python3 -B scripts/window_alloc_report.py "$new_directory/$name" "$new_directory
 ```
 
 此采样方式有至多一个正常托盘轮询周期及两侧进程调度、文件检查等额外延迟。上例仅用于观察多秒压力事件，显式采用 0.8 秒的最大偏差包络。收到较宽样本或时钟跳变时仍会拒绝对齐。不能据此判定某帧中的事件顺序。去掉 `--tray-clock` 后启动相同托盘对照即可停用时钟应答。两个独立可执行文件均按各自的 SHA-256 校验。
+
+### 2816 MiB 节流终点对照
+
+本轮对照在分配诊断版叠加 [2816 MiB 终点补丁](../patches/vkd3d-proton/window-pace-2816.patch)。计费区间为 `[480, 2816)` MiB，仍采用每秒 96 MiB、64 MiB 突发额度、单次最多 750 ms、累计最多 20 秒。计费截止与 `pace_exhausted` 共用同一个上限。诊断 CSV 格式、各类分配计数和 paced WSI 的着色器缓存键保持原配置。
+
+```sh
+bash tests/test-window-pace-2816.sh
+bash scripts/build-window-pace-2816.sh
+sha256sum build/window-pace-2816/d3d12core.dll
+```
+
+ARM64EC 产物的 SHA-256 为 `810315fe0c350ae5025d08b115945b6b0e3565465584debb278a5fcf299cf0ca`。安装和启动对照时，在既有参数中同时使用 `--extend-pace --alloc-stats --wsi --pace`。下一轮基线的安装和启动沿用 `--alloc-stats --wsi --pace`。
+
+hw25 在普通成功分配累计 478.4–2144.8 MiB 之间缺少 54.156 秒的分配快照。此间已耗尽原来的 2048 MiB 字节计费范围，共发出 13.576 秒请求等待。进程年龄 503.91 秒时，系统可用内存已降到 490 MiB，早于最后一次等待完成。确认耗尽之后的 6.15 秒内，最低可用内存为 466 MiB，直接扫描计数增加 3018，换出计数增加 406281。新终点可使用更多尾段请求，若预约前缀相同，请求等待最多额外 6.424 秒。该数值是累计请求额度，墙钟开销、系统压力及能否更快到达菜单仍需同条件实测。

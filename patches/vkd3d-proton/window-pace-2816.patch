@@ -1,0 +1,20 @@
+--- a/libs/vkd3d/window_pace.h
++++ b/libs/vkd3d/window_pace.h
+@@ -4,7 +4,7 @@
+ #include <stdbool.h>
+ #include <stdint.h>
+
+-#define WINDOW_PACE_END_BYTES (2048ull << 20)
++#define WINDOW_PACE_END_BYTES (2816ull << 20)
+ #define WINDOW_PACE_MAX_MS 20000u
+
+ /* One reservation per direct allocation attempt. Caller serializes only
+@@ -41,7 +41,7 @@
+         p->debt_ns = p->debt_ns > elapsed ? p->debt_ns - elapsed : 0;
+     }
+
+-    /* The 1568 MiB span bounds both the product and all outstanding debt.
++    /* The 2336 MiB span bounds both the product and all outstanding debt.
+      * Round the allowance up and the byte cost down to admit exact bursts. */
+     p->debt_ns += (p->bytes - start) * 1000000000ull / rate;
+     if (p->debt_ns <= credit_ns)
