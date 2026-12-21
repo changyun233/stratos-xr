@@ -22,6 +22,7 @@ done
 CFG = DRIVE + "/users/xuser/AppData/Roaming/Microsoft Flight Simulator 2024/UserCfg.opt"
 ENTRY = DESKTOP + "Stratos1080.desktop"
 PREVIOUS_MEDIA = "8f3aab19c57195bbd80d4010f638e5ce7f42b6b15c29345feab9fac3211462ed"
+PACE_SHA256 = "a4244e04d575e7f4c6b880cd79e8c498a01ad62e0da151f976096952b0b92e62"
 WSI_SHA256 = "c7a1579bfaec509f7464209b8263522bc0bd5cc7e5cdeb47e0db09caeabaa1d1"
 LIBS = {
     "mfmediaengine.dll": ("mf/window-current", "e2ae05241e02fc28e8c9571bf50f95a7ca75de3f2768a3b4aa2e9233aecf4b88"),
@@ -62,7 +63,7 @@ def profile(data):
     return b"".join(lines)
 
 
-def shortcut(original, *, wsi=False, memory_trace=False):
+def shortcut(original, *, wsi=False, pace=False, memory_trace=False):
     rows = original.splitlines()
     required = {b"screenSize=1280x720", b"stratosWindow=1", b"mapMergeShim=1", b"container_id=4"}
     for item in required:
@@ -82,6 +83,10 @@ def shortcut(original, *, wsi=False, memory_trace=False):
             or any(k.startswith(b"VKD3D_WINDOW_") for k in keys)):
         raise ValueError("Unexpected benchmark environment")
     trace = b" VKD3D_WINDOW_WSI=1" if wsi else b""
+    if pace:
+        if wsi:
+            raise ValueError("Pacing and WSI use different DLLs")
+        trace = b" VKD3D_WINDOW_PACE=1"
     launch_env = env
     if memory_trace:
         expected = b"VKD3D_CONFIG=no_upload_hvv"
@@ -123,7 +128,9 @@ def normal_sync(desktop, driver_config):
     return b"".join(result)
 
 
-def alternate(name, *, diagnostic=False):
+def alternate(name, *, diagnostic=False, pace=False):
+    if diagnostic and pace:
+        raise ValueError("Pacing and WSI use different DLLs")
     directory, original = LIBS[name]
     data = (ROOT / "build" / directory / name).read_bytes()
     digest = sha(data)
@@ -143,7 +150,12 @@ def alternate(name, *, diagnostic=False):
     else:
         # Keep the stock and measured baseline DLLs recoverable even when
         # the diagnostic build directory has been removed.
-        accepted.add(WSI_SHA256)
+        accepted.update((WSI_SHA256, PACE_SHA256))
+        if pace:
+            data = (ROOT / "build/window-paced" / name).read_bytes()
+            if sha(data) != PACE_SHA256 or not data.startswith(b"MZ") or any(
+                    key not in data for key in (b"VKD3D_WINDOW_PRESENT", b"VKD3D_WINDOW_PACE")):
+                raise ValueError("Unrecognized allocation pacing build")
         if diagnostic:
             data = (ROOT / "build/window-wsi-diagnostic" / name).read_bytes()
             if sha(data) != WSI_SHA256 or not data.startswith(b"MZ") or any(
@@ -152,13 +164,13 @@ def alternate(name, *, diagnostic=False):
     return data, "|".join(sorted(accepted))
 
 
-def install(*, wsi=False, control=False):
+def install(*, wsi=False, pace=False, control=False):
     check_build("view")
     desktop = shortcut(private("cat " + DESKTOP + "StratosView.desktop"))
     original = private(f'test ! -L "{CFG}"; cat "{CFG}"')
     new = profile(original)
     private(f'test ! -L {SAVE}; mkdir -p {SAVE}')
-    files = {name: alternate(name, diagnostic=wsi or control) for name in LIBS}
+    files = {name: alternate(name, diagnostic=wsi or control, pace=pace) for name in LIBS}
     # Check all originals first. Independently staged files make a partial install resumable.
     private(LOCAL_PREFIX + "".join(f"""
 t={SYSTEM32}/{name}
@@ -238,7 +250,7 @@ def probe():
     raise ValueError("Media probe timed out")
 
 
-def launch(*, wsi=False, control=False, sync_normal=False, conversion_trace=False,
+def launch(*, wsi=False, pace=False, control=False, sync_normal=False, conversion_trace=False,
            conversion_meta=False, memory_trace=False):
     if __package__:
         from .window_hwvideo import prepare
@@ -253,11 +265,11 @@ def launch(*, wsi=False, control=False, sync_normal=False, conversion_trace=Fals
     if profile(raw) != raw:
         raise ValueError("Restore native resolution before starting")
     for name in LIBS:
-        expected = sha(alternate(name, diagnostic=wsi or control)[0])
+        expected = sha(alternate(name, diagnostic=wsi or control, pace=pace)[0])
         target = f"{SYSTEM32}/{name}"
         private(LOCAL_PREFIX + f'test ! -L {target}; test "$(sha256sum {target} | cut -d" " -f1)" = {expected}')
     # Measurement flags live only in this launch's private hardware profile.
-    instance = shortcut(original, wsi=wsi, memory_trace=memory_trace)
+    instance = shortcut(original, wsi=wsi, pace=pace, memory_trace=memory_trace)
     if sync_normal:
         field = private(f"""test ! -L {HOME}/.container
 grep -oE '"graphicsDriverConfig" *: *"[^"]*"' {HOME}/.container""").strip()
@@ -312,6 +324,7 @@ if __name__ == "__main__":
     parser.add_argument("action", choices=actions)
     timing = parser.add_mutually_exclusive_group()
     timing.add_argument("--wsi", action="store_true", help="use the pinned WSI build and measure queue waits")
+    timing.add_argument("--pace", action="store_true", help="pace a bounded startup burst of graphics allocations")
     timing.add_argument("--control", action="store_true", help="use the same WSI build without queue timing")
     parser.add_argument("--sync-normal", action="store_true",
                         help="launch once with the Winlator Normal frame sync policy")
@@ -325,15 +338,15 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if (args.sync_normal or args.conversion_trace or args.conversion_meta or args.memory_trace) and args.action != "launch":
         parser.error("sync, conversion and memory diagnostics only apply to launch")
-    if (args.wsi or args.control) and args.action not in ("install", "launch"):
-        parser.error("WSI options only apply to install and launch")
+    if (args.wsi or args.control or args.pace) and args.action not in ("install", "launch"):
+        parser.error("DLL options only apply to install and launch")
     try:
         if args.action == "launch":
-            launch(wsi=args.wsi, control=args.control, sync_normal=args.sync_normal,
+            launch(wsi=args.wsi, pace=args.pace, control=args.control, sync_normal=args.sync_normal,
                    conversion_trace=args.conversion_trace, conversion_meta=args.conversion_meta,
                    memory_trace=args.memory_trace)
         elif args.action == "install":
-            install(wsi=args.wsi, control=args.control)
+            install(wsi=args.wsi, pace=args.pace, control=args.control)
         else:
             actions[args.action]()
     except (OSError, subprocess.CalledProcessError, ValueError) as exc:

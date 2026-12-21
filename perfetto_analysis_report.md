@@ -568,3 +568,51 @@ LEFT JOIN stack_profile_mapping m ON m.id=f.mapping GROUP BY n,kind ORDER BY n,h
 | 90 | 0.7670 | 2.3170 | 1.9172 | 5.0012 | 2.6035 | 1.3847 | 150188 |
 
 GPU 时间戳差包含于提交等待阶段。两轮参考单线程 NEON 墙钟为 11.3820 和 11.5712 毫秒。固定合成 NV12 输入，无视频解码。实机播放还需核对协商颜色、布局、映射驱动和同时渲染时的 GPU 竞争，未把独立成绩换算为游戏收益。
+
+### hw9 正常进入 DXGI 后的内存压力
+
+12 月 22 日 03:28:25 启动 1080p 硬解对照，启用私有 vkd3d 堆预算日志。99 Hz、每段 5 秒的主线程样本按映射分类如下。匿名映射不能进一步归因为 FEX 编译、执行或特定游戏函数。
+
+| 设备时间 | 匿名 | libc | ntdll | 其他 |
+| --- | ---: | ---: | ---: | ---: |
+| 03:28:46 | 491 | 0 | 0 | 0 |
+| 03:29:19 | 413 | 20 | 17 | 3 |
+
+这一轮没有复现 hw8 中大量 mprotect_range 样本。进程年龄 54.17–55.22 秒时发现图形日志重建，随后有 2 个 DXGI 缓冲区、3 张 1920×1080 Vulkan 交换链图像和 193 帧硬解记录。第三组挂载 8.8047 秒，第四组 310.7690 秒。按相邻 5 秒轮询端点，第四组期间主线程累计执行 179.723 秒、就绪等待 80.283 秒。03:36:24 窗口显示世界数据 56%。03:37:35–37 出现 [末段申请与系统回收](docs/WINDOW_BUDGET.md)，Android lmkd 关闭应用。没有主菜单完成时间。
+
+采样配置使用 linux.perf，timebase.frequency 为 99，callstack_sampling.scope.target_pid 为 24574，duration_ms 为 5000，环形缓冲 8192 KiB。两份查询相同。
+
+```sh
+for trace in build/window/hw9-{init,transition}.pftrace; do
+    trace_processor query --format csv "$trace" -f build/window/hw9-init.sql
+done
+python3 -B scripts/window_budget.py build/full/hw9-{budget,pressure}.log \
+    --boot-record build/full/hw9.json --expect-truncation 8778 2601
+```
+
+```sql
+SELECT CASE
+ WHEN lower(m.name) GLOB '*libarm64ecfex*' THEN 'FEX'
+ WHEN lower(m.name) GLOB '*ntdll*' THEN 'ntdll'
+ WHEN lower(m.name) GLOB '*wine*so' THEN 'wine-unix'
+ WHEN lower(m.name) GLOB '*libc.so' THEN 'libc'
+ WHEN m.name GLOB '*[[]anon*' OR m.name='' THEN 'anonymous'
+ WHEN m.name IS NULL THEN 'unresolved'
+ ELSE 'other' END AS kind, COUNT(*) AS hits
+FROM perf_sample s JOIN thread t USING (utid)
+LEFT JOIN stack_profile_callsite c ON c.id=s.callsite_id
+LEFT JOIN stack_profile_frame f ON f.id=c.frame_id
+LEFT JOIN stack_profile_mapping m ON m.id=f.mapping
+WHERE t.tid=24574 GROUP BY kind ORDER BY hits DESC;
+```
+
+### 4K 原始颜色转换的容器驱动对照
+
+03:40 在无游戏、Steam 和 Wine 的空闲设备中，用同一 ELF 和图像序列、容器内配置的 Turnip 驱动运行。日志确认 Wrapper (Adreno (TM) 840)，driverVersion 0x6802063，queue 0。两组各比对 3 帧预热和所有计时帧，逐字节一致。原始结果在本机 build/color-vulkan/tu10.txt 和 tu90.txt。
+
+| 计时帧数 | 上传 ms | 提交至完成 ms | 读回 ms | 合计 ms | 合计 CPU ms | GPU 时间戳差 ms | 峰值 RSS KiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 | 0.7939 | 7.2883 | 1.8034 | 9.8857 | 2.6268 | 1.3643 | 136140 |
+| 90 | 0.8195 | 7.2783 | 1.8266 | 9.9243 | 2.6545 | 2.5563 | 136360 |
+
+90 帧 NEON 参考耗时 11.3290 ms，CPU 10.9581 ms。GPU 时间戳只能解释一部分提交等待。此对照为独立原始像素运算，未解码视频，未将其计入任何游戏帧率。

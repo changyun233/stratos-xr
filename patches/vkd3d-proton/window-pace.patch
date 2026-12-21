@@ -1,0 +1,122 @@
+--- /dev/null
++++ b/libs/vkd3d/window_pace.h
+@@ -0,0 +1,49 @@
++#ifndef VKD3D_WINDOW_PACE_H
++#define VKD3D_WINDOW_PACE_H
++
++#include <stdint.h>
++
++/* One reservation per direct allocation attempt. Caller serializes only
++ * reservation, never the following wait. All counters start at zero. */
++struct window_pace
++{
++    uint64_t bytes, last_ns, debt_ns;
++    uint32_t spent_ms;
++};
++
++static inline uint32_t window_pace_reserve(struct window_pace *p, uint64_t now_ns, uint64_t bytes)
++{
++    const uint64_t begin = 480ull << 20, end = 2048ull << 20, rate = 96ull << 20;
++    const uint64_t credit_ns = ((64ull << 20) * 1000000000ull + rate - 1) / rate;
++    uint64_t start, elapsed, wait_ms;
++
++    if (!bytes || p->bytes >= end || p->spent_ms >= 20000)
++        return 0;
++
++    start = p->bytes > begin ? p->bytes : begin;
++    p->bytes += bytes < end - p->bytes ? bytes : end - p->bytes;
++    if (p->bytes <= start)
++        return 0;
++
++    if (now_ns > p->last_ns)
++    {
++        elapsed = now_ns - p->last_ns;
++        p->last_ns = now_ns;
++        p->debt_ns = p->debt_ns > elapsed ? p->debt_ns - elapsed : 0;
++    }
++
++    /* The 1568 MiB span bounds both the product and all outstanding debt.
++     * Round the allowance up and the byte cost down to admit exact bursts. */
++    p->debt_ns += (p->bytes - start) * 1000000000ull / rate;
++    if (p->debt_ns <= credit_ns)
++        return 0;
++    wait_ms = (p->debt_ns - credit_ns + 999999) / 1000000;
++    if (wait_ms > 750)
++        wait_ms = 750;
++    if (wait_ms > 20000 - p->spent_ms)
++        wait_ms = 20000 - p->spent_ms;
++    p->spent_ms += (uint32_t)wait_ms;
++    return (uint32_t)wait_ms;
++}
++
++#endif
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -4373,8 +4373,17 @@
+     uint32_t rt_ds_type_mask;
+ };
+
++#ifdef _WIN32
++#include "window_pace.h"
++#endif
++
+ struct vkd3d_memory_info
+ {
++#ifdef _WIN32
++    bool window_pace_enabled;
++    struct window_pace window_pace;
++#endif
++
+     /* Includes normal system memory, but also resizable BAR memory.
+      * Only types which have HOST_VISIBLE_BIT can be in this domain.
+      * For images, we only include memory types which are LINEAR tiled. */
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -9772,6 +9772,18 @@
+             vkd3d_memory_info_descriptor_heap_memory_properties(&topology, device);
+     vkd3d_memory_info_init_budgets(info, &topology, device);
+     info->has_used_gpu_upload_heap = 0;
++#ifdef _WIN32
++    {
++        char enabled[16];
++
++        memset(&info->window_pace, 0, sizeof(info->window_pace));
++        info->window_pace_enabled =
++                vkd3d_get_env_var("VKD3D_WINDOW_PRESENT", enabled, sizeof(enabled)) && !strcmp(enabled, "1") &&
++                vkd3d_get_env_var("VKD3D_WINDOW_PACE", enabled, sizeof(enabled)) && !strcmp(enabled, "1");
++        if (info->window_pace_enabled)
++            INFO("Window allocation pacing enabled.\n");
++    }
++#endif
+
+     if (pthread_mutex_init(&info->budget_lock, NULL) != 0)
+         return E_OUTOFMEMORY;
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -1484,6 +1484,26 @@
+     }
+     else
+     {
++#ifdef _WIN32
++        /* Imported host memory and NO_FALLBACK chunk creation use the
++         * branches above. Never sleep under the suballocator mutex. */
++        if (device->memory_info.window_pace_enabled)
++        {
++            struct vkd3d_memory_info *memory = &device->memory_info;
++            uint32_t wait_ms, spent_ms;
++
++            pthread_mutex_lock(&memory->budget_lock);
++            wait_ms = window_pace_reserve(&memory->window_pace,
++                    vkd3d_get_current_time_ns(), memory_requirements.size);
++            spent_ms = memory->window_pace.spent_ms;
++            pthread_mutex_unlock(&memory->budget_lock);
++            if (wait_ms)
++            {
++                INFO("Window allocation wait %u ms, cumulative %u ms.\n", wait_ms, spent_ms);
++                Sleep(wait_ms);
++            }
++        }
++#endif
+         hr = vkd3d_allocate_device_memory(device, memory_requirements.size, type_flags,
+                 type_mask, &flags_info, allocation->heap_type == D3D12_HEAP_TYPE_UPLOAD, &allocation->device_allocation);
+     }
