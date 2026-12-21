@@ -128,13 +128,14 @@ trace_processor query build/xr/msfs-flat.pftrace -f tools/xr/pressure.sql
 
 ## 系统窗口和 FEX 缓存
 
-2026-12-21 晚，USB ADB，独立测试容器和已有桌面 Steam 授权。保持 1280×720、Turnip V37、VKD3D SPIR-V 缓存、FEX 2610、MaxInst 500、多块翻译和 TSO。新 APK 使用系统窗口，不创建 OpenXR 会话。只对 MSFS 启用独立的 FEX 代码缓存，参见[启动说明](docs/PHASE1.md#游戏代码缓存试验)。以下只比较 VFSTimings.csv 第四组命令，时间单位为秒。
+2026-12-21 晚，先用 USB ADB，后切换无线 ADB，使用独立测试容器和已有桌面 Steam 授权。保持 1280×720、Turnip V37、VKD3D SPIR-V 缓存、FEX 2610、MaxInst 500、多块翻译和 TSO。新 APK 使用系统窗口，不创建 OpenXR 会话。只对 MSFS 启用独立的 FEX 代码缓存，参见[启动说明](docs/PHASE1.md#游戏代码缓存试验)。以下只比较 VFSTimings.csv 第四组命令，时间单位为秒。
 
 | 运行 | 主执行 | 系统更新 | 通知广播 | 挂载合计 |
 | --- | ---: | ---: | ---: | ---: |
 | Linux 主机 Proton | 31.765 | 0.898 | 7.499 | 40.163 |
 | 21:22 独占虚拟屏 | 353.423 | 1.954 | 31.821 | 387.198 |
 | 21:59 系统窗口，首次完整挂载 | 180.053 | 1.747 | 15.357 | 197.157 |
+| 22:40 系统窗口，已有缓存，临时 sysmem | 377.820 | 2.280 | 35.542 | 415.643 |
 
 21:56:47 第一次创建进程，21:57:34 Wine 报 0xc0000005，未进入 D3D12 初始化，留下约 10 MiB 缓存。21:59:09 由同一 Steam 会话重试。第四组于游戏计时 259.570 秒完成。挂载耗时缩短约 49.1%，仍是主机的 4.91 倍。窗口、系统负载、缓存热度与 CPU 频率不同，无法将差值全部归因于 FEX。22:06:23 系统以 LOW_MEMORY 结束调试应用。最后一份游戏报告为第 6630 帧。此轮没有确认可操作的主菜单。
 
@@ -157,3 +158,48 @@ trace_processor query build/xr/msfs-flat.pftrace -f tools/xr/pressure.sql
 22:16 临时在测试快捷方式中使用 `TU_DEBUG=noconform,sysmem`，只切换 Turnip 渲染模式。第一次 Steam 已自动登录但没有创建游戏。客户端正常退出后，将网页的 Cache、GPUCache 和 Code Cache 移到同一容器的私有备份目录，保留账户数据。22:19:51 创建游戏进程。已通过进程环境确认 sysmem 生效，未更改系统驱动。
 
 22:22:49 Android 的焦点在 XServerDisplayActivity 上，Wine 输入桌面却为 Default，AceApp 在 shell。22:23:19 用 `scripts/live-probe.sh focus` 恢复并复查。该独立探针的导入表包含 SwitchDesktop 和 SetForegroundWindow，不包含 SendInput。22:24:15 SurfaceFlinger 列出最近 127 次提交，跨度 2.833 秒。这是窗口提交频率，不能证明画面内容或实际游戏帧率。截至 22:27:03 同一进程只完成两组 VFS 命令，游戏报告仍为 BOOT_INIT，未发现本轮 VKD3D 设备丢失。此结果不计入大型挂载或菜单耗时。sysmem 没有作为默认设置提交。
+
+### 无线 ADB 复测
+
+PICO CLI 空间截图确认之前停在意外退出提示。22:35:49 Android 记录应用在后台因 CPU 使用过高退出（EXCESSIVE RESOURCE USAGE / EXCESSIVE CPU USAGE）。22:38:46 左右重新启动同一窗口和测试容器，Steam 自动登录。22:39:32 观察到游戏进程，22:40:23 Wine 报 `0xc0000005`，该进程退出。本次保留 V37、sysmem、SPIR-V 和 FEX 缓存，没有启动 VR。
+
+22:40:36 在同一 Steam 会话中观察到重试进程。22:42:11 复查 Wine 输入桌面已从 Default 切回 shell。22:42:18 的截图中能看到 Continue / Safe Mode，游戏窗口探针同时报告 `dialogs=0`。用窗口四角做透视变换，系统键盘按钮中心的回投误差小于 1 像素。直接触摸后确认来宾鼠标落在 Continue 中间，但光标隐藏。只在前台为游戏、指针在已校准按钮内时，通过临时探针向 Wine 发送相对鼠标移动。截图确认 Continue 已高亮，22:44:31 点击。没有自动选择启动选项的常驻逻辑。
+
+从首次观察到该进程至点击约 235 秒，包含游戏初始化和至少 133 秒的提示等待与校准。以下时间从点击开始计，另用游戏内部 VFS 记录比较挂载。截图时刻是观测上界。
+
+| 设备时间 | 点击后 | 画面 |
+| --- | ---: | --- |
+| 22:44:43 | 12 秒 | 2% Registering packages |
+| 22:45:17 | 46 秒 | 7% Activating packages |
+| 22:46:32 | 121 秒 | 9% Activating packages |
+| 22:47:39 | 188 秒 | 11% Activating packages |
+| 22:48:36 | 245 秒 | 12% Activating packages |
+| 22:50:19 | 348 秒 | 15% Activating packages |
+| 22:51:25 | 414 秒 | 19% Loading packages content |
+| 22:52:07 | 456 秒 | 37% Loading SimObjects，623 / 1229 |
+| 22:52:36 | 485 秒 | 48% Loading SimObjects，1148 / 1229 |
+| 22:53:02 | 511 秒 | 50% Loading world data |
+| 22:53:36 | 545 秒 | 67% Loading world data |
+| 22:54:14 | 583 秒 | 68% Loading world data |
+| 22:55:17 | 646 秒 | 78% Loading unusually long，已生成 Report-loading.toml |
+
+约 22:51:39 第四组挂载结束，游戏时钟为 10m:08s.932ms。该组耗时 415.6428 秒，是 Linux 主机同组的 10.35 倍。两端的 build 不完全一致。主执行耗时相差 346.055 秒，占这一组总差值的 92.2%。本轮未复现 21:59 的 197.157 秒，不能据此推断缓存使启动稳定提速。22:52:15 的 window-postmount.pftrace 中主线程只有 9 / 102 个有效叶帧在 FEX 段，需将挂载前后的开销分别分析。
+
+22:47:29 采样时，游戏报告已有 350 秒未更新，仍显示第 0 帧和 BOOT_INIT。画面和主线程 CPU 时间均在推进。第三组 VFS 用时 8.3332 秒。FEX 的两个缓存文件仍由该进程打开。22:45:52 的 window-continue.pftrace 中主线程 218 / 295 个有效叶帧落在 FEX 段，22:49:35 的 activate-late.pftrace 中为 154 / 202。两次最大的已识别 FEX 热点都是 ConstrainedRAPass::Run。
+
+22:47:52 的 continue-pressure.pftrace 留下 5.953 秒调度数据。主线程在 CPU 0–5 共运行 3.307 秒，可运行但等待调度 2.042 秒。渲染线程运行 3.912 秒，游戏的 8 个 av:h264 解码线程并行合计运行 6.223 个 CPU 秒。系统在 5.862 秒内换入 377 页，换出 2243 页，kswapd0 占用约 57 毫秒。此次采样期间换页远少于 22:11 的采样。两个片段的相对启动进度、负载和设备状态不完全一致，无法将差异归因于单一配置。
+
+### 普通窗口加载后期的内存峰值
+
+22:54:26 的 window-world.pftrace 中主线程有 38 / 180 个有效叶帧在 FEX 段。22:54:48 进程报告 `LOADING_FULLCHAPTER`，帧计数 12556。至 22:55:07 的 19 秒里，该进程 `read_bytes` 增加约 913 MiB，可能包含换页相关的读取。22:55:31 观察到 `GlobalFlowLevelState_G::LastFrameInState`，帧计数 12782。未确认菜单画面。
+
+| 时间 | 系统可用 MiB | 系统剩余交换空间 MiB | 游戏 RssAnon MiB | 游戏 VmSwap MiB | Steam 及网页进程 RssAnon + VmSwap MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 22:55:00 | 247 | 10116 | 2304 | 3371 | 3679 |
+| 22:55:05 | 1219 | 8767 | 908 | 4840 | 3679 |
+| 22:55:25 | 853 | 7698 | 220 | 6034 | 3678 |
+| 22:55:41 | 867 | 6493 | 118 | 6755 | 3678 |
+
+22:55:44 系统记录 `swap_low:1` 和 `POLICY_SWAP_THEN_KILL`，随后以 critical pressure 为由关闭 Winlator。22:55:45.357 Android 记录 `LOW_MEMORY`，importance 为 100。从 Continue 至退出约 11 分 14 秒。末次仍有 6493 MiB 剩余交换空间，不能据此判断还能分配多少 GPU 内存。表中最后一列包含大量已换出的页，不可当作等量物理内存。后续可用 [watch 命令](docs/PHASE1.md#运行状态)同步观察两类进程的常驻及换出量。
+
+测试结束后将试验快捷方式备份至容器私有目录，移除其临时 `TU_DEBUG=noconform,sysmem`，保留普通窗口、FEX 和 SPIR-V 缓存。未调整系统回收策略、图形内存限额或 VR 配置。临时探针与空间截图已清理。

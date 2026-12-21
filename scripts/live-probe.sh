@@ -9,8 +9,8 @@ case "${1:-window}" in
     mirror-small) exe=StratosMirror.exe; report=mirror.txt ;;
     mirror-restore) exe=StratosRestore.exe; report=mirror.txt ;;
     sm67) exe=StratosSM67.exe; report=sm67.txt ;;
-    progress) exe= ;;
-    *) echo 'Usage: scripts/live-probe.sh [window|focus|sm67|progress|toggle-vr|mirror-small|mirror-restore] [SERIAL]' >&2; exit 2 ;;
+    progress|watch) exe= ;;
+    *) echo 'Usage: scripts/live-probe.sh [window|focus|sm67|progress|watch|toggle-vr|mirror-small|mirror-restore] [SERIAL]' >&2; exit 2 ;;
 esac
 serial=${2:-$(adb get-serialno)}
 device=(adb -s "$serial")
@@ -37,16 +37,23 @@ if [[ -z $exe ]]; then
     # /proc/stat is readable to adb shell but unavailable to the application.
     boot=$("${device[@]}" shell -T "grep '^btime ' /proc/stat" | awk '{print $2}')
     [[ $boot =~ ^[0-9]+$ ]] || { echo 'Cannot read system boot time' >&2; exit 1; }
+    if [[ $1 == watch ]]; then
+        # Stream to the host so a low-memory kill cannot erase the final samples.
+        exec "${device[@]}" "${app[@]}" sh -es "$pid" "$boot" < tools/android/watch-boot.sh
+    fi
     "${device[@]}" "${app[@]}" sh -es "$pid" "$boot" <<'PROGRESS'
 date
 grep -E '^(MemAvailable|SwapFree):' /proc/meminfo
-grep -E '^(VmRSS|VmSwap|Threads):' "/proc/$1/status"
-awk '{print "Main thread CPU time (ms):",int($1/1000000)}' "/proc/$1/schedstat"
+grep -E '^(VmRSS|RssAnon|VmSwap|Threads):' "/proc/$1/status"
+awk '{print "Main thread CPU time (ms):",int($1/1000000)
+      print "Main thread runnable wait (ms):",int($2/1000000)}' "/proc/$1/schedstat"
 # Previous reports survive a relaunch until the corresponding subsystem starts.
 # Remove pid and the parenthesized comm (which can contain spaces) before taking
 # field 22, the process start time in clock ticks since boot.
 ticks=$(getconf CLK_TCK)
 start=$(sed 's/^.*) //' "/proc/$1/stat" | awk -v boot="$2" -v hz="$ticks" '{printf "%.0f", boot + int($20/hz)}')
+test -n "$start"
+echo "Game process age (s): $(($(date +%s) - start))"
 current_file() {
     test -f "$1" && test "$(stat -c %Y "$1")" -ge "$start"
 }
@@ -77,12 +84,15 @@ for f in ROLLINGCACHE.CCC Packages/StreamedPackages; do
 done
 if current_file VFSTimings.csv; then
     wc -c VFSTimings.csv
-    awk '/Command list .* in total took/{++n; last=$(NF-1)}
-         END{if(n) print "Completed VFS lists:", n, "last (s):", last}' VFSTimings.csv
+    awk '/Command list .* in total took/{++n; last=$(NF-1); at=$1}
+         END{if(n) print "Completed VFS lists:", n, "last (s):", last, "game clock:", at}' VFSTimings.csv
+    echo "VFS file age (s): $(($(date +%s) - $(stat -c %Y VFSTimings.csv)))"
+else
+    echo "Waiting for this process to write VFSTimings.csv"
 fi
 report=AsoboReport-RunningSession.txt
 if current_file "$report" && test -s "$report"; then
-    ls -l "$report"
+    echo "Game report age (s): $(($(date +%s) - $(stat -c %Y "$report")))"
     grep -E '^(Where|FrameCount|TimeSpentRunningMs|LastStates|ExitApp)=' "$report" | cut -c1-160
 fi
 PROGRESS

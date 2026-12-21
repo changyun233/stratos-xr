@@ -136,6 +136,8 @@ pico-cli capture screenshot --spatial --device "$ANDROID_SERIAL" --size 1920x108
 
 本机在 PICO OS 6.3.3 上调用 Android `screencap` 失败，指定 Winlator 的 `--layer-id` 返回 -1010。使用[官方空间截图命令](https://developer.picoxr.com/document/pico-cli/command-reference/)后能直接看到游戏内的 Continue / Safe Mode 提示。测试结束且已接回 USB 时，`adb -s "$ANDROID_SERIAL" usb` 可以将 adbd 切回 USB 模式。
 
+上轮异常退出后，启动视频上可能有一个由游戏绘制的选择框。`window` 返回 `dialogs=0` 时仍可能看到它。普通启动要选 **Continue**。若光标隐藏，先检查 Wine 焦点，再移动鼠标，确认 Continue 高亮后再点击。此次真机测试中，直接触摸能把 Wine 指针移到正确位置，但游戏直到收到相对鼠标移动才显示光标和按钮高亮。空间截图随头部姿态变化，不要直接复用像素坐标。
+
 ### 游戏代码缓存试验
 
 在已按本文配置好的轻量容器中，使用更新的 APK 和 FEX 2610 执行以下命令。此选项只改变转译缓存，不改变该容器的 Xbox 登录支持。
@@ -228,6 +230,17 @@ serial=$(adb get-serialno)
 ./scripts/live-probe.sh sm67
 ```
 
-`progress` 只读当前活跃容器，可重复运行以比较主线程 CPU 时间、流式内容占用、滚动缓存与最近一次报告。不会启动额外的 Wine 客户端。后两条需等待游戏已创建交换链。`window` 对可见的 `AceApp` 发送一次 `WM_NULL`，最多等待两秒，可判断消息循环是否响应。自测结果和日志保存在容器的 `C:\stratos-xr`。状态脚本只打印 Asobo 报告中的阶段、版本、时间和帧数，请注意报告时间，启动过程中可能仍显示上轮结果。勿公开完整报告、账号文件或 Wine 日志。
+若要记录本次启动，游戏进程创建后运行以下命令。命令以 5 秒为采样间隔，只跟踪当前进程。游戏退出或按 Ctrl+C 时停止。无线断线后可重新执行，使用新的输出文件。
+
+```bash
+mkdir -p build/window
+./scripts/live-probe.sh watch | tee "build/window/boot-$(date +%s).txt"
+```
+
+输出为以空格分隔的数值。内存单位为 MiB，分别列出系统可用内存、剩余交换空间，以及游戏和 Steam 客户端进程的匿名常驻内存与换出量。两者相加也不等于物理内存占用。共享库和 GPU 分配没有计入匿名常驻内存。无数据或只有旧报告时显示 `-`。若系统因内存压力关闭应用，主机仍保留已收到的样本。可用 `adb shell dumpsys activity exit-info com.winlator.cmod` 核对相应时间的退出原因。
+
+`progress` 只读当前活跃容器，无需启动额外的 Wine 客户端。它会跳过进程启动前写入的报告。对照进程运行秒数、主线程累计 CPU 时间与可运行状态下的等待时间，可以区分执行和等待调度。VFS 行给出已完成组数、最后一组的耗时和结束时的游戏时钟。文件年龄表示距离上次写入的秒数。加载视频正常播放时，游戏报告也可能几分钟不更新，不能用报告的第 0 帧判定黑屏。
+
+`window` 和 `sm67` 需等待游戏已创建交换链。`window` 对可见的 `AceApp` 发送一次 `WM_NULL`，最多等待两秒，可判断消息循环是否响应。自测结果和日志保存在容器的 `C:\stratos-xr`。勿公开完整报告、账号文件或 Wine 日志。
 
 用 `./scripts/steam-qr.py --launch --debug-session` 启动时，`StratosNetHost.exe` 先启动 Dock，约 18 秒后在同一应用环境下发出浏览器测试和匿名 HTTPS 请求。`phase1.py status` 中的 `browser=requested` 仅表示 Wine 接受了请求。用 `adb logcat -s StratosBrowser:I` 观察本轮的 `ready` 和 `probe received` 可确认请求到达 Android。测试地址被本地消费，不会打开网页。普通启动直接执行 `dockhost.exe`，不运行这些测试。
