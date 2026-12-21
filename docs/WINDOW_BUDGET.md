@@ -88,3 +88,58 @@ python3 -B scripts/check-window-alloc-stats.py --require-final /path/to/window-a
 - 成功 Present 最多每秒写一行，正常销毁写出最终快照。两个样本之间的短暂峰值由累计峰值保留。若成功 Present 中断，后续采样或正常销毁才会补出这段的累计数。分配路径只更新计数。这些数字描述显式 Vulkan 内存大小，物理驻留仍用设备侧数据核对。
 
 采集结束后在空闲容器中执行 `install --pace --wsi` 切回原 paced WSI 版本，或执行不带选项的 `install` 切回常规 1080p 版本。`restore` 使用已校验的原 DLL 和画质备份，即使本地诊断构建目录已移除。
+
+### 离线分配和压力对照
+
+`window_budget.py` 继续按文件偏移分析旧版逐笔预算日志。新 [window_alloc_report.py](../scripts/window_alloc_report.py) 使用分配诊断 CSV、同轮系统压力日志和 PICO 启动记录。它复用现有 CSV 校验器。保留分配 CSV 原始文件名，按一个 D3D12 设备流单独分析。首轮或运行中的本地快照都可读取，尾部未结束的行会标记并忽略。
+
+```sh
+python3 -B scripts/window_alloc_report.py window-alloc-1388-1-30099000.csv pressure.log pico.json \
+  --clock-anchors anchors.json > alloc-report.json
+```
+
+分配 CSV 的时间来自 Windows 的 `QueryPerformanceCounter` 和 `QueryPerformanceFrequency`。vkd3d 将计数器换算为整数纳秒。PICO 压力日志的 `/proc/uptime` 和启动记录属于 `CLOCK_BOOTTIME`。Wine 在本地源码中优先用 `CLOCK_MONOTONIC_RAW` 为 QPC 提供时基。在无法直接证明实际换算关系时保留两个独立时钟。文件名中的 tick 和两个日志数值相近均不足以对齐。
+
+采集侧可在同一 Wine 会话运行无窗口 QPC 探针。只输出一次同步读取的计数器，按 [idle 探针](../tools/probes/idle-window.c#L107)的整数公式换算纳秒。一次锚点以前置 `pico_boot.py --clock` 结果的 `observed.earliest_ns`、同步 QPC 结果、后置 `--clock` 结果的 `observed.latest_ns` 构成。前后复核目标的 Android PID、启动 tick 和 Wine 会话。不要用事后读取分配或呈现日志的时间当作同步 QPC 采样。建议加载期间每 30–60 秒取一组。最早的锚点可以晚于第一条分配记录，已有两个可靠锚点即可分析局部区间。
+
+`anchors.json` 的版本 1 字段如下。示例数值与摘要占位符需用同轮结果替换。摘要按提交给分析器的本地副本全部字节计算。压力日志为全机数字，源文件没有 PID。文件名、摘要和进程身份用于复核采集侧提供的同轮关系。
+
+```json
+{
+  "schema_version": 1,
+  "alloc_clock": "wine-qpc-ns",
+  "pressure_clock": "CLOCK_BOOTTIME",
+  "pid": 30658,
+  "start_ticks": 3005574,
+  "alloc_file": "window-alloc-1388-1-30099000.csv",
+  "alloc_sha256": "<allocation snapshot SHA-256>",
+  "pressure_sha256": "<pressure snapshot SHA-256>",
+  "anchors": [
+    {"qpc_ns": 30108000000000, "boottime": {"earliest_ns": 30108000000000, "latest_ns": 30108030000000}},
+    {"qpc_ns": 30148000000000, "boottime": {"earliest_ns": 30148000000000, "latest_ns": 30148030000000}}
+  ]
+}
+```
+
+- 相邻锚点最多相隔 120 秒，偏移包络默认最多 0.1 秒。分别可用 `--anchor-gap` 与 `--max-offset-width` 调整。保留整个偏移包络，不拟合偏移，也不外推到首尾锚点之外。区间内未观测到的时钟跳变仍是限制。时钟明显漂移或采集停顿时应重取更密的锚点。
+- `allocation.events` 给出总峰值、各类峰值和计费耗尽首次可见的前后 QPC 采样界。首行已出现的事件缺少下界。最后一次等待返回由生产者直接记录 QPC，可单独定位。耗尽位表示某个计费上限已到，具体上限未由 CSV 区分。累计等待毫秒可能跨线程重叠，不能代替墙钟。`unmatched_frees` 非零提示账本归因存在不一致。
+- `alignment.windows` 只保留可靠锚点和未中断分配观测的交集。压力统计只使用时间界完整落在安全交集内的样本。局部窗口列出实际采到的分配行及它们的最大存量。累计峰值仍可能发生在窗口开始前。事件跨过分配空档时只保留宽界。分配及压力的空档阈值默认均为 2.5 秒，可分别用 `--alloc-gap` 与 `--pressure-gap` 调整。系统累计计数的差分不会跨过空档、重置或缺项。
+- 缺少可靠锚点或共同覆盖时，返回码为 2，JSON 仍保留独立的 QPC 分配统计及 BOOTTIME 压力统计。局部对齐成功时返回码为 0，窗口之外的事件和被剔除的锚点区间仍可查。明确分配与导入字节反映 Vulkan 账本，系统压力读数反映全机。两者无法直接换算为游戏的物理内存或推定 LMKD 原因。
+
+### 用独立托盘程序采集配对时钟
+
+只在已授权的独立 Steam 测试容器中启用。测试构建为 `ClockStratosTray.exe`。它沿用原来的半秒检查周期，只有读到新请求才查询 QPC 并向同轮新建的应答文件追加 8 字节小端纳秒值。普通 `StratosTray.exe` 不含此功能。每个请求由 Android shell 读取前后的 `/proc/uptime` 括住。应用自身只读写私有目录。脚本核对游戏持有的分配文件、创建 tick、托盘打开的请求和应答文件、序号和完整行。采样失败时停止，已有完整记录可用于局部分析。导出会再次核对分配 CSV 的设备号和 inode。压力日志由调用端从本轮同 PID 的监视器提供。
+
+```sh
+bash scripts/build-window-tray.sh clock
+python3 -B scripts/window_1080.py install --pace --wsi --alloc-stats --fex-lifetime
+python3 -B scripts/window_1080.py launch --pace --wsi --alloc-stats --fex-lifetime \
+    --steam-tray --tray-clock --gpu-color --conversion-meta
+# 取本次游戏进程的启动 JSON、分配 CSV 原文件名以及同轮的全机压力日志
+python3 -B scripts/window_alloc_clock.py "$boot" "$pairs" capture "$name" --samples 18 --interval 30
+python3 -B scripts/window_alloc_clock.py "$boot" "$pairs" export "$pressure" "$new_directory"
+python3 -B scripts/window_alloc_report.py "$new_directory/$name" "$new_directory/pressure.log" "$boot" \
+    --clock-anchors "$new_directory/anchors.json" --max-offset-width 0.8
+```
+
+此采样方式有至多一个正常托盘轮询周期及两侧进程调度、文件检查等额外延迟。上例仅用于观察多秒压力事件，显式采用 0.8 秒的最大偏差包络。收到较宽样本或时钟跳变时仍会拒绝对齐。不能据此判定某帧中的事件顺序。去掉 `--tray-clock` 后启动相同托盘对照即可停用时钟应答。两个独立可执行文件均按各自的 SHA-256 校验。

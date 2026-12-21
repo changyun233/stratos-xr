@@ -307,6 +307,20 @@ class Window1080InstallTest(unittest.TestCase):
                 with self.assertRaises(subprocess.CalledProcessError):
                     window.launch(wsi=True, pace=True)
                 start.assert_called_once()
+                for opts in (options, {"steam_tray": True}):
+                    with self.assertRaises(ValueError):
+                        window.launch(**opts, tray_clock=True)
+                clock = self.root / "build/window-tray/ClockStratosTray.exe"
+                clock.parent.mkdir()
+                clock.write_bytes(b"MZclock")
+                with patch.object(window, "CLOCK_TRAY_SHA256", fex.sha(b"MZclock")):
+                    window.launch(**options, tray_clock=True, steam_tray=True)
+                    self.assertEqual(prepare.call_args.args[0], window.shortcut(DESKTOP, **options).replace(
+                        b"StratosUITest.exe", b"ClockStratosTray.exe"))
+                    clock.write_bytes(b"MZother")
+                    with self.assertRaises(ValueError):
+                        window.launch(**options, tray_clock=True, steam_tray=True)
+                    self.assertEqual(start.call_count, 2)
             self.assertEqual(container.read_bytes(), original_container)
             for flags, data in (({"pace": True, "wsi": True}, paced_wsi),
                                 ({"pace": True, "control": True}, paced_wsi), ({"pace": True}, paced),

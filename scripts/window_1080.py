@@ -24,6 +24,7 @@ CFG = DRIVE + "/users/xuser/AppData/Roaming/Microsoft Flight Simulator 2024/User
 ENTRY = DESKTOP + "Stratos1080.desktop"
 SWAPCHAIN_IMAGES = b"VKD3D_SWAPCHAIN_IMAGES"
 TRAY_SHA256 = "e7001bf78e4b7f3d0c8d7c9098027abd4d45886ef4caf6de25f9151753a3f802"
+CLOCK_TRAY_SHA256 = "838750bd4c2ed819781684e521782ccc80d4cc316b3d06df0de11059b996e4b0"
 PREVIOUS_MEDIA = "8f3aab19c57195bbd80d4010f638e5ce7f42b6b15c29345feab9fac3211462ed"
 PACE_WSI_SHA256 = "2a1be4935f3318211e4ee648484f3c3f9cf01b021f6b5f88091178806f97f276"
 ALLOC_STATS_SHA256 = "04877b0c4d7ddfe3a86b43e6b51ffddadb67d1aaa490228c604a2256854c3c6b"
@@ -317,7 +318,7 @@ def probe():
     raise ValueError("Media probe timed out")
 
 
-def tray_launcher(instance):
+def tray_launcher(instance, *, clock=False):
     """Change only this run's executable and its window class reference."""
     old = b"StratosUITest.exe"
     rows = instance.splitlines()
@@ -327,11 +328,12 @@ def tray_launcher(instance):
             or (classes and classes[0] != b"StartupWMClass=" + old)
             or instance.count(old) != 1 + len(classes)):
         raise ValueError("Expected a single test launcher in Exec")
-    data = (ROOT / "build/window-tray/StratosTray.exe").read_bytes()
-    if sha(data) != TRAY_SHA256:
+    name = "ClockStratosTray.exe" if clock else "StratosTray.exe"
+    data = (ROOT / "build/window-tray" / name).read_bytes()
+    if sha(data) != (CLOCK_TRAY_SHA256 if clock else TRAY_SHA256):
         raise ValueError("Unexpected tray launcher")
-    stage(BASE + "/StratosTray.exe", data)
-    return instance.replace(old, b"StratosTray.exe")
+    stage(BASE + "/" + name, data)
+    return instance.replace(old, name.encode("ascii"))
 
 
 def check_container_overrides(*, profiled=False):
@@ -385,7 +387,9 @@ mv {path} "$dest/"
 def launch(*, wsi=False, pace=False, control=False, alloc_stats=False, sync_normal=False, conversion_trace=False,
            conversion_meta=False, memory_trace=False, gpu_color=False, fex_lifetime=False, steam_tray=False,
            helper_mib=None, four_images=False, blit_timing=False, profiled=False, cache_stats=False, link_stats=False,
-           l1_layout=False):
+           l1_layout=False, tray_clock=False):
+    if tray_clock and not (steam_tray and alloc_stats):
+        raise ValueError("Clock samples require the allocation diagnostic and tray launcher")
     require_alloc_stats(alloc_stats, wsi, pace, control)
     if __package__:
         from .window_hwvideo import prepare
@@ -413,7 +417,7 @@ def launch(*, wsi=False, pace=False, control=False, alloc_stats=False, sync_norm
     if cache_stats or link_stats:
         archive_cache_stats()
     if steam_tray:
-        instance = tray_launcher(instance)
+        instance = tray_launcher(instance, clock=tray_clock)
     if sync_normal:
         field = private(f"""test ! -L {HOME}/.container
 grep -oE '"graphicsDriverConfig" *: *"[^"]*"' {HOME}/.container""").strip()
@@ -490,6 +494,8 @@ if __name__ == "__main__":
                         help="use the verified Adreno raw color filter in a new private profile")
     parser.add_argument("--steam-tray", action="store_true",
                         help="start the existing signed-in Steam client with -silent for this launch")
+    parser.add_argument("--tray-clock", action="store_true",
+                        help="allow fresh QPC readings in the diagnostic Steam tray launcher")
     video = parser.add_mutually_exclusive_group()
     video.add_argument("--conversion-trace", action="store_true",
                        help="report the first two converters downstream of the hardware decoder")
@@ -504,6 +510,8 @@ if __name__ == "__main__":
     parser.add_argument("--turnip-profiled", action="store_true",
                         help="use the profiled Turnip autotune algorithm for this launch")
     args = parser.parse_args()
+    if args.tray_clock and not (args.action == "launch" and args.steam_tray and args.alloc_stats):
+        parser.error("--tray-clock requires launch --steam-tray --alloc-stats")
     if args.alloc_stats and (args.action not in ("install", "launch") or not (args.pace and args.wsi)):
         parser.error("--alloc-stats requires install or launch with --pace --wsi")
     if args.turnip_profiled and args.action != "launch":
@@ -526,7 +534,7 @@ if __name__ == "__main__":
                    memory_trace=args.memory_trace, gpu_color=args.gpu_color, fex_lifetime=args.fex_lifetime,
                    steam_tray=args.steam_tray, helper_mib=args.helper_mib, four_images=args.four_images,
                    blit_timing=args.blit_timing, profiled=args.turnip_profiled, cache_stats=args.cache_stats,
-                   link_stats=args.link_stats, l1_layout=args.l1_layout)
+                   link_stats=args.link_stats, l1_layout=args.l1_layout, tray_clock=args.tray_clock)
         elif args.action == "install":
             install(wsi=args.wsi, pace=args.pace, control=args.control, alloc_stats=args.alloc_stats,
                     fex_lifetime=args.fex_lifetime, helper_mib=args.helper_mib, cache_stats=args.cache_stats,
