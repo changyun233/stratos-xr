@@ -17,6 +17,7 @@
 - DXGI 独立和共享内存限额为 4096 和 5120 MiB。保留映射合并、文件页共享、TSO、游戏专用 FEX 缓存和 VKD3D SPIR-V 缓存。记录 Android 前台状态及系统回收。降低分辨率、换成串流、合成补帧或只测启动视频都不能通过。
 - 第一个场景为出现地球与完整按钮的主菜单。第二个场景为自由飞行世界地图，保持默认全局视角静止。第三个场景选 Cessna 172，优先 Skyhawk G1000，晴空、白天、KSEZ 跑道 03 起点、驾驶舱默认视角、驻车制动、静止不暂停。实测记录中注明实际可选的机型版本和跑道。只使用自由飞行，不进行购买、创建生涯、修改在线存档或改变系统散热策略。
 - 每个场景单独记录 120 秒，预先选定时间段。相邻成功呈现间隔由长至短取前 `ceil(N/4)` 个，用这些间隔的数量除以其总秒数。每个场景都需达到 36 FPS。另列平均、P75 帧时间、1% low、最长间隔和缺失请求数。详细依据见[计时与对照设计](WINDOW_PERF_RESEARCH.md)。
+- 整体启动耗时要求 PICO 不超过 Linux 主机 Steam Proton 的 2 倍。起点为本次游戏进程创建，终点为有地球背景、菜单按钮且前台窗口响应。两端从已登录、已有缓存、无异常退出对话框的状态开始，能确认 Start 时立即点击。分别记录总用时、可确认的人工等待、构建差异和观测误差。挂载单项只能用于定位差距，不能代替总启动时间。挂起、系统回收、只看到 Start 或缺少主机数据都不能判为达标。
 
 ## 执行
 
@@ -24,10 +25,13 @@
 
 ```bash
 ./scripts/build-window-media.sh
+./scripts/build-window-media-probe.sh
 ./scripts/build-window-present.sh
 ./tests/test-window-media.sh
 python3 -B -m unittest discover -s tests
 python3 -B scripts/window_1080.py install
+python3 -B scripts/window_1080.py probe
+# 等探针退出，关闭该空闲 Wine 会话后再启动
 python3 -B scripts/window_1080.py launch
 ```
 
@@ -46,3 +50,24 @@ python3 -B scripts/window_capture.py "$android_pid" "$csv_name" c172-runway
 可选的窗口资源诊断用 `./scripts/build-pico.sh --window-present --offline` 单独构建到 `build/wxr-present`，默认构建不含这两个补丁。仅构建不会改动真机。替换 APK 后须重新验证环境中引用的 Android 原生库路径。
 
 回退前退出空闲容器。先执行 `python3 -B scripts/window_1080.py restore`，需要时再执行 `python3 -B scripts/window_fex.py restore`。本机保持对应版本的实验 DLL 以核对回退前的 SHA-256。
+
+## 启动对照
+
+两端顺序运行，等上一端游戏退出和 Steam 同步完成。主机保留用户配置并单独注明分辨率及画质。使用相同的 `-FastLaunch` 参数。以下命令只读进程，创建各自本机时钟域的记录。每次重新启动使用新文件名。只有已有缓存的运行才用 `warm`。
+
+```sh
+mkdir -p build/benchmarks
+python3 -B scripts/host_boot.py --cache-state warm --record build/benchmarks/host-1.json
+python3 -B scripts/pico_boot.py --pid "$android_pid" --expect-build 27379955 \
+  --cache-state warm --record build/benchmarks/pico-1.json
+```
+
+每个事件用本端的单调时间括住。在主机上用 `python3 -B scripts/host_boot.py --pid "$linux_pid"` 的 `observed_ns`。在头显上用 `python3 -B scripts/pico_boot.py --clock` 的 `observed`。操作前取最早值，确认后取最晚值。复核 PID 和创建 tick 未发生变化。同一轮只使用同一台设备的时钟。
+
+将首次菜单就绪的区间填入相应 JSON 的 `menu_ready`。其中 `earliest_ns` 取最后一次确定尚未就绪的观察前界或进入菜单所必需的点击前界，`latest_ns` 取画面和响应均核实后的上界。只观测到加载中时保留 `null`。若没有人工等待则填写 `"manual_waits": []`，等待时间不明时保留 `null`。若有等待，每项为带 `start`、`end` 的对象，字段各用一对 `earliest_ns` 和 `latest_ns`。账号切换、重新授权、异常提示和挂起单独记录，不拿来放宽主机限时。
+
+```sh
+python3 -B scripts/boot_compare.py build/benchmarks/host-1.json build/benchmarks/pico-1.json
+```
+
+只有头显总用时上界不超过主机总用时下界的两倍才通过。两个区间跨过阈值或缺少就绪证据时，结果为 `unverified`。扣除人工等待的比值只用于诊断。详见[设备记录](../perfetto_analysis_report.md#原生-1080p-普通窗口)和[解码开销对照](WINDOW_MEDIA.md)。
