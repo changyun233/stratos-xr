@@ -1149,3 +1149,39 @@ python3 -B scripts/window_wsi_segments.py build/full/hw25-wsi.csv --idle build/f
 ```
 
 07:00:48 从地图返回主菜单，07:01:33 请求正常退出，07:01:55 退出码 0，07:01:59 Steam 云同步成功。退出后导出共 869 行，未观察到最终销毁标记。末次记录只能解释为运行期间的快照。
+
+### hw26 延长计费终点后的首次启动
+
+07:02:51 在相同参数上增加 `--extend-pace`，[计费终点改为 2816 MiB](docs/WINDOW_BUDGET.md)。FEX lifetime 的哈希和 hw25 相同。进程 13295，创建 tick 3500701，实机 d3d12core 与新构建 810315fe0c350ae5025d08b115945b6b0e3565465584debb278a5fcf299cf0ca 一致，四个 vkd3d 窗口变量已传入。07:04:51 仍无 VFS 报告或帧号。07:04:53 退出码 −1073741819，07:04:54 云同步完成。07:05:29 对比现存图形日志与上一轮备份，11699 字节逐字节相同。没有新分配和 Present 文件。之前不同配置也发生过相同退出码，尚未取得本轮执行节流代码的证据。
+
+### hw27 托盘未启动游戏
+
+07:05:53 重试，托盘和 Steam 进程已创建，07:06:23 客户端记录同步。启动监视期限内未创建游戏进程。07:08:30 核对临时私有硬件配置和客户端后仅通过现有官方客户端重发一次相同应用的启动请求，仍未发现新的游戏进程。未把已有图形日志和 hw25 的 CSV 当作本轮数据。确认此前上传已完成、没有更新的游戏记录后，于 07:09:21 请求客户端正常退出，退出码为 0。07:09:45 关闭空闲容器。
+
+### hw28 延长节流首次进入世界加载
+
+进程 17641，启动 tick 3543382，Wine PID 1408。沿用 hw26 入口，安装和启动如下。07:13:14 可见认证 22/22，高通硬解审计合格，至少 307 帧，Adreno 4K NV12 → BGRA 至少 240 帧。确认窗口为 1920×1080，驱动返回 3 张图像。第三组 4.0049 秒，第四组 121.3344 秒。首见完成时分别为年龄 101 与 221 秒。两次观测间主线程运行增加 81.003 秒，就绪等待增加 23.351 秒。
+
+```sh
+python3 -B scripts/window_1080.py install --fex-lifetime --alloc-stats --extend-pace --pace --wsi
+python3 -B scripts/window_1080.py launch --steam-tray --tray-clock --fex-lifetime --alloc-stats --extend-pace --pace --wsi --gpu-color --conversion-meta
+python3 -B scripts/window_alloc_clock.py build/full/hw28.json build/full/hw28-pairs.log capture window-alloc-1408-1-35498062.csv --samples 22 --interval 30
+python3 build/xr/record_android_trace -u -n -c configs/vr-perfetto.pbtxt -o build/window/hw28-mount.pftrace
+trace_processor query --format csv build/window/hw28-mount.pftrace -f tools/xr/pressure.sql
+python3 build/xr/record_android_trace -u -n -c build/window/hw28-check.pbtxt -o build/window/hw28-check.pftrace
+trace_processor query --format csv build/window/hw28-check.pftrace -f build/window/hw28-check-render.sql
+trace_processor query --format csv build/window/hw28-check.pftrace "SELECT coalesce(f.name,'unsymbolized') AS symbol,count(*) AS n FROM perf_sample s JOIN thread t USING(utid) JOIN stack_profile_callsite c ON s.callsite_id = c.id JOIN stack_profile_frame f ON c.frame_id = f.id JOIN stack_profile_mapping m ON m.id = f.mapping WHERE t.tid=18547 AND m.name GLOB '*/libc.so' GROUP BY symbol ORDER BY n DESC LIMIT 8"
+for tid in 17641 18547; do
+    python3 -B scripts/fex_samples.py build/fibers/lifetime-current/fexbuild/Bin/libarm64ecfex.dll "$tid" 0x6ffc411000 build/window/hw28-check.pftrace
+done
+out=build/full/hw28-snapshot-final
+python3 -B scripts/window_alloc_clock.py build/full/hw28.json build/full/hw28-pairs.log export build/full/hw28-pressure.log "$out"
+python3 -B scripts/window_alloc_report.py "$out"/window-alloc-*.csv "$out/pressure.log" build/full/hw28.json --clock-anchors "$out/anchors.json" --max-offset-width 0.8
+awk 'NR>1 && $1>=35654.82 && $1<=35771.21 {if(!m){m=$2; a=$11; b=$12}
+    if($2<m)m=$2; if($6>g)g=$6; i=$11; o=$12}
+    END{print i-a, o-b, m/1024, g/1024}' build/full/hw28-pressure.log
+```
+
+07:15:08 截图仍是认证页，07:16:11 最后可读 Present 为 785。07:14:55 的 4.355 秒调度窗口内 Render 运行 3.854 秒，主线程 2.221 秒。UID 在 4.641 秒 GPU 窗口活跃 0.273 秒。07:15:38 起 99 Hz、5 秒 linux.perf 采样，渲染线程 469 个叶样本中有 184 个在 libc __ppoll。不能由此判断超时参数或改动同步语义。
+
+第 25 到 26 条分配快照跨过 232.373 秒，横跨第四组挂载末尾。仅知前一条仍无节流等待，后一条已有 99 次。挂载变快的原因不明。共取得 8 组配对时钟，末次节流完成约在进程年龄 334.606–335.366 秒。35 条样本中最后一条显示累计等待 107 次、请求时长 15187 毫秒，显式存量峰值 2457909632 字节，计费尚未耗尽。BOOTTIME 35654.91–35771.21，系统换入 / 换出 867334 / 2310793 页，最低可用 381.34 MiB，GfxTotal 最高 4043 MiB。07:16:32 调度组从 top-app 变为 foreground，07:16:41 系统结束应用，LOW_MEMORY，记录为低水位和 thrashing 113%。监视器随后停止，没有强制结束任何游戏进程。未进入主菜单，没有帧率成绩。此次延长计费区间未能防止回收。下一轮恢复普通 paced WSI。
