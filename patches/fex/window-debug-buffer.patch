@@ -1,0 +1,106 @@
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -10,6 +10,12 @@
+           "Can cause long JIT compilation times and stutter"
+         ]
+       },
++      "ReuseDebugBuffer": {
++        "Type": "bool",
++        "Default": "false",
++        "AffectsCodeGen": "false",
++        "Desc": ["Reuse a thread's private translations for matching Windows debug contexts"]
++      },
+       "MaxInst": {
+         "Type": "int32",
+         "Default": "5000",
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -360,6 +360,7 @@
+     FEX_CONFIG_OPT(VectorTSOEnabled, VECTORTSOENABLED);
+     FEX_CONFIG_OPT(MemcpySetTSOEnabled, MEMCPYSETTSOENABLED);
+     FEX_CONFIG_OPT(SMCChecks, SMCCHECKS);
++    FEX_CONFIG_OPT(ReuseDebugBuffer, REUSEDEBUGBUFFER);
+     FEX_CONFIG_OPT(MaxInstPerBlock, MAXINST);
+     FEX_CONFIG_OPT(RootFSPath, ROOTFS);
+     FEX_CONFIG_OPT(GlobalJITNaming, GLOBALJITNAMING);
+--- a/FEXCore/Source/Interface/Core/CPUBackend.h
++++ b/FEXCore/Source/Interface/Core/CPUBackend.h
+@@ -10,6 +10,7 @@
+
+ #include "Interface/Core/SharedCodeBufferManager.h"
+
++#include <FEXCore/Core/DebugRegisters.h>
+ #include <FEXCore/Utils/CompilerDefs.h>
+ #include <FEXCore/Utils/SignalScopeGuards.h>
+ #include <FEXCore/fextl/memory.h>
+@@ -139,7 +140,10 @@
+     fextl::shared_ptr<CodeBuffer> CheckCodeBufferUpdate();
+
+     // From the next ClearCache on, this thread compiles into code buffers of its own instead of the shared ones
+-    // (its code carries its debug breakpoints). Never leaves them again.
++    // (its code carries its debug breakpoints).
++    // SwitchDebugBuffer explicitly rebinds the mapping for the opt-in Windows path.
++    void SwitchDebugBuffer(const X86State::DebugBreakpoints& Previous, const X86State::DebugBreakpoints& Next);
++
+     void SetPrivateCodeBuffer(bool Private) {
+       PrivateCodeBuffer = Private;
+     }
+@@ -167,6 +171,9 @@
+     bool PrivateCodeBuffer {};
+
+   private:
++    // At most one inactive buffer per thread, keyed by the full effective set.
++    fextl::shared_ptr<CodeBuffer> ParkedDebugBuffer;
++    X86State::DebugBreakpoints ParkedBreakpoints {};
+     void RegisterForSignalHandler(fextl::shared_ptr<CodeBuffer>);
+   };
+
+--- a/FEXCore/Source/Interface/Core/CPUBackend.cpp
++++ b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+@@ -318,6 +318,27 @@
+     return CurrentCodeBuffer.get();
+   }
+
++  void CPUBackend::SwitchDebugBuffer(const X86State::DebugBreakpoints& Previous, const X86State::DebugBreakpoints& Next) {
++    // The caller is outside translated code. Never publish instrumented blocks to
++    // the shared generation. The Windows invalidation tracker visits every live
++    // CodeBuffer, including a parked private one, before clearing thread caches.
++    auto Prev = CurrentCodeBuffer;
++    auto lk = Prev->LookupCache->AcquireWriteLock();
++    if (!Next.Active()) {
++      ParkedDebugBuffer = Prev;
++      ParkedBreakpoints = Previous;
++      CurrentCodeBuffer = SharedCodeBuffers.GetLatest();
++    } else if (ParkedDebugBuffer && ParkedBreakpoints == Next) {
++      CurrentCodeBuffer = std::move(ParkedDebugBuffer);
++    } else {
++      ParkedDebugBuffer.reset();
++      CurrentCodeBuffer = SharedCodeBuffers.AllocatePrivateCodeBuffer();
++    }
++    PrivateCodeBuffer = Next.Active();
++    RegisterForSignalHandler(Prev);
++    ThreadState->LookupCache->ChangeGuestToHostMapping(*Prev, *CurrentCodeBuffer->LookupCache, lk);
++  }
++
+   void CPUBackend::RegisterForSignalHandler(fextl::shared_ptr<CodeBuffer> CodeBuffer) {
+     if (ThreadState->CurrentFrame->SignalHandlerRefCounter != 0) {
+       // We have signal handlers that have generated code
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -280,6 +280,16 @@
+   if (Breakpoints == Thread->DebugBreakpoints) {
+     return;
+   }
++#ifdef _WIN32
++  if (Config.ReuseDebugBuffer()) {
++    auto Lock = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
++    Thread->CPUBackend->SwitchDebugBuffer(Thread->DebugBreakpoints, Breakpoints);
++    Thread->DebugBreakpoints = Breakpoints;
++    Thread->CurrentFrame->DebugWatchHit = 0;
++    Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
++    return;
++  }
++#endif
+   const bool WasActive = Thread->DebugBreakpoints.Active();
+   Thread->DebugBreakpoints = Breakpoints;
+   Thread->CurrentFrame->DebugWatchHit = 0;

@@ -26,6 +26,8 @@ fi
 "${compiler[@]}" -std=c11 -O2 -Wall -Wextra -nostdlib -mwindows -Wl,-e,mainCRTStartup \
     tools/context-probe.c -o build/StratosContext.exe -lkernel32
 "${compiler[@]}" -std=c11 -O2 -Wall -Wextra -nostdlib -mwindows -Wl,-e,mainCRTStartup \
+    tools/context-reuse-probe.c -o build/StratosReuseProbe.exe -luser32 -lkernel32
+"${compiler[@]}" -std=c11 -O2 -Wall -Wextra -nostdlib -mwindows -Wl,-e,mainCRTStartup \
     tools/auth-probe.c -o build/StratosNetHost.exe -lwinhttp -lshell32 -luser32 -lkernel32
 "${compiler[@]}" -std=c11 -O2 -Wall -Wextra -nostdlib -mwindows -Wl,-e,mainCRTStartup \
     tools/xr/steam-root.c -o build/StratosLight.exe -lkernel32

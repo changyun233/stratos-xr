@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Build a separate PE emulator from the prepared FEX 2610 / Highball tree.
+set -euo pipefail
+cd "$(dirname "$0")/../build/fibers"
+src=$(readlink -f current/fex-src)
+patch=$PWD/../../patches/fex/window-debug-buffer.patch
+if [[ ! -f "$src/Source/Windows/ARM64EC/Module.cpp" ]] ||
+   [[ $(git -C "$src" rev-parse HEAD) != 14c92681f4d62cf84d901460e0358de09c8847a7 ]] ||
+   ! grep -q 'BOOL CurrentX64DebugContext' "$src/Source/Windows/ARM64EC/Module.cpp"; then
+    echo "Run scripts/build-arm64ec.sh first." >&2
+    exit 1
+fi
+export PATH="$PWD/toolchain/bin:$PATH"
+out=$(mktemp -d "$PWD/window-XXXXXXXX")
+cp -a "$src" "$out/fex-src"
+git -C "$out/fex-src" apply "$patch"
+cd "$out"
+cmake -G Ninja -S fex-src -B fexbuild -DCMAKE_TOOLCHAIN_FILE="$out/fex-src/Data/CMake/toolchain_mingw.cmake" \
+    -DMINGW_TRIPLE=arm64ec-w64-mingw32 -DCMAKE_BUILD_TYPE=Release -DENABLE_LTO=False -DBUILD_TESTING=OFF \
+    -DENABLE_ASSERTIONS=OFF -DBUILD_FEXCONFIG=OFF -DTUNE_CPU=generic -DTUNE_ARCH=generic
+ninja -j"${JOBS:-8}" -C fexbuild arm64ecfex
+ln -sfnT "${out##*/}" ../window-current

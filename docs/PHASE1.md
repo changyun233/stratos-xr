@@ -152,6 +152,25 @@ pico-cli capture screenshot --spatial --device "$ANDROID_SERIAL" --size 1920x108
 
 此版本只处理实测的 64 位 `libcef.dll` 三段大块读取。在 Wine 读取完成后，按 4 KiB 整页逐字节比对原数据。符合条件的整页改用文件支持的私有映射，进程写入时只复制修改的页。末尾不满一页的部分保留在原缓冲区。只读副本在容器的 `C:\stratos-xr\pe-pages`，约占 207 MiB 磁盘。文件长度或内容不匹配时沿用 Wine 的读取结果。库升级后不能假定仍会匹配。不要导出缓存或把它加入版本库。
 
+### 独立窗口容器的 FEX 转译复用
+
+真机挂载耗时高于基线，仅供复现实验。适用于上文的独立容器 4，需有已准备好的 `build/fibers/current`、相同的原始 ARM64EC 转译库、启用文件页共享的窗口快捷方式和标准 `fex-window.json`。只修改独立容器内的 `windows/system32/libarm64ecfex.dll`。不替换通用构建，不改游戏、客户端、NTDLL、系统驱动或现有快捷方式。
+
+[转译缓存补丁](../patches/fex/window-debug-buffer.patch)默认关闭。使用时，同一线程退出调试状态会回到当前共享代码区，并最多保留一个私有代码区。重新启用时仅当有效的执行断点、数据断点及其属性全部匹配才可复用。切换时仍清理线程查找表和调用返回缓存。私有代码区始终参加 Windows 的代码失效处理。其他线程不能复用其中的代码。
+
+先退出容器，使用 `ANDROID_SERIAL` 选择调试头显。两次自测分别启动普通窗口，每次等测试通过后关闭空闲的 Winlator 再执行下一条设备命令。自测只操作自身线程。安装会校验原库摘要，在容器私有目录 `.window-fex` 保留备份。
+
+```bash
+./scripts/build-probe.sh
+./scripts/build-window-fex.sh
+./scripts/window_fex.py install
+./scripts/window_fex.py probe-off
+./scripts/window_fex.py probe-on
+./scripts/window_fex.py reuse
+```
+
+两次自测应各返回 128 次单步异常和 576 次调用。最后一条命令仅创建 `StratosReuse.desktop` 及 `C:\stratos-xr\fex-reuse.json`。该快捷方式对游戏单独设置 `ReuseDebugBuffer=1`，保留 500 条指令的上限并使用独立缓存目录 `fex-reuse`。不要用它替代轻量容器的启动入口。实验结束后正常退出，执行 `./scripts/window_fex.py restore` 恢复原始库，再用 `StratosUITest.desktop`。恢复只在当前库及备份均与记录的摘要匹配时进行。更新 APK 前停用实验并收起依赖旧 APK 路径的试验快捷方式。
+
 ### 游戏代码缓存试验
 
 在已按本文配置好的轻量容器中，使用更新的 APK 和 FEX 2610 执行以下命令。此选项只改变转译缓存，不改变该容器的 Xbox 登录支持。

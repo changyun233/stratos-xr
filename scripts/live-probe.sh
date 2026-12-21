@@ -64,9 +64,16 @@ log=files/imagefs/home/xuser/.wine/drive_c/stratos-xr/msfs-vkd3d.log
 if current_file "$log" && grep -Eq 'err:.*vr (= )?-4([^0-9]|$)' "$log"; then
     echo "VK_ERROR_DEVICE_LOST in this launch. Check GPU errors before retrying."
 fi
-if tr '\000' '\n' < "/proc/$1/environ" | grep -Fxq 'FEX_APP_CONFIG=C:/stratos-xr/fex-window.json'; then
-    fex=files/imagefs/home/xuser/.wine/drive_c/stratos-xr/fex-msfs
-    if test -d "$fex"; then du -sk "$fex" | awk '{print "FEX cache (including index):", $1, "KiB"}'; fi
+fex_config=$(tr '\000' '\n' < "/proc/$1/environ" | sed -n 's|^FEX_APP_CONFIG=C:/stratos-xr/||p')
+case "$fex_config" in
+    fex-window.json) cache=fex-msfs ;;
+    fex-short.json) cache=fex-short ;;
+    fex-reuse.json) cache=fex-reuse ;;
+    *) cache= ;;
+esac
+fex=files/imagefs/home/xuser/.wine/drive_c/stratos-xr/$cache
+if test -n "$cache" && test -d "$fex"; then
+    du -sk "$fex" | awk '{print "FEX cache (including index):", $1, "KiB"}'
 fi
 cache_dir=vkd3d-cache
 if tr '\000' '\n' < "/proc/$1/environ" | grep -Fxq 'VKD3D_SHADER_CACHE_PATH=C:\stratos-xr\vkd3d-spirv'; then
