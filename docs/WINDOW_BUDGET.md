@@ -57,4 +57,34 @@ python3 -B scripts/window_1080.py install --pace
 python3 -B scripts/window_1080.py launch --pace --memory-trace --conversion-meta
 ```
 
-私有图形日志中检查 `Window allocation pacing enabled.`，按 `Window allocation wait` 的累计毫秒数核对实际请求。多个线程可同时等待，累计请求值不能替代墙钟。实验结束后，在游戏正常关闭、同步完成、容器空闲时执行 `python3 -B scripts/window_1080.py install` 恢复 1080p 对照版本。若要恢复首次安装前的 DLL 和画质配置，使用 `restore`。三个版本的二进制哈希均在安装和回退时核验。
+私有图形日志中检查 `Window allocation pacing enabled.`，按 `Window allocation wait` 的累计毫秒数核对实际请求。多个线程可同时等待，累计请求值不能替代墙钟。实验结束后，在游戏正常关闭、同步完成、容器空闲时执行 `python3 -B scripts/window_1080.py install` 恢复 1080p 对照版本。若要恢复首次安装前的 DLL 和画质配置，使用 `restore`。安装和回退都核验二进制哈希。
+
+## 分配诊断 CSV
+
+[分配诊断补丁](../patches/vkd3d-proton/window-alloc-stats.patch) 叠加到 paced WSI 版本。离线构建产出 `build/window-alloc-stats/d3d12core.dll`，SHA-256 为 `04877b0c4d7ddfe3a86b43e6b51ffddadb67d1aaa490228c604a2256854c3c6b`。构建及安装校验哈希和标记，沿用 paced WSI 的着色器缓存键。
+
+```sh
+bash tests/test-window-alloc-stats.sh
+CC=clang SANITIZE=1 bash tests/test-window-alloc-stats.sh
+bash scripts/build-window-alloc-stats.sh
+```
+
+在已有 1080p 测试容器中，待游戏退出且容器空闲后安装。安装和启动都要求显式选择以下三项。只有本次启动使用的临时桌面项注入 `VKD3D_WINDOW_ALLOC_STATS=1`。启动器会拒绝容器或源桌面项中的诊断环境覆盖。
+
+```sh
+python3 -B scripts/window_1080.py install --alloc-stats --pace --wsi
+python3 -B scripts/window_1080.py launch --alloc-stats --pace --wsi
+```
+
+仅导出前缀私有目录 `C:\stratos-xr` 中本轮对应的 `window-alloc-*.csv`。每个 D3D12 设备独立创建数字 CSV，文件名含 Wine PID、序号和单调 tick。读取已经导出的本地副本。正常销毁写出最后一行，可用 `--require-final` 验证。
+
+```sh
+python3 -B scripts/check-window-alloc-stats.py /path/to/window-alloc-capture.csv
+python3 -B scripts/check-window-alloc-stats.py --require-final /path/to/window-alloc-capture.csv
+```
+
+- `ordinary_*` 统计普通 Vulkan 内存，宿主导入失败后实际成功的普通回退也记在这里。`chunk_*` 统计分块池的 Vulkan 底层内存，块内范围共享这份存量。`import_*` 统计成功导入的声明字节数。每类有成功及释放的累计次数、累计字节、当前字节和峰值，总峰值按同时存量计算。
+- `pace_pending` 是已开始且尚未记录 `Sleep` 返回的等待数。`pace_exhausted=1` 表示计费容量或累计等待上限已经用完，之前开始的等待仍可能在途。`pace_last_finish_ns` 与样本 `timestamp_ns` 使用同一个单调时钟。累计毫秒是请求等待时间。
+- 成功 Present 最多每秒写一行，正常销毁写出最终快照。两个样本之间的短暂峰值由累计峰值保留。若成功 Present 中断，后续采样或正常销毁才会补出这段的累计数。分配路径只更新计数。这些数字描述显式 Vulkan 内存大小，物理驻留仍用设备侧数据核对。
+
+采集结束后在空闲容器中执行 `install --pace --wsi` 切回原 paced WSI 版本，或执行不带选项的 `install` 切回常规 1080p 版本。`restore` 使用已校验的原 DLL 和画质备份，即使本地诊断构建目录已移除。

@@ -26,6 +26,8 @@ SWAPCHAIN_IMAGES = b"VKD3D_SWAPCHAIN_IMAGES"
 TRAY_SHA256 = "e7001bf78e4b7f3d0c8d7c9098027abd4d45886ef4caf6de25f9151753a3f802"
 PREVIOUS_MEDIA = "8f3aab19c57195bbd80d4010f638e5ce7f42b6b15c29345feab9fac3211462ed"
 PACE_WSI_SHA256 = "2a1be4935f3318211e4ee648484f3c3f9cf01b021f6b5f88091178806f97f276"
+ALLOC_STATS_SHA256 = "04877b0c4d7ddfe3a86b43e6b51ffddadb67d1aaa490228c604a2256854c3c6b"
+ALLOC_STATS_MARKER = b"VKD3D_WINDOW_ALLOC_STATS"
 PACE_SHA256 = "a4244e04d575e7f4c6b880cd79e8c498a01ad62e0da151f976096952b0b92e62"
 WSI_SHA256 = "c7a1579bfaec509f7464209b8263522bc0bd5cc7e5cdeb47e0db09caeabaa1d1"
 LIBS = {
@@ -91,8 +93,14 @@ def check_turnip_options(fields):
             raise ValueError("Conflicting Turnip debug configuration")
 
 
-def shortcut(original, *, wsi=False, pace=False, memory_trace=False, four_images=False,
+def require_alloc_stats(alloc_stats, wsi, pace, control=False):
+    if alloc_stats and (not wsi or not pace or control):
+        raise ValueError("--alloc-stats requires --pace --wsi")
+
+
+def shortcut(original, *, wsi=False, pace=False, alloc_stats=False, memory_trace=False, four_images=False,
              blit_timing=False, profiled=False, cache_stats=False, link_stats=False):
+    require_alloc_stats(alloc_stats, wsi, pace)
     rows = original.splitlines()
     required = {b"screenSize=1280x720", b"stratosWindow=1", b"mapMergeShim=1", b"container_id=4"}
     for item in required:
@@ -115,6 +123,8 @@ def shortcut(original, *, wsi=False, pace=False, memory_trace=False, four_images
     trace = b" VKD3D_WINDOW_WSI=1" if wsi else b""
     if pace:
         trace += b" VKD3D_WINDOW_PACE=1"
+    if alloc_stats:
+        trace += b" " + ALLOC_STATS_MARKER + b"=1"
     if cache_stats or link_stats:
         trace += b" STRATOS_FEX_CACHE_STATS=1"
     if link_stats:
@@ -170,7 +180,8 @@ def normal_sync(desktop, driver_config):
     return b"".join(result)
 
 
-def alternate(name, *, diagnostic=False, pace=False):
+def alternate(name, *, diagnostic=False, pace=False, alloc_stats=False):
+    require_alloc_stats(alloc_stats, diagnostic, pace)
     directory, original = LIBS[name]
     data = (ROOT / "build" / directory / name).read_bytes()
     digest = sha(data)
@@ -185,21 +196,24 @@ def alternate(name, *, diagnostic=False, pace=False):
             raise ValueError("Expected the PE-only media shutdown build")
         data = data[:64] + b"Stratos local PE\0" + data[81:]
         accepted.update((PREVIOUS_MEDIA, sha(data)))
-    elif name != "d3d12core.dll" or b"VKD3D_WINDOW_PRESENT" not in data:
+    elif (name != "d3d12core.dll" or b"VKD3D_WINDOW_PRESENT" not in data or
+          any(marker in data for marker in (b"VKD3D_WINDOW_PACE", b"VKD3D_WINDOW_WSI", ALLOC_STATS_MARKER))):
         raise ValueError("Missing alternate " + name)
     else:
         # Keep the stock and measured baseline DLLs recoverable even when
         # the diagnostic build directory has been removed.
-        accepted.update((WSI_SHA256, PACE_SHA256, PACE_WSI_SHA256))
+        accepted.update((WSI_SHA256, PACE_SHA256, PACE_WSI_SHA256, ALLOC_STATS_SHA256))
         if pace or diagnostic:
-            folder, expected = {
+            folder, expected = ("window-alloc-stats", ALLOC_STATS_SHA256) if alloc_stats else {
                 (True, True): ("window-paced-wsi", PACE_WSI_SHA256),
                 (True, False): ("window-paced", PACE_SHA256),
                 (False, True): ("window-wsi-diagnostic", WSI_SHA256),
             }[pace, diagnostic]
             data = (ROOT / "build" / folder / name).read_bytes()
+            alloc_marker = ALLOC_STATS_MARKER + b"\0" if alloc_stats else ALLOC_STATS_MARKER
             if (sha(data) != expected or not data.startswith(b"MZ") or b"VKD3D_WINDOW_PRESENT" not in data or
-                    (b"VKD3D_WINDOW_PACE" in data) != pace or (b"VKD3D_WINDOW_WSI" in data) != diagnostic):
+                    (b"VKD3D_WINDOW_PACE" in data) != pace or (b"VKD3D_WINDOW_WSI" in data) != diagnostic or
+                    (alloc_marker in data) != alloc_stats):
                 raise ValueError("Unrecognized diagnostic build for " + folder)
     return data, "|".join(sorted(accepted))
 
@@ -213,14 +227,17 @@ def fex_mode(lifetime, helper_mib, cache_stats=False, link_stats=False, l1_layou
     return selected[0] if selected else "view"
 
 
-def install(*, wsi=False, pace=False, control=False, fex_lifetime=False, helper_mib=None,
+def install(*, wsi=False, pace=False, control=False, alloc_stats=False, fex_lifetime=False, helper_mib=None,
             cache_stats=False, link_stats=False, l1_layout=False):
+    require_alloc_stats(alloc_stats, wsi, pace, control)
     check_build(fex_mode(fex_lifetime, helper_mib, cache_stats, link_stats, l1_layout))
+    files = {name: alternate(name, diagnostic=wsi or control, pace=pace, alloc_stats=alloc_stats) for name in LIBS}
     desktop = shortcut(private("cat " + DESKTOP + "StratosView.desktop"))
+    if alloc_stats:
+        check_container_overrides()
     original = private(f'test ! -L "{CFG}"; cat "{CFG}"')
     new = profile(original)
     private(f'test ! -L {SAVE}; mkdir -p {SAVE}')
-    files = {name: alternate(name, diagnostic=wsi or control, pace=pace) for name in LIBS}
     # Check all originals first. Independently staged files make a partial install resumable.
     private(LOCAL_PREFIX + "".join(f"""
 t={SYSTEM32}/{name}
@@ -365,10 +382,11 @@ mv {path} "$dest/"
 """)
 
 
-def launch(*, wsi=False, pace=False, control=False, sync_normal=False, conversion_trace=False,
+def launch(*, wsi=False, pace=False, control=False, alloc_stats=False, sync_normal=False, conversion_trace=False,
            conversion_meta=False, memory_trace=False, gpu_color=False, fex_lifetime=False, steam_tray=False,
            helper_mib=None, four_images=False, blit_timing=False, profiled=False, cache_stats=False, link_stats=False,
            l1_layout=False):
+    require_alloc_stats(alloc_stats, wsi, pace, control)
     if __package__:
         from .window_hwvideo import prepare
     else:
@@ -378,17 +396,17 @@ def launch(*, wsi=False, pace=False, control=False, sync_normal=False, conversio
     original = private("cat " + DESKTOP + "StratosView.desktop")
     if base != shortcut(original):
         raise ValueError("Benchmark shortcut changed")
-    if four_images or blit_timing or profiled or cache_stats or link_stats:
+    if alloc_stats or four_images or blit_timing or profiled or cache_stats or link_stats:
         check_container_overrides(profiled=profiled)
     raw = private(f'cat "{CFG}"')
     if profile(raw) != raw:
         raise ValueError("Restore native resolution before starting")
     for name in LIBS:
-        expected = sha(alternate(name, diagnostic=wsi or control, pace=pace)[0])
+        expected = sha(alternate(name, diagnostic=wsi or control, pace=pace, alloc_stats=alloc_stats)[0])
         target = f"{SYSTEM32}/{name}"
         private(LOCAL_PREFIX + f'test ! -L {target}; test "$(sha256sum {target} | cut -d" " -f1)" = {expected}')
     # Measurement flags live only in this launch's private hardware profile.
-    instance = shortcut(original, wsi=wsi, pace=pace, memory_trace=memory_trace, four_images=four_images,
+    instance = shortcut(original, wsi=wsi, pace=pace, alloc_stats=alloc_stats, memory_trace=memory_trace, four_images=four_images,
                         blit_timing=blit_timing, profiled=profiled, cache_stats=cache_stats, link_stats=link_stats)
     if helper_mib is not None:
         instance = helper_profile(instance, helper_mib)
@@ -452,6 +470,8 @@ if __name__ == "__main__":
     timing = parser.add_mutually_exclusive_group()
     timing.add_argument("--wsi", action="store_true", help="use the pinned WSI build and measure queue waits")
     parser.add_argument("--pace", action="store_true", help="pace a bounded startup burst of graphics allocations")
+    parser.add_argument("--alloc-stats", action="store_true",
+                        help="use the pinned allocation diagnostic with install or launch --pace --wsi")
     fex_options = parser.add_mutually_exclusive_group()
     fex_options.add_argument("--helper-mib", type=int, choices=(32, 64),
                              help="require the helper FEX build and set the WebHelper JIT size target")
@@ -484,6 +504,8 @@ if __name__ == "__main__":
     parser.add_argument("--turnip-profiled", action="store_true",
                         help="use the profiled Turnip autotune algorithm for this launch")
     args = parser.parse_args()
+    if args.alloc_stats and (args.action not in ("install", "launch") or not (args.pace and args.wsi)):
+        parser.error("--alloc-stats requires install or launch with --pace --wsi")
     if args.turnip_profiled and args.action != "launch":
         parser.error("--turnip-profiled only applies to launch")
     if args.blit_timing and (args.action != "launch" or not args.wsi):
@@ -499,14 +521,14 @@ if __name__ == "__main__":
         parser.error("DLL options only apply to install and launch")
     try:
         if args.action == "launch":
-            launch(wsi=args.wsi, pace=args.pace, control=args.control, sync_normal=args.sync_normal,
+            launch(wsi=args.wsi, pace=args.pace, control=args.control, alloc_stats=args.alloc_stats, sync_normal=args.sync_normal,
                    conversion_trace=args.conversion_trace, conversion_meta=args.conversion_meta,
                    memory_trace=args.memory_trace, gpu_color=args.gpu_color, fex_lifetime=args.fex_lifetime,
                    steam_tray=args.steam_tray, helper_mib=args.helper_mib, four_images=args.four_images,
                    blit_timing=args.blit_timing, profiled=args.turnip_profiled, cache_stats=args.cache_stats,
                    link_stats=args.link_stats, l1_layout=args.l1_layout)
         elif args.action == "install":
-            install(wsi=args.wsi, pace=args.pace, control=args.control,
+            install(wsi=args.wsi, pace=args.pace, control=args.control, alloc_stats=args.alloc_stats,
                     fex_lifetime=args.fex_lifetime, helper_mib=args.helper_mib, cache_stats=args.cache_stats,
                     link_stats=args.link_stats, l1_layout=args.l1_layout)
         else:

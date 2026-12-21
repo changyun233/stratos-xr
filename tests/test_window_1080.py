@@ -103,9 +103,32 @@ class Window1080ConfigTest(unittest.TestCase):
 
     def test_reject_implicit_measurement_flags(self):
         for key in (b"VKD3D_WINDOW_WSI", b"VKD3D_WINDOW_PACE", b"VKD3D_WINDOW_PRESENT",
-                    b"VKD3D_WINDOW_BLIT_TIMING", b"vkd3d_window_present"):
+                    b"VKD3D_WINDOW_BLIT_TIMING", b"vkd3d_window_present", b"VKD3D_WINDOW_ALLOC_STATS",
+                    b"vkd3d_window_alloc_stats"):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 window.shortcut(DESKTOP.replace(b"envVars=", b"envVars=" + key + b"=1 "))
+
+    def test_allocation_stats_shortcut_is_a_paced_wsi_opt_in(self):
+        for eol in (b"\n", b"\r\n"):
+            source = DESKTOP.replace(b"\n", eol)
+            baseline = window.shortcut(source, pace=True, wsi=True)
+            expected = baseline.replace(b"VKD3D_WINDOW_PACE=1" + eol,
+                                        b"VKD3D_WINDOW_PACE=1 VKD3D_WINDOW_ALLOC_STATS=1" + eol)
+            self.assertEqual(window.shortcut(source, pace=True, wsi=True, alloc_stats=True), expected)
+            self.assertNotIn(window.ALLOC_STATS_MARKER, baseline)
+        for flags in ({}, {"pace": True}, {"wsi": True}):
+            with self.subTest(flags=flags), self.assertRaisesRegex(ValueError, "requires --pace --wsi"):
+                window.shortcut(DESKTOP, alloc_stats=True, **flags)
+
+    def test_allocation_stats_cli_requires_complete_install_or_launch(self):
+        for args in (("install",), ("launch", "--pace"), ("install", "--wsi"),
+                     ("launch", "--pace", "--control"), ("restore", "--pace", "--wsi"),
+                     ("probe", "--pace", "--wsi")):
+            with self.subTest(args=args):
+                result = subprocess.run([sys.executable, "-B", window.__file__, *args, "--alloc-stats"],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("--alloc-stats requires install or launch with --pace --wsi", result.stderr)
 
     def test_four_images_adds_only_its_environment_setting(self):
         for eol in (b"\n", b"\r\n"):
@@ -238,6 +261,117 @@ class Window1080InstallTest(unittest.TestCase):
 
     def assert_dlls(self, expected):
         self.assertEqual({name: path.read_bytes() for name, path in self.targets.items()}, expected)
+
+    def graphics_fixture(self, folder, markers):
+        name = "d3d12core.dll"
+        path = self.root / "build" / folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = self.alternates[name] + b"".join(marker + b"\0" for marker in markers)
+        path.write_bytes(data)
+        return path, data
+
+    def test_allocation_stats_install_and_launch_require_explicit_flags(self):
+        for operation in (window.install, window.launch):
+            for flags in ({}, {"pace": True}, {"wsi": True}, {"pace": True, "control": True},
+                          {"pace": True, "wsi": True, "control": True}):
+                with self.subTest(operation=operation.__name__, flags=flags), patch.object(window, "private") as private:
+                    with self.assertRaisesRegex(ValueError, "requires --pace --wsi"):
+                        operation(alloc_stats=True, **flags)
+                    private.assert_not_called()
+
+    def test_allocation_stats_requires_pinned_dll_and_can_switch_or_restore(self):
+        wsi, pace = b"VKD3D_WINDOW_WSI", b"VKD3D_WINDOW_PACE"
+        name = "d3d12core.dll"
+        path, alloc = self.graphics_fixture("window-alloc-stats", (wsi, pace, window.ALLOC_STATS_MARKER))
+        _, paced_wsi = self.graphics_fixture("window-paced-wsi", (wsi, pace))
+        _, paced = self.graphics_fixture("window-paced", (pace,))
+        _, wsi_only = self.graphics_fixture("window-wsi-diagnostic", (wsi,))
+        container = self.root / window.HOME / ".container"
+        original_container = b'{"id":4,"envVars":"UNCHANGED=1"}'
+        container.write_bytes(original_container)
+        options = {"alloc_stats": True, "wsi": True, "pace": True}
+
+        with patch.multiple(window, ALLOC_STATS_SHA256=fex.sha(alloc), PACE_WSI_SHA256=fex.sha(paced_wsi),
+                            PACE_SHA256=fex.sha(paced), WSI_SHA256=fex.sha(wsi_only)):
+            window.install(**options)
+            self.assert_dlls(self.alternates | {name: alloc})
+            self.assertEqual(self.entry.read_bytes(), NATIVE_DESKTOP)
+            self.assertEqual(self.view_desktop.read_bytes(), DESKTOP)
+            self.assertEqual(self.window_config.read_bytes(), NATIVE)
+            with patch("scripts.window_hwvideo.prepare", return_value=("temp", "probe")) as prepare, \
+                    patch.object(window, "start_shortcut") as start:
+                window.launch(**options)
+                prepare.assert_called_once_with(window.shortcut(DESKTOP, **options),
+                                                conversion_trace=False, conversion_meta=False)
+                start.assert_called_once()
+                with self.assertRaises(subprocess.CalledProcessError):
+                    window.launch(wsi=True, pace=True)
+                start.assert_called_once()
+            self.assertEqual(container.read_bytes(), original_container)
+            for flags, data in (({"pace": True, "wsi": True}, paced_wsi),
+                                ({"pace": True, "control": True}, paced_wsi), ({"pace": True}, paced),
+                                ({"wsi": True}, wsi_only), ({}, self.alternates[name])):
+                with self.subTest(flags=flags):
+                    window.install(**flags)
+                    self.assert_dlls(self.alternates | {name: data})
+                    window.install(**options)
+                    self.assert_dlls(self.alternates | {name: alloc})
+            path.unlink()
+            window.install(wsi=True, pace=True)
+            self.assert_dlls(self.alternates | {name: paced_wsi})
+            self.targets[name].write_bytes(alloc)
+            window.restore()
+            self.assert_dlls(self.stocks)
+            self.assertEqual(self.window_config.read_bytes(), ORIGINAL)
+            self.assertEqual(self.artifacts[name].read_bytes(), self.builds[name])
+
+    def test_allocation_stats_rejects_mismatched_hash_or_markers(self):
+        wsi, pace = b"VKD3D_WINDOW_WSI", b"VKD3D_WINDOW_PACE"
+        path, candidate = self.graphics_fixture("window-alloc-stats", (wsi, pace, window.ALLOC_STATS_MARKER))
+        flags = {"diagnostic": True, "pace": True, "alloc_stats": True}
+        name = path.name
+        with patch.object(window, "ALLOC_STATS_SHA256", fex.sha(candidate)):
+            path.write_bytes(candidate + b"changed")
+            with self.assertRaisesRegex(ValueError, "Unrecognized diagnostic"):
+                window.alternate(name, **flags)
+        for marker, replacement in ((b"MZ", b"ZZ"), (wsi, b"INVALID"), (pace, b"INVALID"),
+                                    (window.ALLOC_STATS_MARKER + b"\0", window.ALLOC_STATS_MARKER + b"_INVALID\0")):
+            wrong = candidate.replace(marker, replacement, 1)
+            path.write_bytes(wrong)
+            with self.subTest(marker=marker), patch.object(window, "ALLOC_STATS_SHA256", fex.sha(wrong)):
+                with self.assertRaisesRegex(ValueError, "Unrecognized diagnostic"):
+                    window.alternate(name, **flags)
+        self.artifacts[name].write_bytes(candidate)
+        with self.assertRaisesRegex(ValueError, "Missing alternate"):
+            window.install()
+        self.artifacts[name].write_bytes(self.builds[name])
+        self.graphics_fixture("window-paced-wsi", (wsi, pace, window.ALLOC_STATS_MARKER))
+        with patch.object(window, "PACE_WSI_SHA256", fex.sha(candidate)):
+            with self.assertRaisesRegex(ValueError, "Unrecognized diagnostic"):
+                window.install(pace=True, wsi=True)
+        self.assert_dlls(self.stocks)
+        self.assertFalse(self.entry.exists())
+
+    def test_allocation_stats_rejects_inherited_overrides(self):
+        _, candidate = self.graphics_fixture("window-alloc-stats",
+                                            (b"VKD3D_WINDOW_WSI", b"VKD3D_WINDOW_PACE", window.ALLOC_STATS_MARKER))
+        options = {"wsi": True, "pace": True, "alloc_stats": True}
+        container = self.root / window.HOME / ".container"
+        container.write_bytes(b'{"id":4,"envVars":""}')
+        with patch.object(window, "ALLOC_STATS_SHA256", fex.sha(candidate)):
+            window.install(**options)
+            with patch("scripts.window_hwvideo.prepare") as prepare, patch.object(window, "start_shortcut") as start:
+                for env in (b"VKD3D_WINDOW_ALLOC_STATS=0", b"vkd3d_window_alloc_stats=1",
+                            b"VKD3D_WINDOW_ALLOC_STATS=1 vkd3d_window_alloc_stats=1"):
+                    config = b'{"id":4,"envVars":"' + env + b'"}'
+                    container.write_bytes(config)
+                    for operation in (window.install, window.launch):
+                        with self.subTest(env=env, operation=operation.__name__), self.assertRaises(ValueError):
+                            operation(**options)
+                    self.assertEqual(container.read_bytes(), config)
+                self.assertEqual(self.entry.read_bytes(), NATIVE_DESKTOP)
+                prepare.assert_not_called()
+                start.assert_not_called()
 
     def test_l1_layout_only_changes_required_library(self):
         window.install(l1_layout=True)

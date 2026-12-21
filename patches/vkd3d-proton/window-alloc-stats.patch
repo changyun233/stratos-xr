@@ -1,0 +1,520 @@
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -4675,6 +4675,9 @@
+         vkd3d_renderdoc_end_capture(device->vkd3d_instance->vk_instance);
+ #endif
+
++#ifdef _WIN32
++    vkd3d_window_alloc_cleanup(device);
++#endif
+     vkd3d_free((void *)device->vk_info.extension_names);
+     VK_CALL(vkDestroyDevice(device->vk_device, NULL));
+     rwlock_destroy(&device->fragment_output_lock);
+@@ -10493,6 +10496,9 @@
+     if (FAILED(hr = vkd3d_create_vk_device(device, create_info)))
+         goto out_free_fragment_output_lock;
+
++#ifdef _WIN32
++    vkd3d_window_alloc_init(device);
++#endif
+     if (FAILED(hr = vkd3d_private_store_init(&device->private_store)))
+         goto out_free_vk_resources;
+
+@@ -10632,6 +10638,9 @@
+     vkd3d_private_store_destroy(&device->private_store);
+ out_free_vk_resources:
+     d3d12_device_destroy_vkd3d_queues(device);
++#ifdef _WIN32
++    vkd3d_window_alloc_cleanup(device);
++#endif
+     vk_procs = &device->vk_procs;
+     VK_CALL(vkDestroyDevice(device->vk_device, NULL));
+ out_free_instance:
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -20,6 +20,115 @@
+
+ #include "vkd3d_private.h"
+ #include "vkd3d_descriptor_debug.h"
++
++#ifdef _WIN32
++#include "window_alloc_stats.h"
++
++struct window_alloc_trace
++{
++    SRWLOCK counters_lock, output_lock;
++    struct window_alloc_counters counters;
++    HANDLE file;
++    uint64_t last_output_ms, samples;
++    bool pace_exhaustion_reported; /* Protected by memory_info.budget_lock. */
++};
++
++void vkd3d_window_alloc_init(struct d3d12_device *device)
++{
++    struct window_alloc_trace *trace;
++    char enabled[8];
++
++    if (!vkd3d_get_env_var("VKD3D_WINDOW_ALLOC_STATS", enabled, sizeof(enabled)) || strcmp(enabled, "1"))
++        return;
++
++    if ((trace = vkd3d_calloc(1, sizeof(*trace))))
++    {
++        InitializeSRWLock(&trace->counters_lock);
++        InitializeSRWLock(&trace->output_lock);
++        device->window_alloc_trace = trace;
++    }
++}
++
++/* File access is restricted to an existing successful Present or teardown.
++ * The writer never holds the counters lock during formatting or I/O. */
++static void vkd3d_window_alloc_emit(struct d3d12_device *device, struct window_alloc_trace *trace, bool final)
++{
++    static LONG next_trace;
++    struct window_alloc_counters snapshot;
++    uint64_t ticks_ms, stamp_ns;
++    char path[MAX_PATH], row[768];
++    DWORD written;
++    size_t length;
++    int path_length;
++
++    if (trace->file == INVALID_HANDLE_VALUE)
++        return;
++    ticks_ms = GetTickCount64();
++    if (!final && trace->samples && ticks_ms - trace->last_output_ms < 1000)
++        return;
++
++    if (final)
++        AcquireSRWLockShared(&trace->counters_lock);
++    else if (!TryAcquireSRWLockShared(&trace->counters_lock))
++        return;
++    snapshot = trace->counters;
++    stamp_ns = vkd3d_get_current_time_ns();
++    ReleaseSRWLockShared(&trace->counters_lock);
++
++    if (!trace->file)
++    {
++        path_length = snprintf(path, sizeof(path), "C:\\stratos-xr\\window-alloc-%lu-%ld-%"PRIu64".csv",
++                GetCurrentProcessId(), InterlockedIncrement(&next_trace), ticks_ms);
++        if (path_length < 0 || path_length >= (int)sizeof(path))
++            goto fail;
++        trace->file = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
++        if (trace->file == INVALID_HANDLE_VALUE ||
++                !WriteFile(trace->file, window_alloc_csv_header, sizeof(window_alloc_csv_header) - 1, &written, NULL) ||
++                written != sizeof(window_alloc_csv_header) - 1)
++            goto fail;
++    }
++
++    length = window_alloc_csv_row(row, sizeof(row), &snapshot, stamp_ns, trace->samples + 1,
++            final, device->memory_info.window_pace_enabled);
++    if (!length || !WriteFile(trace->file, row, (DWORD)length, &written, NULL) || written != length)
++        goto fail;
++    trace->last_output_ms = ticks_ms;
++    ++trace->samples;
++    return;
++
++fail:
++    WARN("Window allocation statistics output failed.\n");
++    if (trace->file && trace->file != INVALID_HANDLE_VALUE)
++        CloseHandle(trace->file);
++    trace->file = INVALID_HANDLE_VALUE;
++}
++
++void vkd3d_window_alloc_present(struct d3d12_device *device)
++{
++    struct window_alloc_trace *trace = device->window_alloc_trace;
++
++    if (trace && TryAcquireSRWLockExclusive(&trace->output_lock))
++    {
++        vkd3d_window_alloc_emit(device, trace, false);
++        ReleaseSRWLockExclusive(&trace->output_lock);
++    }
++}
++
++void vkd3d_window_alloc_cleanup(struct d3d12_device *device)
++{
++    struct window_alloc_trace *trace = device->window_alloc_trace;
++
++    if (!trace)
++        return;
++    /* The present workers and allocator are already drained. */
++    vkd3d_window_alloc_emit(device, trace, true);
++    if (trace->file && trace->file != INVALID_HANDLE_VALUE)
++        CloseHandle(trace->file);
++    device->window_alloc_trace = NULL;
++    vkd3d_free(trace);
++}
++
++#endif
+
+ static bool vkd3d_memory_transfer_queue_wait_semaphore(struct vkd3d_memory_transfer_queue *queue,
+         uint64_t wait_value, uint64_t timeout);
+@@ -827,6 +936,15 @@
+     }
+
+     VK_CALL(vkFreeMemory(device->vk_device, allocation->vk_memory, NULL));
++#ifdef _WIN32
++    if (device->window_alloc_trace)
++    {
++        struct window_alloc_trace *trace = device->window_alloc_trace;
++        AcquireSRWLockExclusive(&trace->counters_lock);
++        window_alloc_remove(&trace->counters, allocation->window_alloc_kind, allocation->size);
++        ReleaseSRWLockExclusive(&trace->counters_lock);
++    }
++#endif
+     rebar_budget = !!(device->memory_info.rebar_budget_mask & (1u << allocation->vk_memory_type));
+
+     if (rebar_budget || (vkd3d_config_flags & VKD3D_CONFIG_FLAG_LOG_MEMORY_BUDGET))
+@@ -863,7 +981,7 @@
+
+ static HRESULT vkd3d_try_allocate_device_memory(struct d3d12_device *device,
+         VkDeviceSize size, VkMemoryPropertyFlags type_flags, const uint32_t base_type_mask,
+-        void *pNext, bool respect_budget, struct vkd3d_device_memory_allocation *allocation)
++        void *pNext, bool respect_budget, bool chunk, struct vkd3d_device_memory_allocation *allocation)
+ {
+     const VkPhysicalDeviceMemoryProperties *memory_props = &device->memory_properties;
+     uint32_t type_mask, device_local_mask, candidate_mask, heap_index;
+@@ -921,7 +1039,7 @@
+         {
+             return vkd3d_try_allocate_device_memory(device, size,
+                     type_flags & ~optional_flags,
+-                    base_type_mask, pNext, respect_budget, allocation);
++                    base_type_mask, pNext, respect_budget, chunk, allocation);
+         }
+         else
+         {
+@@ -995,6 +1113,18 @@
+
+     if (vr == VK_SUCCESS)
+     {
++#ifdef _WIN32
++        if (device->window_alloc_trace)
++        {
++            struct window_alloc_trace *trace = device->window_alloc_trace;
++            enum window_alloc_kind kind = window_alloc_classify(allocate_info.pNext, chunk);
++
++            allocation->window_alloc_kind = kind;
++            AcquireSRWLockExclusive(&trace->counters_lock);
++            window_alloc_add(&trace->counters, kind, allocate_info.allocationSize);
++            ReleaseSRWLockExclusive(&trace->counters_lock);
++        }
++#endif
+         vkd3d_queue_timeline_trace_register_instantaneous(&device->queue_timeline_trace,
+                 VKD3D_QUEUE_TIMELINE_TRACE_STATE_TYPE_VK_ALLOCATE_MEMORY, allocate_info.allocationSize);
+     }
+@@ -1071,7 +1201,7 @@
+     HRESULT hr;
+
+     hr = vkd3d_try_allocate_device_memory(device, size, type_flags,
+-            type_mask, pNext, respect_budget, allocation);
++            type_mask, pNext, respect_budget, false, allocation);
+
+     if (FAILED(hr) && (type_flags & optional_flags))
+     {
+@@ -1084,7 +1214,7 @@
+             {
+                 WARN("Memory allocation failed, falling back to system memory.\n");
+                 hr = vkd3d_try_allocate_device_memory(device, size,
+-                        type_flags & ~optional_flags, type_mask, pNext, respect_budget, allocation);
++                        type_flags & ~optional_flags, type_mask, pNext, respect_budget, false, allocation);
+             }
+             else if (!device->memory_info.fallback_domain.rt_ds_type_mask ||
+                     !device->memory_info.fallback_domain.sampled_type_mask ||
+@@ -1127,7 +1257,7 @@
+
+     if ((vkd3d_config_flags & VKD3D_CONFIG_FLAG_USE_HOST_IMPORT_FALLBACK) ||
+         FAILED(hr = vkd3d_try_allocate_device_memory(device, size,
+-            type_flags, type_mask, &import_info, true, allocation)))
++            type_flags, type_mask, &import_info, true, false, allocation)))
+     {
+         if (FAILED(hr))
+             WARN("Failed to import host memory, hr %#x.\n", hr);
+@@ -1136,7 +1266,7 @@
+          * so it's fine. */
+         hr = vkd3d_try_allocate_device_memory(device, size,
+                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+-                type_mask, pNext, true, allocation);
++                type_mask, pNext, true, false, allocation);
+     }
+
+     return hr;
+@@ -1479,8 +1609,9 @@
+     }
+     else if (info->flags & VKD3D_ALLOCATION_FLAG_NO_FALLBACK)
+     {
++        /* Only creation of suballocation backing chunks uses NO_FALLBACK. */
+         hr = vkd3d_try_allocate_device_memory(device, memory_requirements.size, type_flags,
+-                type_mask, &flags_info, true, &allocation->device_allocation);
++                type_mask, &flags_info, true, true, &allocation->device_allocation);
+     }
+     else
+     {
+@@ -1490,17 +1621,35 @@
+         if (device->memory_info.window_pace_enabled)
+         {
+             struct vkd3d_memory_info *memory = &device->memory_info;
++            struct window_alloc_trace *trace = device->window_alloc_trace;
+             uint32_t wait_ms, spent_ms;
++            bool exhausted;
+
+             pthread_mutex_lock(&memory->budget_lock);
+             wait_ms = window_pace_reserve(&memory->window_pace,
+                     vkd3d_get_current_time_ns(), memory_requirements.size);
+             spent_ms = memory->window_pace.spent_ms;
++            exhausted = trace && !trace->pace_exhaustion_reported && window_pace_exhausted(&memory->window_pace);
++            if (exhausted)
++                trace->pace_exhaustion_reported = true;
+             pthread_mutex_unlock(&memory->budget_lock);
++            if (trace && (wait_ms || exhausted))
++            {
++                AcquireSRWLockExclusive(&trace->counters_lock);
++                window_alloc_pace_begin(&trace->counters, wait_ms, exhausted);
++                ReleaseSRWLockExclusive(&trace->counters_lock);
++            }
+             if (wait_ms)
+             {
+                 INFO("Window allocation wait %u ms, cumulative %u ms.\n", wait_ms, spent_ms);
+                 Sleep(wait_ms);
++                if (trace)
++                {
++                    uint64_t now_ns = vkd3d_get_current_time_ns();
++                    AcquireSRWLockExclusive(&trace->counters_lock);
++                    window_alloc_pace_end(&trace->counters, wait_ms, now_ns);
++                    ReleaseSRWLockExclusive(&trace->counters_lock);
++                }
+             }
+         }
+ #endif
+--- a/libs/vkd3d/swapchain.c
++++ b/libs/vkd3d/swapchain.c
+@@ -3098,6 +3098,7 @@
+             (vk_result == VK_SUCCESS || vk_result == VK_SUBOPTIMAL_KHR))
+     {
+         window_trace_present(chain, present_count);
++        vkd3d_window_alloc_present(chain->queue->device);
+         if (lane)
+         {
+             unsigned int bucket;
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -819,6 +819,9 @@
+ {
+     VkDeviceMemory vk_memory;
+     uint32_t vk_memory_type;
++#ifdef _WIN32
++    uint8_t window_alloc_kind;
++#endif
+     VkDeviceSize size;
+ };
+
+@@ -1262,6 +1265,11 @@
+         void *pNext, bool respect_budget, struct vkd3d_device_memory_allocation *allocation);
+ void vkd3d_free_device_memory(struct d3d12_device *device,
+         const struct vkd3d_device_memory_allocation *allocation);
++#ifdef _WIN32
++void vkd3d_window_alloc_init(struct d3d12_device *device);
++void vkd3d_window_alloc_present(struct d3d12_device *device);
++void vkd3d_window_alloc_cleanup(struct d3d12_device *device);
++#endif
+ HRESULT vkd3d_allocate_internal_buffer_memory(struct d3d12_device *device, VkBuffer vk_buffer,
+         VkMemoryPropertyFlags type_flags,
+         struct vkd3d_device_memory_allocation *allocation);
+@@ -5533,6 +5541,9 @@
+     struct vkd3d_bindless_state bindless_state;
+     struct vkd3d_queue_timeline_trace queue_timeline_trace;
+     struct vkd3d_memory_info memory_info;
++#ifdef _WIN32
++    struct window_alloc_trace *window_alloc_trace;
++#endif
+     struct vkd3d_meta_ops meta_ops;
+     struct vkd3d_sampler_view_map sampler_map;
+     struct vkd3d_sampler_state sampler_state;
+--- a/libs/vkd3d/window_pace.h
++++ b/libs/vkd3d/window_pace.h
+@@ -1,7 +1,11 @@
+ #ifndef VKD3D_WINDOW_PACE_H
+ #define VKD3D_WINDOW_PACE_H
+
++#include <stdbool.h>
+ #include <stdint.h>
++
++#define WINDOW_PACE_END_BYTES (2048ull << 20)
++#define WINDOW_PACE_MAX_MS 20000u
+
+ /* One reservation per direct allocation attempt. Caller serializes only
+  * reservation, never the following wait. All counters start at zero. */
+@@ -11,13 +15,18 @@
+     uint32_t spent_ms;
+ };
+
++static inline bool window_pace_exhausted(const struct window_pace *p)
++{
++    return p->bytes >= WINDOW_PACE_END_BYTES || p->spent_ms >= WINDOW_PACE_MAX_MS;
++}
++
+ static inline uint32_t window_pace_reserve(struct window_pace *p, uint64_t now_ns, uint64_t bytes)
+ {
+-    const uint64_t begin = 480ull << 20, end = 2048ull << 20, rate = 96ull << 20;
++    const uint64_t begin = 480ull << 20, end = WINDOW_PACE_END_BYTES, rate = 96ull << 20;
+     const uint64_t credit_ns = ((64ull << 20) * 1000000000ull + rate - 1) / rate;
+     uint64_t start, elapsed, wait_ms;
+
+-    if (!bytes || p->bytes >= end || p->spent_ms >= 20000)
++    if (!bytes || window_pace_exhausted(p))
+         return 0;
+
+     start = p->bytes > begin ? p->bytes : begin;
+@@ -40,8 +49,8 @@
+     wait_ms = (p->debt_ns - credit_ns + 999999) / 1000000;
+     if (wait_ms > 750)
+         wait_ms = 750;
+-    if (wait_ms > 20000 - p->spent_ms)
+-        wait_ms = 20000 - p->spent_ms;
++    if (wait_ms > WINDOW_PACE_MAX_MS - p->spent_ms)
++        wait_ms = WINDOW_PACE_MAX_MS - p->spent_ms;
+     p->spent_ms += (uint32_t)wait_ms;
+     return (uint32_t)wait_ms;
+ }
+--- /dev/null
++++ b/libs/vkd3d/window_alloc_stats.h
+@@ -0,0 +1,141 @@
++#ifndef VKD3D_WINDOW_ALLOC_STATS_H
++#define VKD3D_WINDOW_ALLOC_STATS_H
++
++#include <inttypes.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <vulkan/vulkan_core.h>
++
++enum window_alloc_kind
++{
++    WINDOW_ALLOC_ORDINARY,
++    WINDOW_ALLOC_CHUNK,
++    WINDOW_ALLOC_IMPORT,
++    WINDOW_ALLOC_KIND_COUNT,
++};
++
++static inline enum window_alloc_kind window_alloc_classify(const VkBaseInStructure *next, bool chunk)
++{
++    while (next)
++    {
++        if (next->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT ||
++                next->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR)
++            return WINDOW_ALLOC_IMPORT;
++        next = next->pNext;
++    }
++    return chunk ? WINDOW_ALLOC_CHUNK : WINDOW_ALLOC_ORDINARY;
++}
++
++struct window_alloc_bucket
++{
++    uint64_t allocations, frees;
++    uint64_t allocated_bytes, freed_bytes;
++    uint64_t live_bytes, peak_bytes;
++};
++
++struct window_alloc_counters
++{
++    struct window_alloc_bucket kind[WINDOW_ALLOC_KIND_COUNT];
++    uint64_t live_bytes, peak_bytes, unmatched_frees;
++    uint64_t waits_started, waits_finished, reserved_ms, finished_ms, last_finish_ns;
++    bool pace_exhausted;
++};
++
++/* The caller serializes access. Values include only driver operations that
++ * returned. A suballocation range does not allocate or release VkDeviceMemory. */
++static inline void window_alloc_add(struct window_alloc_counters *counters,
++        enum window_alloc_kind kind, uint64_t size)
++{
++    struct window_alloc_bucket *bucket = &counters->kind[kind];
++
++    ++bucket->allocations;
++    bucket->allocated_bytes += size;
++    bucket->live_bytes += size;
++    if (bucket->peak_bytes < bucket->live_bytes)
++        bucket->peak_bytes = bucket->live_bytes;
++    counters->live_bytes += size;
++    if (counters->peak_bytes < counters->live_bytes)
++        counters->peak_bytes = counters->live_bytes;
++}
++
++static inline void window_alloc_remove(struct window_alloc_counters *counters,
++        enum window_alloc_kind kind, uint64_t size)
++{
++    struct window_alloc_bucket *bucket = &counters->kind[kind];
++
++    if (bucket->frees == bucket->allocations || size > bucket->live_bytes)
++    {
++        /* Flag inconsistent attribution without changing allocator behavior. */
++        ++counters->unmatched_frees;
++        return;
++    }
++    ++bucket->frees;
++    bucket->freed_bytes += size;
++    bucket->live_bytes -= size;
++    counters->live_bytes -= size;
++}
++
++static inline void window_alloc_pace_begin(struct window_alloc_counters *counters,
++        uint32_t wait_ms, bool exhausted)
++{
++    counters->pace_exhausted |= exhausted;
++    if (wait_ms)
++    {
++        ++counters->waits_started;
++        counters->reserved_ms += wait_ms;
++    }
++}
++
++static inline void window_alloc_pace_end(struct window_alloc_counters *counters,
++        uint32_t wait_ms, uint64_t now_ns)
++{
++    ++counters->waits_finished;
++    counters->finished_ms += wait_ms;
++    if (counters->last_finish_ns < now_ns)
++        counters->last_finish_ns = now_ns;
++}
++
++static const char window_alloc_csv_header[] =
++        "timestamp_ns,sample,final,pace_enabled,pace_exhausted,pace_started,pace_finished,pace_pending,"
++        "pace_reserved_ms,pace_finished_ms,pace_last_finish_ns,live_B,peak_B,unmatched_frees,"
++        "ordinary_allocs,ordinary_frees,ordinary_alloc_B,ordinary_free_B,ordinary_live_B,ordinary_peak_B,"
++        "chunk_allocs,chunk_frees,chunk_alloc_B,chunk_free_B,chunk_live_B,chunk_peak_B,"
++        "import_allocs,import_frees,import_alloc_B,import_free_B,import_live_B,import_peak_B\n";
++
++static inline size_t window_alloc_csv_row(char *row, size_t capacity, const struct window_alloc_counters *counters,
++        uint64_t now_ns, uint64_t sample, bool final, bool pace_enabled)
++{
++    size_t used;
++    unsigned int i;
++    int count;
++
++    count = snprintf(row, capacity, "%"PRIu64",%"PRIu64",%u,%u,%u,%"PRIu64",%"PRIu64",%"PRIu64",%"PRIu64
++            ",%"PRIu64",%"PRIu64",%"PRIu64",%"PRIu64",%"PRIu64,
++            now_ns, sample, (unsigned int)final, (unsigned int)pace_enabled, (unsigned int)counters->pace_exhausted,
++            counters->waits_started, counters->waits_finished, counters->waits_started - counters->waits_finished,
++            counters->reserved_ms, counters->finished_ms, counters->last_finish_ns,
++            counters->live_bytes, counters->peak_bytes, counters->unmatched_frees);
++    if (count < 0 || (size_t)count >= capacity)
++        return 0;
++    used = count;
++
++    for (i = 0; i < WINDOW_ALLOC_KIND_COUNT; ++i)
++    {
++        const struct window_alloc_bucket *bucket = &counters->kind[i];
++        count = snprintf(row + used, capacity - used,
++                ",%"PRIu64",%"PRIu64",%"PRIu64",%"PRIu64",%"PRIu64",%"PRIu64,
++                bucket->allocations, bucket->frees, bucket->allocated_bytes, bucket->freed_bytes,
++                bucket->live_bytes, bucket->peak_bytes);
++        if (count < 0 || (size_t)count >= capacity - used)
++            return 0;
++        used += count;
++    }
++    if (capacity - used < 2)
++        return 0;
++    row[used++] = '\n';
++    row[used] = '\0';
++    return used;
++}
++
++#endif
