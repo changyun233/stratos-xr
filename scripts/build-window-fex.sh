@@ -18,7 +18,12 @@ case ${1:-reuse} in
         prefix=lifetime
         link=lifetime-current
         ;;
-    *) echo 'Usage: scripts/build-window-fex.sh [reuse|view|view-tuned|lifetime]' >&2; exit 2 ;;
+    helper64)
+        patches=(arm64ec-foz-view.patch block-links-lifetime.patch jit-buffer-generation-limit.patch)
+        prefix=helper64
+        link=helper64-current
+        ;;
+    *) echo 'Usage: scripts/build-window-fex.sh [reuse|view|view-tuned|lifetime|helper64]' >&2; exit 2 ;;
 esac
 patch_dir=$PWD/../../patches/fex
 if [[ ! -f "$src/Source/Windows/ARM64EC/Module.cpp" ]] ||
@@ -43,6 +48,6 @@ if [[ $link == view-tuned-current ]]; then
 fi
 printf 'Wine builtin DLL\0' | cmp -n 17 -i 0:64 - fexbuild/Bin/libarm64ecfex.dll
 ln -sfnT "${out##*/}" "../$link"
-if [[ $link == lifetime-current ]]; then
+if [[ $link == lifetime-current || $link == helper64-current ]]; then
     printf '%s\n' "$out/fexbuild/Bin/libarm64ecfex.dll"
 fi

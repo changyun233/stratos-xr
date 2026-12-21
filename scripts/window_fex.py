@@ -24,6 +24,8 @@ PROBE = "StratosReuseProbe"
 BINARY = Path("fexbuild/Bin/libarm64ecfex.dll")
 BUILDS = {"reuse": "window-current", "view": "view-current", "compact": "current"}
 LIFETIME_BUILD = "lifetime-current"
+HELPER_BUILD = "helper64-current"
+HELPER_SHA256 = "c99c3bb132b763db92eb79fdf3d04f3789cfe6de5e7f9b5a753e89d4a06e381b"
 VIEW_SHA256 = "1934e9f98b319cdd1d3dc0d3bb51009a3f716fc7256b6f62e37fe9640e47327e"
 LIFETIME_SHA256 = "14e3312c088d987b50e6686fb50ffa4335ee827ec7be39c1c4602175cbca22c5"
 DESKTOP = DRIVE + "/users/xuser/Desktop/"
@@ -46,6 +48,7 @@ def lifetime_binary(mode):
     name, expected = {
         "view": (BUILDS["view"], VIEW_SHA256),
         "lifetime": (LIFETIME_BUILD, LIFETIME_SHA256),
+        "helper": (HELPER_BUILD, HELPER_SHA256),
     }[mode]
     data = (ROOT / "build/fibers" / name / BINARY).read_bytes()
     if (sha(data) != expected or not data.startswith(b"MZ")
@@ -58,7 +61,10 @@ def switch_lifetime(guard, mode):
     # Check the rollback build before switching away from view. Rollback itself
     # remains possible using the pinned digest if the candidate file disappears.
     view = lifetime_binary("view")
-    new = lifetime_binary("lifetime") if mode == "lifetime" else view
+    new = lifetime_binary(mode) if mode != "view" else view
+    if mode == "helper":
+        lifetime_binary("lifetime")
+    accepted = "|".join((VIEW_SHA256, LIFETIME_SHA256, HELPER_SHA256))
     original = sha((ROOT / "build/fibers/current" / BINARY).read_bytes())
     expected = sha(new)
     private(f"""
@@ -71,8 +77,8 @@ test "$(digest "$b")" = {original}
 test "$(cat "$b.sha256")" = {original}
 before=$(digest "$t")
 installed=$(cat "$m")
-case "$before" in {VIEW_SHA256}|{LIFETIME_SHA256}) ;; *) exit 1 ;; esac
-case "$installed" in {VIEW_SHA256}|{LIFETIME_SHA256}) ;; *) exit 1 ;; esac
+case "$before" in {accepted}) ;; *) exit 1 ;; esac
+case "$installed" in {accepted}) ;; *) exit 1 ;; esac
 tmp=
 record=
 trap 'if test -n "$tmp"; then rm -f "$tmp"; fi; if test -n "$record"; then rm -f "$record"; fi' EXIT
@@ -112,8 +118,9 @@ test "$(digest "$tmp")" = "$(digest "$b")"
 mv -f "$tmp" "$t"
 """)
         return
-    if action in ("install-lifetime", "restore-view"):
-        switch_lifetime(guard, "lifetime" if action == "install-lifetime" else "view")
+    compare = {"install-lifetime": "lifetime", "restore-view": "view", "install-helper": "helper"}
+    if action in compare:
+        switch_lifetime(guard, compare[action])
         return
     baseline = sha((ROOT / "build/fibers/current" / BINARY).read_bytes())
     view = action in ("install-view", "install-tuned")
@@ -175,8 +182,30 @@ def variant(data, mode="reuse"):
     return data.replace(env[0], new, 1)
 
 
+def helper_profile(instance, mib):
+    """Use a separate config for this shortcut, sharing the unchanged game cache."""
+    if type(mib) is not int or mib not in (32, 64):
+        raise ValueError("Unsupported WebHelper JIT buffer target")
+    env, = (line[8:] for line in instance.splitlines() if line.startswith(b"envVars="))
+    old = b"FEX_APP_CONFIG=C:/stratos-xr/fex-view.json"
+    if (instance.count(old) != 1 or old not in env.split() or env.count(b"FEX_APP_CONFIG=") != 1
+            or b"FEX_JITBUFFERMAXSIZEMIB=" in env.upper()):
+        raise ValueError("Expected original view settings")
+    config = json.loads((ROOT / "configs/fex-window.json").read_bytes())
+    game = config["AppOverrides"]["FlightSimulator2024.exe"]
+    game.update(DiskCacheFileMapping="1", DiskCachePath="C:/stratos-xr/fex-view/")
+    expected = (json.dumps(config, indent=2) + "\n").encode()
+    raw = private(f'test ! -L {BASE}/fex-view.json; cat {BASE}/fex-view.json')
+    if raw != expected or list(config["AppOverrides"]) != ["FlightSimulator2024.exe"]:
+        raise ValueError("Unexpected baseline FEX view profile")
+    config["AppOverrides"]["steamwebhelper.exe"] = {"JITBufferMaxSizeMiB": str(mib)}
+    filename = f"fex-helper-{mib}.json"
+    stage(f"{BASE}/{filename}", (json.dumps(config, indent=2) + "\n").encode())
+    return instance.replace(old, b"FEX_APP_CONFIG=C:/stratos-xr/" + filename.encode(), 1)
+
+
 def check_build(mode):
-    if mode == "lifetime":
+    if mode in ("lifetime", "helper"):
         digest = sha(lifetime_binary(mode))
     else:
         digest = sha((ROOT / "build/fibers" / BUILDS[mode] / BINARY).read_bytes())
@@ -295,11 +324,11 @@ awk '/stratos-xr\\/{directory_name}\\/.*[.]foz/ {{if ($2 !~ /^r--/) exit 1; ++n}
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         description=__doc__,
-        epilog=("install-lifetime switches an installed view DLL to the pinned lifetime build. "
+        epilog=("install-lifetime and install-helper switch between the pinned builds after install-view. "
                 "restore-view switches back to the pinned view build. restore recovers the original DLL."),
     )
     parser.add_argument("action", choices=["install", "install-view", "install-tuned", "install-lifetime",
-                                          "restore-view", "restore", *BUILDS,
+                                          "install-helper", "restore-view", "restore", *BUILDS,
                                           "probe-on", "probe-off", "probe-view", "probe-limit"])
     args = parser.parse_args()
     try:

@@ -762,3 +762,23 @@ python3 -B scripts/window_startup.py build/pages/hw11.log build/pages/hw12.log
 python3 -B scripts/window_budget.py build/full/hw12-budget.log build/full/hw12-pressure.log \
     --boot-record build/full/hw12.json --expect-truncation 109469 3958
 ```
+
+### hw13 正常释放块链接页的 FEX 构建
+
+04:22:56 前后创建进程，沿用 hw12 的配置并增加 `--fex-lifetime`。实机核对 FEX 为 14e3312c…、d3d12core 为 2a1be493…，可见映射合并组件和文件缓存。约 85 秒 PICO 桌面取得焦点，04:24:30 恢复窗口。高通硬件解码器和色彩转换组件通过校验，04:27:22 转换计数 7320，最终至少 21600。
+
+04:26:46 开始采样，游戏 1696 个样本中匿名映射 987，libc 583，libgstvideo 2。主线程 284 个样本中匿名映射 278。04:27:29 的调度跟踪中主线程运行 4170.0 毫秒、渲染线程 4257.6 毫秒，保留调度跨度 5.538 秒。UID 的 GPU 活跃时间为 1.293 秒，覆盖 5.568 秒。导入器报告两条区间因同轨重叠而被丢弃，本段不据此计算完整帧时。
+
+```sh
+sed 's/8385/21715/g' tools/xr/window_media_samples.sql >build/window/hw13-raw.sql
+trace_processor query --format csv build/window/hw13-raw.pftrace -f build/window/hw13-raw.sql
+trace_processor query --format csv build/window/hw13-mount.pftrace -f tools/xr/pressure.sql
+python3 -B scripts/window_budget.py build/full/hw13-budget.log build/full/hw13-pressure.log \
+    --boot-record build/full/hw13.json --expect-truncation 72320 3958
+```
+
+04:28:51 游戏 PSS/SwapPss 为 2987.5/1351.2 MiB，7 个客户端进程合计 399.0/2243.2 MiB。hw12 对应时刻为 2895.1/1748.4 和 357.2/2600.9 MiB，客户端进程数为 8。04:29:58 第四组完成，耗时 313.9258 秒。第三组至第四组的采样点相差约 312 秒，主线程执行 195.218 秒、可运行等待 66.089 秒。没有观察到挂载提速。
+
+04:30:48 画面为 49%，04:32:03 为 68%。04:33:03 观察到 PICO 桌面或 Dock 上前，核验调试进程和当前活动后恢复原窗口一次。04:33:08 已在 top-app，系统可用约 461 MiB，游戏匿名驻留 720 MiB、换出 5392 MiB。04:33:08.398 仍被 lowmemorykiller 终止，oom_score_adj 为 0，原因是交换余量 824772 kB 低于阈值 838860 kB，同时报告 33% 抖动。此处是 lowmemorykiller 的判定值，须与全机 meminfo 的 SwapFree 分开。图形堆峰值 2216 MiB，末值 2152 MiB，累计分配等待 12716 毫秒。未进入菜单。设备内原始图形日志另存并逐字节核对。
+
+04:33:36 在空闲容器用 `python3 -B scripts/window_color_test.py host-import` 运行独立能力探针，实际加载 Gen8 V37。Wrapper (Adreno 840) 未枚举 VK_EXT_external_memory_host，返回 3。没有导入任何外部内存，保留 hw12 的 GPU 暂存路径。

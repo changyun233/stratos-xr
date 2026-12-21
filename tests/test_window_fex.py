@@ -154,6 +154,55 @@ class WindowFexTest(unittest.TestCase):
                 device.assert_not_called()
             path.write_bytes(contents)
 
+    def test_helper_target_keeps_every_existing_setting(self):
+        base, desktop, config = self.setup_profile()
+        entry = fex.variant(desktop.read_bytes(), "view")
+        expected = json.loads(config.read_bytes())
+        expected["AppOverrides"]["FlightSimulator2024.exe"].update(
+            DiskCacheFileMapping="1", DiskCachePath="C:/stratos-xr/fex-view/")
+        baseline = (json.dumps(expected, indent=2) + "\n").encode()
+        (base / "fex-view.json").write_bytes(baseline)
+        for mib in (32, 64):
+            new = fex.helper_profile(entry, mib)
+            path = f"fex-helper-{mib}.json"
+            self.assertEqual(new, entry.replace(b"fex-view.json", path.encode()))
+            plan = json.loads((base / path).read_bytes())
+            self.assertEqual(plan["AppOverrides"].pop("steamwebhelper.exe"),
+                             {"JITBufferMaxSizeMiB": str(mib)})
+            self.assertEqual(plan, expected)
+        for mib in (8, True, 32.0, "64", 128):
+            with self.assertRaises(ValueError):
+                fex.helper_profile(entry, mib)
+        self.assertEqual((base / "fex-view.json").read_bytes(), baseline)
+        with self.assertRaises(ValueError):
+            fex.helper_profile(entry + b"envVars=another\n", 32)
+        (base / "fex-view.json").write_bytes(b'{}')
+        with self.assertRaises(ValueError):
+            fex.helper_profile(entry, 32)
+
+    def test_helper_dll_can_return_to_lifetime_or_view(self):
+        view, lifetime = self.setup_lifetime()
+        dll = self.root / "build/fibers" / fex.HELPER_BUILD / fex.BINARY
+        dll.parent.mkdir(parents=True)
+        candidate = lifetime + b"Helper"
+        dll.write_bytes(candidate)
+        with patch.object(fex, "HELPER_SHA256", fex.sha(candidate)):
+            fex.runtime("install-view")
+            fex.runtime("install-lifetime")
+            fex.runtime("install-helper")
+            fex.check_build("helper")
+            self.assertEqual(self.target.read_bytes(), candidate)
+            with self.assertRaises(subprocess.CalledProcessError):
+                fex.check_build("lifetime")
+            fex.runtime("install-lifetime")
+            self.assertEqual(self.target.read_bytes(), lifetime)
+            fex.runtime("install-helper")
+            dll.unlink()
+            fex.runtime("restore-view")
+            self.assertEqual(self.target.read_bytes(), view)
+            fex.runtime("restore")
+            self.assertEqual(self.target.read_bytes(), b"test")
+
     def test_profile(self):
         self.assertEqual(fex.variant(self.desktop), self.desktop.replace(b"fex-window", b"fex-reuse"))
         for marker in (b"stratosWindow=1", b"mapMergeShim=1", b"libstratos_pages.so", b"fex-window"):

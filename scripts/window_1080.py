@@ -6,10 +6,10 @@ import subprocess
 import time
 
 if __package__:
-    from .window_fex import APP, BASE, DESKTOP, DRIVE, HOME, ROOT, WINDOW, check_build, private, sha, stage
+    from .window_fex import APP, BASE, DESKTOP, DRIVE, HOME, ROOT, WINDOW, check_build, helper_profile, private, sha, stage
     from .window_fex import shortcut as probe_shortcut
 else:
-    from window_fex import APP, BASE, DESKTOP, DRIVE, HOME, ROOT, WINDOW, check_build, private, sha, stage
+    from window_fex import APP, BASE, DESKTOP, DRIVE, HOME, ROOT, WINDOW, check_build, helper_profile, private, sha, stage
     from window_fex import shortcut as probe_shortcut
 
 SAVE = HOME + "/.window-1080"
@@ -162,8 +162,16 @@ def alternate(name, *, diagnostic=False, pace=False):
     return data, "|".join(sorted(accepted))
 
 
-def install(*, wsi=False, pace=False, control=False, fex_lifetime=False):
-    check_build("lifetime" if fex_lifetime else "view")
+def fex_mode(lifetime, helper_mib):
+    if helper_mib is None:
+        return "lifetime" if lifetime else "view"
+    if lifetime or type(helper_mib) is not int or helper_mib not in (32, 64):
+        raise ValueError("Select one FEX build and a supported helper size")
+    return "helper"
+
+
+def install(*, wsi=False, pace=False, control=False, fex_lifetime=False, helper_mib=None):
+    check_build(fex_mode(fex_lifetime, helper_mib))
     desktop = shortcut(private("cat " + DESKTOP + "StratosView.desktop"))
     original = private(f'test ! -L "{CFG}"; cat "{CFG}"')
     new = profile(original)
@@ -266,12 +274,13 @@ def tray_launcher(instance):
 
 
 def launch(*, wsi=False, pace=False, control=False, sync_normal=False, conversion_trace=False,
-           conversion_meta=False, memory_trace=False, gpu_color=False, fex_lifetime=False, steam_tray=False):
+           conversion_meta=False, memory_trace=False, gpu_color=False, fex_lifetime=False, steam_tray=False,
+           helper_mib=None):
     if __package__:
         from .window_hwvideo import prepare
     else:
         from window_hwvideo import prepare
-    check_build("lifetime" if fex_lifetime else "view")
+    check_build(fex_mode(fex_lifetime, helper_mib))
     base = private(f"cat {ENTRY}")
     original = private("cat " + DESKTOP + "StratosView.desktop")
     if base != shortcut(original):
@@ -285,6 +294,8 @@ def launch(*, wsi=False, pace=False, control=False, sync_normal=False, conversio
         private(LOCAL_PREFIX + f'test ! -L {target}; test "$(sha256sum {target} | cut -d" " -f1)" = {expected}')
     # Measurement flags live only in this launch's private hardware profile.
     instance = shortcut(original, wsi=wsi, pace=pace, memory_trace=memory_trace)
+    if helper_mib is not None:
+        instance = helper_profile(instance, helper_mib)
     if steam_tray:
         instance = tray_launcher(instance)
     if sync_normal:
@@ -343,8 +354,11 @@ if __name__ == "__main__":
     timing = parser.add_mutually_exclusive_group()
     timing.add_argument("--wsi", action="store_true", help="use the pinned WSI build and measure queue waits")
     parser.add_argument("--pace", action="store_true", help="pace a bounded startup burst of graphics allocations")
-    parser.add_argument("--fex-lifetime", action="store_true",
-                        help="require the separately installed FEX pool lifetime candidate instead of view")
+    fex_options = parser.add_mutually_exclusive_group()
+    fex_options.add_argument("--helper-mib", type=int, choices=(32, 64),
+                             help="require the helper FEX build and set the WebHelper JIT size target")
+    fex_options.add_argument("--fex-lifetime", action="store_true",
+                             help="require the separately installed FEX pool lifetime candidate instead of view")
     timing.add_argument("--control", action="store_true", help="use the same WSI build without queue timing")
     parser.add_argument("--sync-normal", action="store_true",
                         help="launch once with the Winlator Normal frame sync policy")
@@ -363,16 +377,18 @@ if __name__ == "__main__":
     if args.action != "launch" and any((args.sync_normal, args.conversion_trace, args.conversion_meta,
                                         args.memory_trace, args.gpu_color, args.steam_tray)):
         parser.error("sync, conversion, tray and memory options only apply to launch")
-    if (args.wsi or args.control or args.pace or args.fex_lifetime) and args.action not in ("install", "launch"):
+    if (any((args.wsi, args.control, args.pace, args.fex_lifetime, args.helper_mib))
+            and args.action not in ("install", "launch")):
         parser.error("DLL options only apply to install and launch")
     try:
         if args.action == "launch":
             launch(wsi=args.wsi, pace=args.pace, control=args.control, sync_normal=args.sync_normal,
                    conversion_trace=args.conversion_trace, conversion_meta=args.conversion_meta,
                    memory_trace=args.memory_trace, gpu_color=args.gpu_color, fex_lifetime=args.fex_lifetime,
-                   steam_tray=args.steam_tray)
+                   steam_tray=args.steam_tray, helper_mib=args.helper_mib)
         elif args.action == "install":
-            install(wsi=args.wsi, pace=args.pace, control=args.control, fex_lifetime=args.fex_lifetime)
+            install(wsi=args.wsi, pace=args.pace, control=args.control,
+                    fex_lifetime=args.fex_lifetime, helper_mib=args.helper_mib)
         else:
             actions[args.action]()
     except (OSError, subprocess.CalledProcessError, ValueError) as exc:

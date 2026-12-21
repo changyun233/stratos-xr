@@ -185,6 +185,24 @@ class Window1080InstallTest(unittest.TestCase):
     def assert_dlls(self, expected):
         self.assertEqual({name: path.read_bytes() for name, path in self.targets.items()}, expected)
 
+    def test_helper_candidate_requires_own_build_and_isolated_profile(self):
+        for target in (32, 64):
+            window.install(helper_mib=target)
+            self.check_build.assert_called_with("helper")
+            with patch.object(window, "helper_profile", return_value=b"custom") as custom, \
+                    patch("scripts.window_hwvideo.prepare", return_value=("temp", "probe")) as prepare, \
+                    patch.object(window, "start_shortcut"):
+                window.launch(helper_mib=target)
+                self.check_build.assert_called_with("helper")
+                custom.assert_called_once_with(NATIVE_DESKTOP, target)
+                self.assertEqual(prepare.call_args.args[0], b"custom")
+                self.assertEqual(self.entry.read_bytes(), NATIVE_DESKTOP)
+        for action in (window.install, window.launch):
+            with self.assertRaises(ValueError):
+                action(helper_mib=64, fex_lifetime=True)
+            with self.assertRaises(ValueError):
+                action(helper_mib=16)
+
     def test_tray_launch_changes_only_private_executable(self):
         window.install()
         binary = self.root / "build/window-tray/StratosTray.exe"

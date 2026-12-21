@@ -1,0 +1,287 @@
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -779,6 +779,15 @@
+           "Meta option that if config has ever changed definitions dramatically enough that we can rev the version.",
+           "Be mindful that this will invalidate all caches!"
+         ]
++      },
++      "JITBUFFERMAXSIZEMIB": {
++        "Type": "str",
++        "Default": "128",
++        "AffectsCodeGen": "false",
++        "Comment": "Kept after the existing options to preserve serialized cache IDs.",
++        "Desc": [
++          "JSON-only JITBufferMaxSizeMiB accepts 32 or 64. Other values retain the 128 MiB default."
++        ]
+       }
+     }
+   }
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -225,6 +225,7 @@
+
+   void OnCodeBufferAllocated(const std::shared_ptr<CPU::CodeBuffer>&) override;
+   void ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer = true) override;
++  void ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer, size_t RequiredSpace);
+   void InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) override;
+   void InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override;
+   FEXCore::Utils::WritePriorityMutex::Mutex& GetCodeInvalidationMutex() override {
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.cpp b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+--- a/FEXCore/Source/Interface/Core/CPUBackend.cpp
++++ b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+@@ -308,11 +308,12 @@
+
+   CPUBackend::~CPUBackend() = default;
+
+-  auto CPUBackend::AcquireNewSharedCodeBuffer() -> CodeBuffer* {
++  auto CPUBackend::AcquireNewSharedCodeBuffer(size_t RequiredSpace) -> CodeBuffer* {
+     auto PrevCodeBuffer = CurrentCodeBuffer;
+
+     // Resize the code buffer and reallocate our code size
+-    CurrentCodeBuffer = PrivateCodeBuffer ? SharedCodeBuffers.AllocatePrivateCodeBuffer() : SharedCodeBuffers.StartLargerCodeBuffer();
++    CurrentCodeBuffer = PrivateCodeBuffer ? SharedCodeBuffers.AllocatePrivateCodeBuffer(RequiredSpace)
++                                          : SharedCodeBuffers.StartLargerCodeBuffer(RequiredSpace);
+
+     RegisterForSignalHandler(std::move(PrevCodeBuffer));
+     return CurrentCodeBuffer.get();
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.h b/FEXCore/Source/Interface/Core/CPUBackend.h
+--- a/FEXCore/Source/Interface/Core/CPUBackend.h
++++ b/FEXCore/Source/Interface/Core/CPUBackend.h
+@@ -124,7 +124,7 @@
+
+     virtual fextl::vector<FEXCore::CPU::Relocation> TakeRelocations(uint64_t GuestBaseAddress) = 0;
+
+-    virtual void ClearCache() {}
++    virtual void ClearCache(size_t RequiredSpace) {}
+
+     /**
+      * @brief Clear any relocations after JIT compiling
+@@ -153,7 +153,7 @@
+
+     // Acquires a new shared code buffer, setting `CurrentCodeBuffer` and returning a pointer to it.
+     [[nodiscard]]
+-    CodeBuffer* AcquireNewSharedCodeBuffer();
++    CodeBuffer* AcquireNewSharedCodeBuffer(size_t RequiredSpace);
+
+     // This is the code buffer containing the main code under execution by this thread.
+     // CheckCodeBufferUpdate must be used before compiling new code.
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -606,11 +606,15 @@
+ }
+
+ void ContextImpl::ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer) {
++  ClearCodeCache(Thread, NewCodeBuffer, 0);
++}
++
++void ContextImpl::ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer, size_t RequiredSpace) {
+   FEXCORE_PROFILE_INSTANT("ClearCodeCache");
+
+   if (NewCodeBuffer) {
+     // Allocate new CodeBuffer + L3 LookupCache and clear L1+L2 caches
+-    Thread->CPUBackend->ClearCache();
++    Thread->CPUBackend->ClearCache(RequiredSpace);
+   } else {
+     // Clear L1+L2 cache of this thread, and clear L3 cache across any threads using it
+     auto lk = Thread->LookupCache->AcquireWriteLock();
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -729,12 +729,12 @@
+   ThreadState->LookupCache->Shared = CurrentCodeBuffer->LookupCache.get();
+ }
+
+-void Arm64JITCore::ClearCache() {
++void Arm64JITCore::ClearCache(size_t RequiredSpace) {
+   // NOTE: Holding on to the reference here is required to ensure validity of the WriteLock mutex
+   auto PrevCodeBuffer = CurrentCodeBuffer;
+   auto lk = PrevCodeBuffer->LookupCache->AcquireWriteLock();
+
+-  auto CodeBuffer = AcquireNewSharedCodeBuffer();
++  auto CodeBuffer = AcquireNewSharedCodeBuffer(RequiredSpace);
+   ThreadState->LookupCache->ChangeGuestToHostMapping(*PrevCodeBuffer, *CodeBuffer->LookupCache, lk);
+ }
+
+@@ -879,6 +879,9 @@
+
+
+ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(size_t Size) {
++  if (Size > SharedCodeBufferManager::MAX_CODE_BUFFER_SIZE - FEXCore::Utils::FEX_PAGE_SIZE) {
++    ERROR_AND_DIE_FMT("JIT code block of {} bytes cannot fit in a code buffer", Size);
++  }
+   CodeBuffer::CodeBufferAllocation AllocatedInfo {};
+   LOGMAN_THROW_A_FMT(CurrentCodeBuffer->LookupCache.get() == ThreadState->LookupCache->Shared, "INVARIANT VIOLATED: SharedLookupCache "
+                                                                                                "doesn't match up!\n");
+@@ -896,7 +899,7 @@
+     if (AllocatedInfo.BufferAllocationOffset == nullptr) {
+       // If it didn't fit then clear the buffer and try again.
+       // This has the possibility of migrating the SharedCodeBuffer. See above in `Arm64JITCore::ClearCache()`
+-      CTX->ClearCodeCache(ThreadState);
++      CTX->ClearCodeCache(ThreadState, true, Size);
+       continue;
+     }
+   }
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -66,7 +66,7 @@
+   [[nodiscard]]
+   CPUBackend::CompiledCode LoadCachedCode(std::span<const uint8_t> HostBytes) override;
+
+-  void ClearCache() override;
++  void ClearCache(size_t RequiredSpace) override;
+
+   void ClearRelocations() override {
+     Relocations.clear();
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -2,6 +2,7 @@
+ #include "Interface/Core/LookupCache.h"
+ #include "Interface/Core/SharedCodeBufferManager.h"
+
++#include <FEXCore/Config/Config.h>
+ #include <FEXCore/fextl/memory.h>
+ #include <FEXCore/Utils/AllocatorHooks.h>
+ #include <FEXCore/Utils/LogManager.h>
+@@ -13,8 +14,6 @@
+
+ namespace FEXCore::CPU {
+ static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 16;
+-// We don't want to move above 128MB atm because that means we will have to encode longer jumps
+-static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 128;
+
+ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
+   : AllocatedSize(Size) {
+@@ -49,6 +48,13 @@
+   FEX_CONFIG_OPT(GlobalJITNaming, GLOBALJITNAMING);
+   FEX_CONFIG_OPT(LibraryJITNaming, LIBRARYJITNAMING);
+   FEX_CONFIG_OPT(BlockJITNaming, BLOCKJITNAMING);
++  FEX_CONFIG_OPT(MaxSizeMiB, JITBUFFERMAXSIZEMIB);
++
++  if (MaxSizeMiB() == "32") {
++    MaxCodeBufferSize = 32 * 1024 * 1024;
++  } else if (MaxSizeMiB() == "64") {
++    MaxCodeBufferSize = 64 * 1024 * 1024;
++  }
+
+   // Only name the JIT buffers if perf JIT naming is disabled.
+   // `perf top` prefers VMA names over the JIT symbols file for some reason.
+@@ -95,23 +101,37 @@
+   return Latest;
+ }
+
+-fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer() {
++size_t SharedCodeBufferManager::GetCodeBufferLimit(size_t RequiredSpace) const {
++  // Allow an oversized block to reach the original limit. The guard page is
++  // counted as part of the generation, so it cannot hold generated code.
++  if (RequiredSpace > MaxCodeBufferSize - FEXCore::Utils::FEX_PAGE_SIZE) {
++    return MAX_CODE_BUFFER_SIZE;
++  }
++  return MaxCodeBufferSize;
++}
++
++fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer(size_t RequiredSpace) {
+   if (!Latest) {
+     // Allocate initial CodeBuffer and return it
+     return GetLatest();
+   }
+
+   auto NewCodeBufferSize = GetLatest()->TotalAllocationSize();
+-  NewCodeBufferSize = std::min<size_t>(NewCodeBufferSize * 2, MAX_CODE_SIZE);
++  NewCodeBufferSize = std::min(NewCodeBufferSize * 2, GetCodeBufferLimit(RequiredSpace));
+   return AllocateNew(NewCodeBufferSize);
+ }
+
+ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartMaximalCodeBuffer() {
+-  return AllocateNew(MAX_CODE_SIZE);
++  return AllocateNew(MaxCodeBufferSize);
+ }
+
+-fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocatePrivateCodeBuffer() {
+-  auto Buffer = fextl::make_shared<CodeBuffer>(GetLatest()->TotalAllocationSize(), NameJITBuffers);
++fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocatePrivateCodeBuffer(size_t RequiredSpace) {
++  const auto Limit = GetCodeBufferLimit(RequiredSpace);
++  auto Size = std::min(GetLatest()->TotalAllocationSize(), Limit);
++  if (RequiredSpace > Size - FEXCore::Utils::FEX_PAGE_SIZE) {
++    Size = Limit;
++  }
++  auto Buffer = fextl::make_shared<CodeBuffer>(Size, NameJITBuffers);
+   OnCodeBufferAllocated(Buffer);
+   return Buffer;
+ }
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+@@ -111,6 +111,8 @@
+  */
+ class SharedCodeBufferManager {
+ public:
++  // Larger generations would require longer jumps.
++  static constexpr size_t MAX_CODE_BUFFER_SIZE = 128 * 1024 * 1024;
+   SharedCodeBufferManager();
+   virtual ~SharedCodeBufferManager() = default;
+
+@@ -120,7 +122,7 @@
+
+   // Allocate a new CodeBuffer with geometric growth up to an internal maximum.
+   // Subsequent calls to GetLatest will point to the returned buffer.
+-  fextl::shared_ptr<CodeBuffer> StartLargerCodeBuffer();
++  fextl::shared_ptr<CodeBuffer> StartLargerCodeBuffer(size_t RequiredSpace);
+
+   // Allocate a new CodeBuffer with maximum internal size.
+   // Subsequent calls to GetLatest will point to the returned buffer.
+@@ -128,7 +130,7 @@
+
+   // Allocate a CodeBuffer that stays out of the sharing: GetLatest keeps returning the shared one, so no other
+   // thread compiles into it or runs its blocks. For a thread whose code carries its own debug breakpoints.
+-  fextl::shared_ptr<CodeBuffer> AllocatePrivateCodeBuffer();
++  fextl::shared_ptr<CodeBuffer> AllocatePrivateCodeBuffer(size_t RequiredSpace);
+
+   virtual void OnCodeBufferAllocated(const std::shared_ptr<CodeBuffer>&) {};
+
+@@ -136,7 +138,9 @@
+   fextl::shared_ptr<CodeBuffer> Latest;
+
+   fextl::shared_ptr<CodeBuffer> AllocateNew(size_t Size);
++  size_t GetCodeBufferLimit(size_t RequiredSpace) const;
+
++  size_t MaxCodeBufferSize {MAX_CODE_BUFFER_SIZE};
+   bool NameJITBuffers {true};
+ };
+ } // namespace FEXCore::CPU
+diff --git a/Source/Common/Config.cpp b/Source/Common/Config.cpp
+--- a/Source/Common/Config.cpp
++++ b/Source/Common/Config.cpp
+@@ -83,8 +83,12 @@
+   }
+ } // namespace JSON
+
++static constexpr auto JITBufferSizeOption = FEXCore::Config::ConfigOption::CONFIG_JITBUFFERMAXSIZEMIB;
++
+ static constexpr std::pair<std::string_view, FEXCore::Config::ConfigOption> ConfigLookup[] {
+-#define OPT_BASE(type, group, enum, json, default) {#json, FEXCore::Config::ConfigOption::CONFIG_##enum},
++#define OPT_BASE(type, group, enum, json, default)                                                           \
++  {FEXCore::Config::ConfigOption::CONFIG_##enum == JITBufferSizeOption ? "JITBufferMaxSizeMiB" : #json,          \
++   FEXCore::Config::ConfigOption::CONFIG_##enum},
+ #include <FEXCore/Config/ConfigValues.inl>
+ };
+
+@@ -333,9 +337,11 @@
+   std::optional<std::string_view> Value;
+
+   // Walk all the environment options and corresponding config option.
+-#define OPT_BASE(type, group, enum, json, default) \
+-  Value = GetVar(EnvMap, "FEX_" #enum);            \
+-  if (Value.has_value()) Set(FEXCore::Config::ConfigOption::CONFIG_##enum, *Value);
++#define OPT_BASE(type, group, enum, json, default)                                                   \
++  if constexpr (FEXCore::Config::ConfigOption::CONFIG_##enum != JITBufferSizeOption) {               \
++    Value = GetVar(EnvMap, "FEX_" #enum);                                                            \
++    if (Value.has_value()) Set(FEXCore::Config::ConfigOption::CONFIG_##enum, *Value);                  \
++  }
+ #define OPT_STRARRAY(group, enum, json, default) \
+   Value = GetVar(EnvMap, "FEX_" #enum);          \
+   if (Value.has_value()) AppendStrArrayValue(FEXCore::Config::ConfigOption::CONFIG_##enum, *Value);
