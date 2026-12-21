@@ -157,3 +157,18 @@ sha256sum build/window-pace-2816/d3d12core.dll
 ARM64EC 产物的 SHA-256 为 `810315fe0c350ae5025d08b115945b6b0e3565465584debb278a5fcf299cf0ca`。安装和启动对照时，在既有参数中同时使用 `--extend-pace --alloc-stats --wsi --pace`。下一轮基线的安装和启动沿用 `--alloc-stats --wsi --pace`。
 
 hw25 在普通成功分配累计 478.4–2144.8 MiB 之间缺少 54.156 秒的分配快照。此间已耗尽原来的 2048 MiB 字节计费范围，共发出 13.576 秒请求等待。进程年龄 503.91 秒时，系统可用内存已降到 490 MiB，早于最后一次等待完成。确认耗尽之后的 6.15 秒内，最低可用内存为 466 MiB，直接扫描计数增加 3018，换出计数增加 406281。新终点可使用更多尾段请求，若预约前缀相同，请求等待最多额外 6.424 秒。该数值是累计请求额度，墙钟开销、系统压力及能否更快到达菜单仍需同条件实测。
+
+### 后段的分配速率对照
+
+```sh
+bash scripts/build-window-pace-tail.sh
+bash tests/test-window-pace-tail.sh
+SANITIZE=1 CC=clang bash tests/test-window-pace-tail.sh
+python3 -B scripts/window_1080.py install --fex-lifetime --alloc-stats --tail-pace --pace --wsi
+python3 -B scripts/window_1080.py launch --fex-lifetime --alloc-stats --tail-pace --pace --wsi \
+    --steam-tray --tray-clock --gpu-color --conversion-meta
+```
+
+沿用 2816 MiB 终点和 480 MiB 起点。累计普通直接申请的前 1536 MiB 适用原来的 96 MiB/s，后续按 32 MiB/s 计费。跨界请求分别计费，两段共享末尾 64 MiB 的突发额度。单次等待仍不超过 750 毫秒，累计请求等待上限从 20 秒提高至 60 秒，极密的前段请求也可能受上限变化影响。分配计数包含尝试申请的字节。算法没有提高显存预算、修改资源质量或跳过同步。导入及分块分支保持原样。
+
+预约后释放预算锁与计数锁再等待。调用线程的上层依赖仍可能受影响，等待总和不能直接视为启动延迟。只作为独立候选。调用两次时把 --tail-pace 都替换为 --extend-pace 可复测相同终点的原速率。省略两者则用原 2048 MiB 计费区间。仍需先正常退出并核对云同步和空闲状态。

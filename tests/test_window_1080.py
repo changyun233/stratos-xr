@@ -321,6 +321,37 @@ class Window1080InstallTest(unittest.TestCase):
         path.write_bytes(data)
         return path, data
 
+    def test_tail_pacing_preserves_preload_and_checks_specific_build(self):
+        flags = dict(wsi=True, pace=True, alloc_stats=True)
+        markers = (b"VKD3D_WINDOW_WSI", b"VKD3D_WINDOW_PACE", window.ALLOC_STATS_MARKER)
+        _, extended = self.graphics_fixture("window-pace-2816", markers + (b"extended",))
+        path, tail = self.graphics_fixture("window-pace-tail", markers + (b"tail",))
+        (self.root / window.HOME / ".container").write_bytes(b'{"id":4,"envVars":"UNCHANGED=1"}')
+        with patch.multiple(window, PACE_TAIL_SHA256=fex.sha(tail), PACE_2816_SHA256=fex.sha(extended)), \
+                patch("scripts.window_hwvideo.prepare", return_value=("temp", "probe")) as prepare, \
+                patch.object(window, "start_shortcut") as start:
+            for op in (window.install, window.launch):
+                with self.assertRaisesRegex(ValueError, "--tail-pace"):
+                    op(wsi=True, pace=True, pace_tail=True)
+                with self.assertRaisesRegex(ValueError, "--extend-pace"):
+                    op(**flags, pace_2816=True, pace_tail=True)
+            window.install(**flags, pace_2816=True)
+            with self.assertRaises(subprocess.CalledProcessError):
+                window.launch(**flags, pace_tail=True)
+            window.install(**flags, pace_tail=True)
+            self.assert_dlls(self.alternates | {"d3d12core.dll": tail})
+            window.launch(**flags, pace_tail=True)
+            self.assertEqual(prepare.call_args.args[0], window.shortcut(DESKTOP, **flags))
+            start.assert_called_once()
+            path.write_bytes(extended)
+            with self.assertRaisesRegex(ValueError, "Unrecognized"):
+                window.install(**flags, pace_tail=True)
+            path.unlink()
+            window.install(**flags, pace_2816=True)
+            self.assert_dlls(self.alternates | {"d3d12core.dll": extended})
+            window.restore()
+            self.assert_dlls(self.stocks)
+
     def test_extended_pacing_preserves_shortcut_and_independent_rollback(self):
         flags = dict(wsi=True, pace=True, alloc_stats=True)
         markers = (b"VKD3D_WINDOW_WSI", b"VKD3D_WINDOW_PACE", window.ALLOC_STATS_MARKER)

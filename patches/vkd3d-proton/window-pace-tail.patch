@@ -1,0 +1,54 @@
+--- a/libs/vkd3d/window_pace.h
++++ b/libs/vkd3d/window_pace.h
+@@ -5,7 +5,7 @@
+ #include <stdint.h>
+
+ #define WINDOW_PACE_END_BYTES (2816ull << 20)
+-#define WINDOW_PACE_MAX_MS 20000u
++#define WINDOW_PACE_MAX_MS 60000u
+
+ /* One reservation per direct allocation attempt. Caller serializes only
+  * reservation, never the following wait. All counters start at zero. */
+@@ -22,9 +22,9 @@
+
+ static inline uint32_t window_pace_reserve(struct window_pace *p, uint64_t now_ns, uint64_t bytes)
+ {
+-    const uint64_t begin = 480ull << 20, end = WINDOW_PACE_END_BYTES, rate = 96ull << 20;
+-    const uint64_t credit_ns = ((64ull << 20) * 1000000000ull + rate - 1) / rate;
+-    uint64_t start, elapsed, wait_ms;
++    const uint64_t begin = 480ull << 20, tail = 1536ull << 20, end = WINDOW_PACE_END_BYTES;
++    const uint64_t rate = 96ull << 20, burst_bytes = 64ull << 20;
++    uint64_t start, elapsed, weighted_bytes, burst_weighted_bytes, credit_ns, wait_ms;
+
+     if (!bytes || window_pace_exhausted(p))
+         return 0;
+@@ -41,9 +41,27 @@
+         p->debt_ns = p->debt_ns > elapsed ? p->debt_ns - elapsed : 0;
+     }
+
+-    /* The 2336 MiB span bounds both the product and all outstanding debt.
++    weighted_bytes = p->bytes - start;
++    burst_weighted_bytes = burst_bytes;
++    if (p->bytes > tail)
++    {
++        uint64_t tail_start = start > tail ? start : tail;
++        uint64_t burst_tail_bytes = p->bytes - tail;
++
++        if (burst_tail_bytes > burst_bytes)
++            burst_tail_bytes = burst_bytes;
++
++        /* Bytes charged at 32 MiB/s take three times as long to service.
++         * Subtract the service time of the newest 64 MiB of the same stream.
++         * This keeps a single byte burst across the rate boundary. */
++        weighted_bytes += 2 * (p->bytes - tail_start);
++        burst_weighted_bytes += 2 * burst_tail_bytes;
++    }
++
++    /* The largest weighted span is 4896 MiB, so the products fit uint64_t.
+      * Round the allowance up and the byte cost down to admit exact bursts. */
+-    p->debt_ns += (p->bytes - start) * 1000000000ull / rate;
++    p->debt_ns += weighted_bytes * 1000000000ull / rate;
++    credit_ns = (burst_weighted_bytes * 1000000000ull + rate - 1) / rate;
+     if (p->debt_ns <= credit_ns)
+         return 0;
+     wait_ms = (p->debt_ns - credit_ns + 999999) / 1000000;

@@ -31,6 +31,7 @@ PACE_WSI_SHA256 = "2a1be4935f3318211e4ee648484f3c3f9cf01b021f6b5f88091178806f97f
 ALLOC_STATS_SHA256 = "04877b0c4d7ddfe3a86b43e6b51ffddadb67d1aaa490228c604a2256854c3c6b"
 ALLOC_STATS_MARKER = b"VKD3D_WINDOW_ALLOC_STATS"
 PACE_2816_SHA256 = "810315fe0c350ae5025d08b115945b6b0e3565465584debb278a5fcf299cf0ca"
+PACE_TAIL_SHA256 = "162094c456608f26041cf89d6907bc073fd454c167fc44d0ef154cc23be64f28"
 GPU_QUEUE_SHA256 = "d7b96db907082cca122ad4bdd1f95409581dd1875a8035658166db6b1a2b20b8"
 GPU_QUEUE_MARKER = b"VKD3D_WINDOW_GPU_QUEUE"
 PACE_SHA256 = "a4244e04d575e7f4c6b880cd79e8c498a01ad62e0da151f976096952b0b92e62"
@@ -100,7 +101,9 @@ def check_turnip_options(fields, *, prefer_sysmem=False):
             raise ValueError("Conflicting Turnip debug configuration")
 
 
-def require_alloc_stats(alloc_stats, wsi, pace, control=False, *, pace_2816=False):
+def require_alloc_stats(alloc_stats, wsi, pace, control=False, *, pace_2816=False, pace_tail=False):
+    if pace_tail and (pace_2816 or not alloc_stats):
+        raise ValueError("--tail-pace requires --alloc-stats and conflicts with --extend-pace")
     if pace_2816 and not alloc_stats:
         raise ValueError("--extend-pace requires --alloc-stats")
     if alloc_stats and (not wsi or not pace or control):
@@ -216,9 +219,9 @@ def normal_sync(desktop, driver_config):
     return b"".join(result)
 
 
-def alternate(name, *, diagnostic=False, pace=False, alloc_stats=False, gpu_queue=False, pace_2816=False):
+def alternate(name, *, diagnostic=False, pace=False, alloc_stats=False, gpu_queue=False, pace_2816=False, pace_tail=False):
     require_gpu_queue(gpu_queue, diagnostic, pace, alloc_stats=alloc_stats)
-    require_alloc_stats(alloc_stats, diagnostic, pace, pace_2816=pace_2816)
+    require_alloc_stats(alloc_stats, diagnostic, pace, pace_2816=pace_2816, pace_tail=pace_tail)
     directory, original = LIBS[name]
     data = (ROOT / "build" / directory / name).read_bytes()
     digest = sha(data)
@@ -240,10 +243,12 @@ def alternate(name, *, diagnostic=False, pace=False, alloc_stats=False, gpu_queu
         # Keep the stock and measured baseline DLLs recoverable even when
         # the diagnostic build directory has been removed.
         accepted.update((WSI_SHA256, PACE_SHA256, PACE_WSI_SHA256, ALLOC_STATS_SHA256, GPU_QUEUE_SHA256,
-                         PACE_2816_SHA256))
+                         PACE_2816_SHA256, PACE_TAIL_SHA256))
         if pace or diagnostic:
             if gpu_queue:
                 folder, expected = "window-gpu-queue", GPU_QUEUE_SHA256
+            elif pace_tail:
+                folder, expected = "window-pace-tail", PACE_TAIL_SHA256
             elif pace_2816:
                 folder, expected = "window-pace-2816", PACE_2816_SHA256
             elif alloc_stats:
@@ -276,12 +281,12 @@ def fex_mode(lifetime, helper_mib, cache_stats=False, link_stats=False, l1_layou
 
 
 def install(*, wsi=False, pace=False, control=False, alloc_stats=False, gpu_queue=False, fex_lifetime=False, helper_mib=None,
-            cache_stats=False, link_stats=False, l1_layout=False, pace_2816=False):
+            cache_stats=False, link_stats=False, l1_layout=False, pace_2816=False, pace_tail=False):
     require_gpu_queue(gpu_queue, wsi, pace, alloc_stats=alloc_stats, control=control)
-    require_alloc_stats(alloc_stats, wsi, pace, control, pace_2816=pace_2816)
+    require_alloc_stats(alloc_stats, wsi, pace, control, pace_2816=pace_2816, pace_tail=pace_tail)
     check_build(fex_mode(fex_lifetime, helper_mib, cache_stats, link_stats, l1_layout))
     files = {name: alternate(name, diagnostic=wsi or control, pace=pace, alloc_stats=alloc_stats,
-                             gpu_queue=gpu_queue, pace_2816=pace_2816)
+                             gpu_queue=gpu_queue, pace_2816=pace_2816, pace_tail=pace_tail)
              for name in LIBS}
     source = private("cat " + DESKTOP + "StratosView.desktop")
     desktop = shortcut(source)
@@ -443,13 +448,13 @@ mv {path} "$dest/"
 def launch(*, wsi=False, pace=False, control=False, alloc_stats=False, gpu_queue=False, sync_normal=False, conversion_trace=False,
            conversion_meta=False, memory_trace=False, gpu_color=False, fex_lifetime=False, steam_tray=False,
            helper_mib=None, four_images=False, blit_timing=False, profiled=False, cache_stats=False, link_stats=False,
-           l1_layout=False, tray_clock=False, prefer_sysmem=False, pace_2816=False):
+           l1_layout=False, tray_clock=False, prefer_sysmem=False, pace_2816=False, pace_tail=False):
     require_prefer_sysmem(prefer_sysmem, profiled=profiled, gpu_queue=gpu_queue, alloc_stats=alloc_stats)
     if tray_clock and not (steam_tray and alloc_stats):
         raise ValueError("Clock samples require the allocation diagnostic and tray launcher")
     require_gpu_queue(gpu_queue, wsi, pace, alloc_stats=alloc_stats, blit_timing=blit_timing,
                       four_images=four_images, profiled=profiled, control=control)
-    require_alloc_stats(alloc_stats, wsi, pace, control, pace_2816=pace_2816)
+    require_alloc_stats(alloc_stats, wsi, pace, control, pace_2816=pace_2816, pace_tail=pace_tail)
     if __package__:
         from .window_hwvideo import prepare
     else:
@@ -466,7 +471,7 @@ def launch(*, wsi=False, pace=False, control=False, alloc_stats=False, gpu_queue
         raise ValueError("Restore native resolution before starting")
     for name in LIBS:
         expected = sha(alternate(name, diagnostic=wsi or control, pace=pace, alloc_stats=alloc_stats,
-                                 gpu_queue=gpu_queue, pace_2816=pace_2816)[0])
+                                 gpu_queue=gpu_queue, pace_2816=pace_2816, pace_tail=pace_tail)[0])
         target = f"{SYSTEM32}/{name}"
         private(LOCAL_PREFIX + f'test ! -L {target}; test "$(sha256sum {target} | cut -d" " -f1)" = {expected}')
     # Measurement flags live only in this launch's private hardware profile.
@@ -537,7 +542,10 @@ if __name__ == "__main__":
     parser.add_argument("--pace", action="store_true", help="pace a bounded startup burst of graphics allocations")
     parser.add_argument("--alloc-stats", action="store_true",
                         help="use the pinned allocation diagnostic with install or launch --pace --wsi")
-    parser.add_argument("--extend-pace", dest="pace_2816", action="store_true",
+    pacing = parser.add_mutually_exclusive_group()
+    pacing.add_argument("--tail-pace", dest="pace_tail", action="store_true",
+                        help="use the 2816 MiB diagnostic with 32 MiB/s after 1536 MiB")
+    pacing.add_argument("--extend-pace", dest="pace_2816", action="store_true",
                         help="extend the allocation diagnostic to 2816 MiB of billed requests")
     parser.add_argument("--gpu-queue", action="store_true",
                         help="use the pinned graphics queue diagnostic with install or launch --pace --wsi")
@@ -594,6 +602,8 @@ if __name__ == "__main__":
             parser.error(str(exc))
         if not {"--gpu-queue", "--pace", "--wsi"}.issubset(sys.argv[1:]):
             parser.error("--gpu-queue requires the full option names --gpu-queue --pace --wsi")
+    if args.pace_tail and not args.alloc_stats:
+        parser.error("--tail-pace requires --alloc-stats --pace --wsi")
     if args.pace_2816 and not args.alloc_stats:
         parser.error("--extend-pace requires --alloc-stats --pace --wsi")
     if args.tray_clock and not (args.action == "launch" and args.steam_tray and args.alloc_stats):
@@ -616,7 +626,7 @@ if __name__ == "__main__":
     try:
         if args.action == "launch":
             launch(wsi=args.wsi, pace=args.pace, control=args.control, alloc_stats=args.alloc_stats, gpu_queue=args.gpu_queue,
-                   sync_normal=args.sync_normal, pace_2816=args.pace_2816,
+                   sync_normal=args.sync_normal, pace_2816=args.pace_2816, pace_tail=args.pace_tail,
                    conversion_trace=args.conversion_trace, conversion_meta=args.conversion_meta,
                    memory_trace=args.memory_trace, gpu_color=args.gpu_color, fex_lifetime=args.fex_lifetime,
                    steam_tray=args.steam_tray, helper_mib=args.helper_mib, four_images=args.four_images,
@@ -625,7 +635,7 @@ if __name__ == "__main__":
         elif args.action == "install":
             install(wsi=args.wsi, pace=args.pace, control=args.control, alloc_stats=args.alloc_stats, gpu_queue=args.gpu_queue,
                     fex_lifetime=args.fex_lifetime, helper_mib=args.helper_mib, cache_stats=args.cache_stats,
-                    link_stats=args.link_stats, l1_layout=args.l1_layout, pace_2816=args.pace_2816)
+                    link_stats=args.link_stats, l1_layout=args.l1_layout, pace_2816=args.pace_2816, pace_tail=args.pace_tail)
         else:
             actions[args.action]()
     except (OSError, subprocess.CalledProcessError, ValueError) as exc:
