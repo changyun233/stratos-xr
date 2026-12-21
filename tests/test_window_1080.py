@@ -99,6 +99,11 @@ class Window1080ConfigTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             window.shortcut(conflicting)
 
+    def test_reject_implicit_measurement_flags(self):
+        for flag in (b"WSI", b"PRESENT", b"BLIT_TIMING"):
+            with self.subTest(flag=flag), self.assertRaises(ValueError):
+                window.shortcut(DESKTOP.replace(b"envVars=", b"envVars=VKD3D_WINDOW_" + flag + b"=1 "))
+
 
 class Window1080InstallTest(unittest.TestCase):
     def setUp(self):
@@ -148,6 +153,39 @@ class Window1080InstallTest(unittest.TestCase):
 
     def assert_dlls(self, expected):
         self.assertEqual({name: path.read_bytes() for name, path in self.targets.items()}, expected)
+
+    def test_wsi_build_switches_and_restores_without_changing_quality(self):
+        name = "d3d12core.dll"
+        binary = self.root / "build/window-wsi-diagnostic" / name
+        binary.parent.mkdir()
+        candidate = self.alternates[name] + b"VKD3D_WINDOW_WSI\0"
+        binary.write_bytes(candidate)
+        with patch.object(window, "WSI_SHA256", fex.sha(candidate)):
+            window.install()
+            window.install(wsi=True)
+            self.assert_dlls(self.alternates | {name: candidate})
+            self.assertEqual(self.entry.read_bytes(), NATIVE_DESKTOP)
+            with patch("scripts.window_hwvideo.prepare", return_value=("temp", "probe")) as prepare, \
+                    patch.object(window, "start_shortcut"):
+                window.launch(wsi=True)
+                self.assertIn(b" VKD3D_WINDOW_PRESENT=1 VKD3D_WINDOW_WSI=1\n", prepare.call_args.args[0])
+                window.launch(control=True)
+                prepare.assert_called_with(NATIVE_DESKTOP)
+                with self.assertRaises(subprocess.CalledProcessError):
+                    window.launch()
+            self.assertEqual(self.window_config.read_bytes(), NATIVE)
+            window.install(control=True)
+            self.assert_dlls(self.alternates | {name: candidate})
+            self.assertEqual(self.entry.read_bytes(), NATIVE_DESKTOP)
+            binary.write_bytes(candidate + b"modified")
+            with self.assertRaises(ValueError):
+                window.install(wsi=True)
+            window.install()
+            self.assert_dlls(self.alternates)
+            self.targets[name].write_bytes(candidate)
+            binary.unlink()
+            window.restore()
+            self.assert_dlls(self.stocks)
 
     def test_back_up_install_retry_and_restore(self):
         window.install()

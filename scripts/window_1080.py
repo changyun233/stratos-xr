@@ -22,6 +22,7 @@ done
 CFG = DRIVE + "/users/xuser/AppData/Roaming/Microsoft Flight Simulator 2024/UserCfg.opt"
 ENTRY = DESKTOP + "Stratos1080.desktop"
 PREVIOUS_MEDIA = "8f3aab19c57195bbd80d4010f638e5ce7f42b6b15c29345feab9fac3211462ed"
+WSI_SHA256 = "c7a1579bfaec509f7464209b8263522bc0bd5cc7e5cdeb47e0db09caeabaa1d1"
 LIBS = {
     "mfmediaengine.dll": ("mf/window-current", "e2ae05241e02fc28e8c9571bf50f95a7ca75de3f2768a3b4aa2e9233aecf4b88"),
     "d3d12core.dll": ("window-present", "edee50490736cc3d5ef3283643be5af6bdedf13f5e234d29287c31656e6f533d"),
@@ -61,7 +62,7 @@ def profile(data):
     return b"".join(lines)
 
 
-def shortcut(original):
+def shortcut(original, *, wsi=False):
     rows = original.splitlines()
     required = {b"screenSize=1280x720", b"stratosWindow=1", b"mapMergeShim=1", b"container_id=4"}
     for item in required:
@@ -78,15 +79,16 @@ def shortcut(original):
     if (b"DXVK_CONFIG=dxgi.maxDeviceMemory=4096;dxgi.maxSharedMemory=5120" not in fields
             or b"FEX_APP_CONFIG=C:/stratos-xr/fex-view.json" not in fields
             or b"libstratos_pages.so" not in env or b"libmap_merge_shim.so" not in env
-            or b"VKD3D_WINDOW_PRESENT=" in env):
+            or any(k.startswith(b"VKD3D_WINDOW_") for k in keys)):
         raise ValueError("Unexpected benchmark environment")
+    trace = b" VKD3D_WINDOW_WSI=1" if wsi else b""
     updates = {b"screenSize=1280x720": b"screenSize=1920x1080",
-               env: env + b" VKD3D_WINDOW_PRESENT=1"}
+               env: env + b" VKD3D_WINDOW_PRESENT=1" + trace}
     return b"".join(updates.get(line, line) + raw[len(line):]
                     for raw, line in zip(original.splitlines(keepends=True), rows))
 
 
-def alternate(name):
+def alternate(name, *, diagnostic=False):
     directory, original = LIBS[name]
     data = (ROOT / "build" / directory / name).read_bytes()
     digest = sha(data)
@@ -103,16 +105,25 @@ def alternate(name):
         accepted.update((PREVIOUS_MEDIA, sha(data)))
     elif name != "d3d12core.dll" or b"VKD3D_WINDOW_PRESENT" not in data:
         raise ValueError("Missing alternate " + name)
+    else:
+        # Keep the stock and measured baseline DLLs recoverable even when
+        # the diagnostic build directory has been removed.
+        accepted.add(WSI_SHA256)
+        if diagnostic:
+            data = (ROOT / "build/window-wsi-diagnostic" / name).read_bytes()
+            if sha(data) != WSI_SHA256 or not data.startswith(b"MZ") or any(
+                    key not in data for key in (b"VKD3D_WINDOW_PRESENT", b"VKD3D_WINDOW_WSI")):
+                raise ValueError("Unrecognized WSI timing build")
     return data, "|".join(sorted(accepted))
 
 
-def install():
+def install(*, wsi=False, control=False):
     check_build("view")
     desktop = shortcut(private("cat " + DESKTOP + "StratosView.desktop"))
     original = private(f'test ! -L "{CFG}"; cat "{CFG}"')
     new = profile(original)
     private(f'test ! -L {SAVE}; mkdir -p {SAVE}')
-    files = {name: alternate(name) for name in LIBS}
+    files = {name: alternate(name, diagnostic=wsi or control) for name in LIBS}
     # Check all originals first. Independently staged files make a partial install resumable.
     private(LOCAL_PREFIX + "".join(f"""
 t={SYSTEM32}/{name}
@@ -192,23 +203,25 @@ def probe():
     raise ValueError("Media probe timed out")
 
 
-def launch():
+def launch(*, wsi=False, control=False):
     if __package__:
         from .window_hwvideo import prepare
     else:
         from window_hwvideo import prepare
     check_build("view")
     base = private(f"cat {ENTRY}")
-    if base != shortcut(private("cat " + DESKTOP + "StratosView.desktop")):
+    original = private("cat " + DESKTOP + "StratosView.desktop")
+    if base != shortcut(original):
         raise ValueError("Benchmark shortcut changed")
     raw = private(f'cat "{CFG}"')
     if profile(raw) != raw:
         raise ValueError("Restore native resolution before starting")
     for name in LIBS:
-        expected = sha(alternate(name)[0])
+        expected = sha(alternate(name, diagnostic=wsi or control)[0])
         target = f"{SYSTEM32}/{name}"
         private(LOCAL_PREFIX + f'test ! -L {target}; test "$(sha256sum {target} | cut -d" " -f1)" = {expected}')
-    entry, name = prepare(base)
+    # Measurement flags live only in this launch's private hardware profile.
+    entry, name = prepare(shortcut(original, wsi=wsi))
     directory = private(f"""
 test -d {SAVE} && test ! -L {SAVE} || exit 1
 for mark in finish ready; do
@@ -253,8 +266,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     actions = {"install": install, "restore": restore, "launch": launch, "probe": probe}
     parser.add_argument("action", choices=actions)
+    timing = parser.add_mutually_exclusive_group()
+    timing.add_argument("--wsi", action="store_true", help="use the pinned WSI build and measure queue waits")
+    timing.add_argument("--control", action="store_true", help="use the same WSI build without queue timing")
     args = parser.parse_args()
+    if (args.wsi or args.control) and args.action not in ("install", "launch"):
+        parser.error("WSI options only apply to install and launch")
     try:
-        actions[args.action]()
+        if args.action in ("install", "launch"):
+            actions[args.action](wsi=args.wsi, control=args.control)
+        else:
+            actions[args.action]()
     except (OSError, subprocess.CalledProcessError, ValueError) as exc:
         parser.exit(1, f"1080p profile error: {exc}\n")

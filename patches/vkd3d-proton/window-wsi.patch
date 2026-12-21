@@ -1,0 +1,683 @@
+--- a/libs/vkd3d/swapchain.c
++++ b/libs/vkd3d/swapchain.c
+@@ -103,8 +103,61 @@
+     uint32_t max_fps;
+ };
+
++/* DXGI serializes Present per chain. The queue callback and waiter each own
++ * another lane. Only the CSV handle is shared, never mutable counters. */
++enum wsi_role { WSI_APP, WSI_QUEUE, WSI_WAITER, WSI_ROLES };
++enum wsi_site
++{
++    WSI_TOTAL, WSI_ENQUEUE, WSI_APP_PREVIOUS, WSI_APP_LATENCY, WSI_APP_DONE,
++    WSI_LATE_ACQUIRE, WSI_EARLY_ACQUIRE, WSI_SLOT, WSI_FENCE, WSI_LOCK,
++    WSI_SUBMIT, WSI_PRESENT, WSI_WAIT_PRESENT, WSI_WAIT_BLIT, WSI_SLEEP, WSI_SPIN,
++    WSI_SITES
++};
++
++struct wsi_lane
++{
++    uint64_t frequency;
++    uint64_t start, last, first_id, last_id, frames, success, timeouts, sync[6], modes[6];
++    struct { uint64_t count, ns, peak; } site[WSI_SITES];
++};
++
++struct wsi_summary
++{
++#ifdef _WIN32
++    SRWLOCK write_lock;
++    HANDLE file;
++    bool write_failed;
++#endif
++    struct wsi_lane lane[WSI_ROLES];
++};
++
++static inline uint64_t wsi_clock(const struct wsi_lane *lane)
++{
++#ifdef _WIN32
++    LARGE_INTEGER ticks;
++    uint64_t value;
++    if (!lane || !QueryPerformanceCounter(&ticks)) return 0;
++    value = ticks.QuadPart;
++    return value / lane->frequency * 1000000000ull + value % lane->frequency * 1000000000ull / lane->frequency;
++#else
++    return lane ? vkd3d_get_current_time_ns() : 0;
++#endif
++}
++
++static inline void wsi_span(struct wsi_lane *lane, enum wsi_site site, uint64_t start, uint64_t end)
++{
++    uint64_t duration;
++    if (!lane || !start || end < start) return;
++    duration = end - start;
++    lane->site[site].count++;
++    lane->site[site].ns += duration;
++    if (duration > lane->site[site].peak) lane->site[site].peak = duration;
++}
++
+ struct dxgi_vk_swap_chain_present_request
+ {
++    /* Zero disables all queue and waiter sampling for this request. */
++    uint64_t wsi_enqueued_ns;
+     uint64_t begin_frame_time_ns;
+     uint32_t user_index;
+     uint32_t target_min_image_count;
+@@ -124,6 +177,8 @@
+
+ struct present_wait_entry
+ {
++    bool measure_wsi;
++    uint32_t wsi_interval;
+     uint64_t id;
+     uint64_t present_count;
+     uint64_t begin_frame_time_ns;
+@@ -159,6 +214,7 @@
+ struct dxgi_vk_swap_chain
+ {
+     IDXGIVkSwapChain2 IDXGIVkSwapChain_iface;
++    struct wsi_summary *wsi;
+     struct d3d12_command_queue *queue;
+
+     LONG refcount;
+@@ -180,6 +236,13 @@
+
+     struct low_latency_state requested_low_latency_state;
+     bool low_latency_update_requested;
++
++    struct
++    {
++        VkQueryPool timestamps;
++        uint64_t last_sample;
++        uint64_t sampled_count[DXGI_MAX_SWAP_CHAIN_BUFFERS];
++    } window_timing;
+
+     bool debug_latency;
+     bool swapchain_maintenance1;
+@@ -311,6 +374,153 @@
+     } wait_thread;
+ };
+
++static struct wsi_lane *wsi_queue_lane(struct dxgi_vk_swap_chain *chain)
++{
++    return chain->wsi && chain->request.wsi_enqueued_ns ? &chain->wsi->lane[WSI_QUEUE] : NULL;
++}
++
++#ifdef _WIN32
++static const char *const wsi_site_names[WSI_SITES] =
++{
++    "total", "enqueue_to_callback", "previous_request", "latency_handle", "request_done",
++    "late_acquire", "early_acquire", "blit_slot", "present_fence", "queue_lock",
++    "blit_submit", "queue_present", "wait_present", "wait_blit", "limit_sleep", "limit_spin"
++};
++
++/* Leave space for the newline. Never advance past a truncated field. */
++struct wsi_csv_line
++{
++    char data[2048];
++    size_t used;
++};
++
++static bool wsi_append(struct wsi_csv_line *line, const char *fmt, ...)
++{
++    size_t available = sizeof(line->data) - line->used;
++    va_list args;
++    int n;
++
++    va_start(args, fmt);
++    n = vsnprintf(line->data + line->used, available, fmt, args);
++    va_end(args);
++    if (n < 0 || (size_t)n >= available)
++        return false;
++    line->used += n;
++    return true;
++}
++
++static void wsi_open(struct dxgi_vk_swap_chain *chain, const char *present_path)
++{
++    struct wsi_summary *wsi;
++    static const char prefix[] = "C:\\stratos-xr\\window-present-";
++    char enabled[8], path[MAX_PATH];
++    struct wsi_csv_line header;
++    unsigned int i;
++    DWORD written;
++    LARGE_INTEGER frequency;
++
++    if (!vkd3d_get_env_var("VKD3D_WINDOW_WSI", enabled, sizeof(enabled)) || strcmp(enabled, "1"))
++        return;
++    if (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0 ||
++            (uint64_t)frequency.QuadPart > UINT64_MAX / 1000000000ull)
++        return;
++    if (!(wsi = vkd3d_calloc(1, sizeof(*wsi)))) return;
++    /* Reuse the successful-present trace's PID, chain number and tick. */
++    if (strncmp(present_path, prefix, sizeof(prefix) - 1))
++        goto fail;
++    snprintf(path, sizeof(path), "C:\\stratos-xr\\window-wsi-%s", present_path + sizeof(prefix) - 1);
++    header.used = 0;
++    if (!wsi_append(&header, "start_ns,end_ns,role,partial,first_request,last_request,requests,"
++            "successful_present,done_timeouts,sync0,sync1,sync2,sync3,sync4,sync_other,"
++            "immediate,mailbox,fifo,fifo_relaxed,fifo_latest_ready,other_mode"))
++        goto fail;
++    for (i = 0; i < WSI_SITES; i++)
++        if (!wsi_append(&header, ",%s_calls,%s_ns,%s_max_ns",
++                wsi_site_names[i], wsi_site_names[i], wsi_site_names[i]))
++            goto fail;
++    header.data[header.used++] = '\n';
++    wsi->file = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
++    if (wsi->file == INVALID_HANDLE_VALUE)
++        goto fail;
++    InitializeSRWLock(&wsi->write_lock);
++    if (!WriteFile(wsi->file, header.data, header.used, &written, NULL) || written != header.used)
++    {
++        CloseHandle(wsi->file);
++        goto fail;
++    }
++    for (i = 0; i < WSI_ROLES; i++) wsi->lane[i].frequency = frequency.QuadPart;
++    chain->wsi = wsi;
++    return;
++fail:
++    WARN("Cannot initialize WSI summary.\n");
++    vkd3d_free(wsi);
++}
++#endif
++
++static void wsi_emit(struct wsi_summary *wsi, enum wsi_role role, bool partial)
++{
++#ifdef _WIN32
++    static const char *const roles[] = {"app", "queue", "waiter"};
++    struct wsi_lane *lane = &wsi->lane[role];
++    struct wsi_csv_line row;
++    unsigned int i;
++    DWORD written;
++    bool valid;
++
++    if (!lane->frames)
++        return;
++    row.used = 0;
++    valid = wsi_append(&row, "%"PRIu64",%"PRIu64",%s,%u,%"PRIu64",%"PRIu64",%"PRIu64",%"PRIu64",%"PRIu64,
++            lane->start, lane->last, roles[role], (unsigned int)partial, lane->first_id, lane->last_id,
++            lane->frames, lane->success, lane->timeouts);
++    for (i = 0; valid && i < ARRAY_SIZE(lane->sync); i++)
++        valid = wsi_append(&row, ",%"PRIu64, lane->sync[i]);
++    for (i = 0; valid && i < ARRAY_SIZE(lane->modes); i++)
++        valid = wsi_append(&row, ",%"PRIu64, lane->modes[i]);
++    for (i = 0; valid && i < WSI_SITES; i++)
++        valid = wsi_append(&row, ",%"PRIu64",%"PRIu64",%"PRIu64,
++                lane->site[i].count, lane->site[i].ns, lane->site[i].peak);
++    row.data[row.used++] = '\n';
++    AcquireSRWLockExclusive(&wsi->write_lock);
++    if (!wsi->write_failed && (!valid ||
++            !WriteFile(wsi->file, row.data, row.used, &written, NULL) || written != row.used))
++    {
++        wsi->write_failed = true;
++        WARN("WSI summary write failed.\n");
++    }
++    ReleaseSRWLockExclusive(&wsi->write_lock);
++    {
++        uint64_t frequency = lane->frequency, last = lane->last;
++        memset(lane, 0, sizeof(*lane));
++        lane->frequency = frequency;
++        lane->start = last;
++    }
++#endif
++}
++
++static void wsi_finish(struct dxgi_vk_swap_chain *chain, enum wsi_role role,
++        struct wsi_lane *lane, uint64_t start, uint64_t request, unsigned int interval)
++{
++    uint64_t now;
++    if (!lane)
++        return;
++    now = wsi_clock(lane);
++    if (!now || now < start)
++        return;
++    if (!lane->frames)
++    {
++        lane->first_id = request;
++        if (!lane->start) lane->start = start;
++    }
++    lane->last = now;
++    lane->last_id = request;
++    lane->frames++;
++    lane->sync[interval < 5 ? interval : 5]++;
++    wsi_span(lane, WSI_TOTAL, start, now);
++    if (now - lane->start >= 1000000000ull)
++        wsi_emit(chain->wsi, role, false);
++}
++
+ static void dxgi_vk_swap_chain_drain_internal_blit_semaphore(struct dxgi_vk_swap_chain *chain, uint64_t value);
+
+ static void dxgi_vk_swap_chain_wait_acquire_semaphore(struct dxgi_vk_swap_chain *chain,
+@@ -467,6 +677,9 @@
+     entry->id = present_id;
+     entry->present_count = present_count;
+     entry->begin_frame_time_ns = begin_frame_time_ns;
++    /* Never reference the mutable request ring from the waiter thread. */
++    entry->measure_wsi = present_count && chain->request.wsi_enqueued_ns;
++    entry->wsi_interval = entry->measure_wsi ? chain->request.swap_interval : 0;
+     pthread_cond_signal(&chain->wait_thread.cond);
+     pthread_mutex_unlock(&chain->wait_thread.lock);
+ }
+@@ -525,6 +738,11 @@
+
+     VK_CALL(vkDestroySemaphore(chain->queue->device->vk_device, chain->present.vk_internal_blit_semaphore, NULL));
+     VK_CALL(vkDestroySemaphore(chain->queue->device->vk_device, chain->present.vk_complete_semaphore, NULL));
++    if (chain->window_timing.timestamps)
++    {
++        VK_CALL(vkDestroyQueryPool(chain->queue->device->vk_device, chain->window_timing.timestamps, NULL));
++    }
++
+     VK_CALL(vkDestroyCommandPool(chain->queue->device->vk_device, chain->present.vk_blit_command_pool, NULL));
+     for (i = 0; i < ARRAY_SIZE(chain->present.vk_release_semaphores); i++)
+         VK_CALL(vkDestroySemaphore(chain->queue->device->vk_device, chain->present.vk_release_semaphores[i], NULL));
+@@ -585,6 +803,7 @@
+     memcpy(trace->data, header, sizeof(header) - 1);
+     trace->used = sizeof(header) - 1;
+     chain->window_trace = trace;
++    wsi_open(chain, path);
+ }
+
+ static void window_trace_present(struct dxgi_vk_swap_chain *chain, uint64_t present_count)
+@@ -621,6 +840,15 @@
+     dxgi_vk_swap_chain_cleanup_common(chain);
+
+ #ifdef _WIN32
++    if (chain->wsi)
++    {
++        unsigned int i;
++        /* Release has drained the command queue and the waiter is joined. */
++        for (i = 0; i < WSI_ROLES; i++)
++            wsi_emit(chain->wsi, i, true);
++        CloseHandle(chain->wsi->file);
++        vkd3d_free(chain->wsi);
++    }
+     if (chain->window_trace)
+     {
+         window_trace_flush(chain->window_trace);
+@@ -1152,6 +1380,10 @@
+     struct vkd3d_queue_timeline_trace_cookie cookie;
+     bool low_latency_enable;
+
++    struct wsi_lane *lane = chain->wsi && !(PresentFlags & DXGI_PRESENT_TEST)
++            ? &chain->wsi->lane[WSI_APP] : NULL;
++    uint64_t start = wsi_clock(lane), stamp;
++
+     TRACE("iface %p, SyncInterval %u, PresentFlags #%x, pPresentParameters %p.\n",
+             iface, SyncInterval, PresentFlags, pPresentParameters);
+     (void)pPresentParameters;
+@@ -1161,11 +1393,20 @@
+     if (PresentFlags & DXGI_PRESENT_TEST)
+         return S_OK;
+
++    if (lane)
++    {
++        const struct d3d12_resource *buffer = chain->user.backbuffers[chain->user.index];
++        if (!buffer || buffer->desc.Width != 1920 || buffer->desc.Height != 1080)
++            lane = NULL;
++    }
++
+     /* If we missed the event signal last frame, we have to wait for it now.
+      * Otherwise, we end up in a floating state where our waits and thread signals might not stay in sync anymore. */
+     if (chain->outstanding_present_request)
+     {
++        stamp = wsi_clock(lane);
+         vkd3d_native_sync_handle_acquire(chain->present_request_done_event);
++        wsi_span(lane, WSI_APP_PREVIOUS, stamp, wsi_clock(lane));
+         chain->outstanding_present_request = false;
+     }
+
+@@ -1221,6 +1462,7 @@
+     /* Need to process this task in queue thread to deal with wait-before-signal.
+      * All interesting works happens in the callback. */
+     chain->user.blit_count += 1;
++    request->wsi_enqueued_ns = wsi_clock(lane);
+     d3d12_command_queue_enqueue_callback(chain->queue, dxgi_vk_swap_chain_present_callback, chain);
+
+     chain->user.index = (chain->user.index + 1) % chain->desc.BufferCount;
+@@ -1233,7 +1475,11 @@
+
+     /* Relevant if application does not use latency fence, or we force a lower latency through VKD3D_SWAPCHAIN_FRAME_LATENCY overrides. */
+     if (vkd3d_native_sync_handle_is_valid(chain->frame_latency_event_internal))
++    {
++        stamp = wsi_clock(lane);
+         dxgi_vk_swap_chain_wait_internal_handle(chain, low_latency_enable);
++        wsi_span(lane, WSI_APP_LATENCY, stamp, wsi_clock(lane));
++    }
+
+     if (vkd3d_native_sync_handle_is_valid(chain->present_request_done_event))
+     {
+@@ -1245,8 +1491,14 @@
+          * When KHR_present_wait is supported, this path is never taken.
+          * If we're heavily GPU bound, we will generally end up blocking on GPU-completion fences in game code instead.
+          * When we are present bound, we will generally always render at > 15 Hz. */
+-        if (!vkd3d_native_sync_handle_acquire_timeout(chain->present_request_done_event, 80))
+-        {
++        bool acquired;
++        stamp = wsi_clock(lane);
++        acquired = vkd3d_native_sync_handle_acquire_timeout(chain->present_request_done_event, 80);
++        wsi_span(lane, WSI_APP_DONE, stamp, wsi_clock(lane));
++        if (!acquired)
++        {
++            if (lane)
++                lane->timeouts++;
+             WARN("Detected excessively slow Present() processing. Potential causes: resize, wait-before-signal.\n");
+             /* Remember to wait for this next present. */
+             chain->outstanding_present_request = true;
+@@ -1262,6 +1514,7 @@
+
+     vkd3d_queue_timeline_trace_complete_present_block(
+             &chain->queue->device->queue_timeline_trace, cookie);
++    wsi_finish(chain, WSI_APP, lane, start, chain->user.present_count, SyncInterval);
+
+     return S_OK;
+ }
+@@ -2442,6 +2695,10 @@
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &chain->queue->device->vk_procs;
+     VkDevice vk_device = chain->queue->device->vk_device;
++    struct wsi_lane *lane = wsi_queue_lane(chain);
++    uint64_t stamp;
++    bool sample = chain->window_timing.timestamps && (chain->present.present_count + 1) % 31 == 0 &&
++            chain->window_timing.last_sample != chain->present.present_count + 1;
+     VkSemaphoreSubmitInfo signal_semaphore_info[3];
+     VkSemaphoreCreateInfo semaphore_create_info;
+     VkSemaphoreSubmitInfo wait_semaphore_info;
+@@ -2484,7 +2741,24 @@
+         }
+     }
+
++    stamp = wsi_clock(lane);
+     dxgi_vk_swap_chain_drain_internal_blit_semaphore(chain, chain->present.backbuffer_blit_timelines[swapchain_index]);
++    wsi_span(lane, WSI_SLOT, stamp, wsi_clock(lane));
++
++    /* That slot's original blit timeline has already been drained for command-buffer reuse. */
++    if (chain->window_timing.timestamps && chain->window_timing.sampled_count[swapchain_index])
++    {
++        uint32_t bits = chain->queue->vkd3d_queue->timestamp_bits;
++        uint64_t ticks[2], mask = UINT64_MAX >> (64 - bits);
++        if (VK_CALL(vkGetQueryPoolResults(vk_device, chain->window_timing.timestamps, 2 * swapchain_index, 2,
++                sizeof(ticks), ticks, sizeof(*ticks), VK_QUERY_RESULT_64_BIT)) == VK_SUCCESS)
++        {
++            double ns = (double)((ticks[1] - ticks[0]) & mask) * chain->queue->device->vk_info.device_limits.timestampPeriod;
++            INFO("Window blit request %"PRIu64": %.0f GPU ns.\n",
++                    chain->window_timing.sampled_count[swapchain_index], ns);
++        }
++        chain->window_timing.sampled_count[swapchain_index] = 0;
++    }
+
+     vk_cmd = chain->present.vk_blit_command_buffers[swapchain_index];
+
+@@ -2493,12 +2767,23 @@
+     cmd_begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+     cmd_begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+     VK_CALL(vkBeginCommandBuffer(vk_cmd, &cmd_begin_info));
++    if (sample)
++    {
++        VK_CALL(vkCmdResetQueryPool(vk_cmd, chain->window_timing.timestamps, 2 * swapchain_index, 2));
++        VK_CALL(vkCmdWriteTimestamp2(vk_cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
++                chain->window_timing.timestamps, 2 * swapchain_index));
++    }
+     dxgi_vk_swap_chain_record_render_pass(chain, vk_cmd, swapchain_index);
++    if (sample)
++        VK_CALL(vkCmdWriteTimestamp2(vk_cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
++                chain->window_timing.timestamps, 2 * swapchain_index + 1));
+     VK_CALL(vkEndCommandBuffer(vk_cmd));
+
+     assert(chain->present.acquire_semaphore_signalled[chain->present.acquire_semaphore_index]);
+
++    stamp = wsi_clock(lane);
+     vk_queue = vkd3d_queue_acquire(chain->queue->vkd3d_queue);
++    wsi_span(lane, WSI_LOCK, stamp, wsi_clock(lane));
+
+     memset(&wait_semaphore_info, 0, sizeof(wait_semaphore_info));
+     wait_semaphore_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+@@ -2541,7 +2826,9 @@
+     submit_infos[1].signalSemaphoreInfoCount = 2;
+     submit_infos[1].pSignalSemaphoreInfos = &signal_semaphore_info[1];
+
++    stamp = wsi_clock(lane);
+     vr = VK_CALL(vkQueueSubmit2(vk_queue, ARRAY_SIZE(submit_infos), submit_infos, VK_NULL_HANDLE));
++    wsi_span(lane, WSI_SUBMIT, stamp, wsi_clock(lane));
+     vkd3d_queue_release(chain->queue->vkd3d_queue);
+     VKD3D_DEVICE_REPORT_FAULT_AND_BREADCRUMB_IF(chain->queue->device, vr == VK_ERROR_DEVICE_LOST);
+
+@@ -2551,6 +2838,12 @@
+     }
+     else
+     {
++        if (sample && vr == VK_SUCCESS)
++        {
++            /* An out-of-date present may retry the same request. */
++            chain->window_timing.last_sample = chain->present.present_count + 1;
++            chain->window_timing.sampled_count[swapchain_index] = chain->window_timing.last_sample;
++        }
+         chain->present.backbuffer_blit_timelines[swapchain_index] =
+                 chain->present.internal_blit_count;
+         chain->present.acquire_semaphore_consumed_at_blit[chain->present.acquire_semaphore_index] =
+@@ -2663,13 +2956,18 @@
+     VkQueue vk_queue;
+     VkResult vr;
+
++    struct wsi_lane *lane = wsi_queue_lane(chain);
++    uint64_t stamp;
++
+     VKD3D_REGION_DECL(queue_present);
+
+     dxgi_vk_swap_chain_present_recreate_swapchain_if_required(chain);
+     if (!chain->present.vk_swapchain)
+         return;
+
++    stamp = wsi_clock(lane);
+     vr = dxgi_vk_swap_chain_try_acquire_next_image(chain);
++    wsi_span(lane, WSI_LATE_ACQUIRE, stamp, wsi_clock(lane));
+     VKD3D_DEVICE_REPORT_FAULT_AND_BREADCRUMB_IF(chain->queue->device, vr == VK_ERROR_DEVICE_LOST);
+
+     /* Handle any errors and retry as needed. If we cannot make meaningful forward progress, just give up and retry later. */
+@@ -2723,7 +3021,9 @@
+         present_fence_info.pNext = NULL;
+         vk_prepend_struct(&present_info, &present_fence_info);
+
++        stamp = wsi_clock(lane);
+         dxgi_vk_swap_chain_ensure_unsignaled_swapchain_fence(chain, chain->present.swapchain_fence_index);
++        wsi_span(lane, WSI_FENCE, stamp, wsi_clock(lane));
+         chain->present.vk_swapchain_fences_signalled[chain->present.swapchain_fence_index] = true;
+
+         if (chain->present.compatible_unlocked_present_mode)
+@@ -2782,9 +3082,13 @@
+     else
+         use_present_id = false;
+
++    stamp = wsi_clock(lane);
+     vk_queue = vkd3d_queue_acquire(chain->queue->vkd3d_queue);
++    wsi_span(lane, WSI_LOCK, stamp, wsi_clock(lane));
+     VKD3D_REGION_BEGIN(queue_present);
++    stamp = wsi_clock(lane);
+     vr = VK_CALL(vkQueuePresentKHR(vk_queue, &present_info));
++    wsi_span(lane, WSI_PRESENT, stamp, wsi_clock(lane));
+     VKD3D_REGION_END(queue_present);
+     vkd3d_queue_release(chain->queue->vkd3d_queue);
+     VKD3D_DEVICE_REPORT_FAULT_AND_BREADCRUMB_IF(chain->queue->device, vr == VK_ERROR_DEVICE_LOST);
+@@ -2792,7 +3096,24 @@
+ #ifdef _WIN32
+     if ((vr == VK_SUCCESS || vr == VK_SUBOPTIMAL_KHR) &&
+             (vk_result == VK_SUCCESS || vk_result == VK_SUBOPTIMAL_KHR))
++    {
+         window_trace_present(chain, present_count);
++        if (lane)
++        {
++            unsigned int bucket;
++            switch (chain->present.selected_present_mode)
++            {
++                case VK_PRESENT_MODE_IMMEDIATE_KHR: bucket = 0; break;
++                case VK_PRESENT_MODE_MAILBOX_KHR: bucket = 1; break;
++                case VK_PRESENT_MODE_FIFO_KHR: bucket = 2; break;
++                case VK_PRESENT_MODE_FIFO_RELAXED_KHR: bucket = 3; break;
++                case VK_PRESENT_MODE_FIFO_LATEST_READY_KHR: bucket = 4; break;
++                default: bucket = 5; break;
++            }
++            lane->success++;
++            lane->modes[bucket]++;
++        }
++    }
+ #endif
+
+     if (vr == VK_SUCCESS && vk_result != VK_SUCCESS)
+@@ -2833,16 +3154,21 @@
+     dxgi_vk_swap_chain_push_present_id(chain, present_count, present_id, chain->request.begin_frame_time_ns);
+ }
+
+-static void dxgi_vk_swap_chain_delay_next_frame(struct dxgi_vk_swap_chain *chain, uint64_t current_time_ns);
++static void dxgi_vk_swap_chain_delay_next_frame(struct dxgi_vk_swap_chain *chain, uint64_t current_time_ns, struct wsi_lane *lane);
+
+ static void dxgi_vk_swap_chain_present_callback(void *chain_)
+ {
+     const struct dxgi_vk_swap_chain_present_request *next_request;
+     struct dxgi_vk_swap_chain *chain = chain_;
++    struct wsi_lane *lane;
++    uint64_t start, stamp;
+     uint64_t next_present_count;
+
+     next_present_count = chain->present.present_count + 1;
+     next_request = &chain->request_ring[next_present_count % ARRAY_SIZE(chain->request_ring)];
++    lane = chain->wsi && next_request->wsi_enqueued_ns ? &chain->wsi->lane[WSI_QUEUE] : NULL;
++    start = wsi_clock(lane);
++    wsi_span(lane, WSI_ENQUEUE, next_request->wsi_enqueued_ns, start);
+     if (dxgi_vk_swap_chain_request_needs_swapchain_recreation(chain, next_request, &chain->request))
+         chain->present.force_swapchain_recreation = true;
+
+@@ -2885,8 +3211,10 @@
+      * since we're in a queue callback. */
+     if (!chain->wait_thread.supports_present_wait)
+     {
++        stamp = wsi_clock(lane);
+         dxgi_vk_swap_chain_try_acquire_next_image(chain);
+-        dxgi_vk_swap_chain_delay_next_frame(chain, vkd3d_get_current_time_ns());
++        wsi_span(lane, WSI_EARLY_ACQUIRE, stamp, wsi_clock(lane));
++        dxgi_vk_swap_chain_delay_next_frame(chain, vkd3d_get_current_time_ns(), lane);
+
+         /* The old implementation used acquire semaphores, and did not block, so to maintain same behavior,
+          * defer blocking on the VkFence. */
+@@ -2901,6 +3229,7 @@
+ #ifdef VKD3D_ENABLE_PROFILING
+     vkd3d_timestamp_profiler_mark_frame_boundary(chain->queue->device->timestamp_profiler);
+ #endif
++    wsi_finish(chain, WSI_QUEUE, lane, start, next_present_count, chain->request.swap_interval);
+ }
+
+ static void dxgi_vk_swap_chain_update_frame_statistics(struct dxgi_vk_swap_chain *chain, uint64_t present_count)
+@@ -2953,7 +3282,7 @@
+ #endif
+ }
+
+-static void dxgi_vk_swap_chain_delay_next_frame(struct dxgi_vk_swap_chain *chain, uint64_t current_time_ns)
++static void dxgi_vk_swap_chain_delay_next_frame(struct dxgi_vk_swap_chain *chain, uint64_t current_time_ns, struct wsi_lane *lane)
+ {
+     struct platform_sleep_state *sleep_state = &chain->frame_rate_limit.sleep_state;
+     uint64_t window_start_time_ns, window_total_time_ns, window_expected_time_ns;
+@@ -2962,6 +3291,7 @@
+     uint32_t frame_latency = DEFAULT_FRAME_LATENCY;
+     static const uint32_t max_window_size = 128u;
+     static const uint32_t min_window_size = 8u;
++    uint64_t stamp;
+     uint64_t next_deadline_ns = 0;
+
+     pthread_mutex_lock(&chain->frame_rate_limit.lock);
+@@ -3043,17 +3373,22 @@
+
+     while (sleep_duration_ns > sleep_threshold_ns)
+     {
++        stamp = wsi_clock(lane);
+         dxgi_vk_swap_chain_platform_sleep_for_ns(sleep_state, sleep_duration_ns - sleep_threshold_ns);
+
+         current_time_ns = vkd3d_get_current_time_ns();
++        wsi_span(lane, WSI_SLEEP, stamp, current_time_ns);
+         sleep_duration_ns = next_deadline_ns > current_time_ns ? next_deadline_ns - current_time_ns : 0;
+     }
+
++    stamp = current_time_ns < next_deadline_ns ? wsi_clock(lane) : 0;
+     while (current_time_ns < next_deadline_ns)
+     {
+         vkd3d_pause();
+         current_time_ns = vkd3d_get_current_time_ns();
+     }
++    if (stamp)
++        wsi_span(lane, WSI_SPIN, stamp, current_time_ns);
+ }
+
+ static void *dxgi_vk_swap_chain_wait_worker(void *chain_)
+@@ -3065,6 +3400,8 @@
+     struct vkd3d_queue_timeline_trace_cookie cookie;
+     struct present_wait_entry entry;
+     uint64_t end_frame_time_ns = 0;
++    struct wsi_lane *lane;
++    uint64_t start, stamp;
+     int previous_semaphore;
+
+     vkd3d_set_thread_name("vkd3d-swapchain-sync");
+@@ -3080,6 +3417,8 @@
+         /* Sentinel for swapchain teardown. */
+         if (!entry.present_count)
+             break;
++        lane = entry.measure_wsi ? &chain->wsi->lane[WSI_WAITER] : NULL;
++        start = wsi_clock(lane);
+
+         if (entry.id)
+         {
+@@ -3088,20 +3427,24 @@
+             if (!chain->wait_thread.skip_waits)
+             {
+                 /* We don't really care if we observed OUT_OF_DATE or something here. */
++                stamp = wsi_clock(lane);
+                 VK_CALL(vkWaitForPresentKHR(chain->queue->device->vk_device, chain->present.vk_swapchain,
+                         entry.id, UINT64_MAX));
++                wsi_span(lane, WSI_WAIT_PRESENT, stamp, wsi_clock(lane));
+             }
+             vkd3d_queue_timeline_trace_complete_present_wait(timeline_trace, cookie);
+         }
+         else
+         {
++            stamp = wsi_clock(lane);
+             dxgi_vk_swap_chain_drain_complete_semaphore(chain, entry.present_count);
++            wsi_span(lane, WSI_WAIT_BLIT, stamp, wsi_clock(lane));
+         }
+
+         end_frame_time_ns = vkd3d_get_current_time_ns();
+
+         if (chain->wait_thread.supports_present_wait)
+-            dxgi_vk_swap_chain_delay_next_frame(chain, end_frame_time_ns);
++            dxgi_vk_swap_chain_delay_next_frame(chain, end_frame_time_ns, lane);
+
+         dxgi_vk_swap_chain_update_frame_statistics(chain, entry.present_count);
+
+@@ -3139,6 +3482,7 @@
+         if (chain->wait_thread.wait_queue_count == 0)
+             pthread_cond_signal(&chain->wait_thread.cond);
+         pthread_mutex_unlock(&chain->wait_thread.lock);
++        wsi_finish(chain, WSI_WAITER, lane, start, entry.present_count, entry.wsi_interval);
+     }
+
+     return NULL;
+@@ -3357,6 +3701,24 @@
+ #ifdef _WIN32
+     window_trace_init(chain);
+ #endif
++
++    if (queue->vkd3d_queue->timestamp_bits && queue->vkd3d_queue->timestamp_bits <= 64)
++    {
++        const struct vkd3d_vk_device_procs *vk_procs = &queue->device->vk_procs;
++        char enabled[8];
++        if (vkd3d_get_env_var("VKD3D_WINDOW_BLIT_TIMING", enabled, sizeof(enabled)) && !strcmp(enabled, "1"))
++        {
++            VkQueryPoolCreateInfo query_info = {0};
++            query_info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
++            query_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
++            query_info.queryCount = 2 * DXGI_MAX_SWAP_CHAIN_BUFFERS;
++            if (VK_CALL(vkCreateQueryPool(queue->device->vk_device, &query_info, NULL, &chain->window_timing.timestamps)) != VK_SUCCESS)
++            {
++                WARN("Cannot allocate window blit timestamp queries.\n");
++                chain->window_timing.timestamps = VK_NULL_HANDLE;
++            }
++        }
++    }
+
+     ID3D12CommandQueue_AddRef(&queue->ID3D12CommandQueue_iface);
+     return S_OK;
