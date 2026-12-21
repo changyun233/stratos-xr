@@ -1,0 +1,10 @@
+[submodule "external/WinlatorXR"]
+	path = external/WinlatorXR
+	url = git@github.com:changyun233/WinlatorXR.git
+	branch = cmod_bionic
+[submodule "external/Proton"]
+	path = external/Proton
+	url = git@github.com:changyun233/Proton.git
+	branch = proton_11.0
+	shallow = true
+	fetchRecurseSubmodules = false

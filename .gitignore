@@ -1,0 +1,20 @@
+# Build & packaging outputs
+build/
+out/
+dist/
+*.apk
+*.aab
+*.idsig
+*.wcp
+*.dxvk-cache
+*.vkd3d-cache
+
+# Android / Gradle local files
+.gradle/
+local.properties
+
+# Logs & temporary files
+*.log
+tmp/
+.DS_Store
+*~
