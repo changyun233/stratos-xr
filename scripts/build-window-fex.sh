@@ -16,7 +16,7 @@ case ${1:-reuse} in
     lifetime)
         patches=(arm64ec-foz-view.patch block-links-lifetime.patch)
         prefix=lifetime
-        link=
+        link=lifetime-current
         ;;
     *) echo 'Usage: scripts/build-window-fex.sh [reuse|view|view-tuned|lifetime]' >&2; exit 2 ;;
 esac
@@ -42,8 +42,7 @@ if [[ $link == view-tuned-current ]]; then
     grep -q -- '-mtune=oryon-1' fexbuild/build.ninja
 fi
 printf 'Wine builtin DLL\0' | cmp -n 17 -i 0:64 - fexbuild/Bin/libarm64ecfex.dll
-if [[ -n $link ]]; then
-    ln -sfnT "${out##*/}" "../$link"
-else
+ln -sfnT "${out##*/}" "../$link"
+if [[ $link == lifetime-current ]]; then
     printf '%s\n' "$out/fexbuild/Bin/libarm64ecfex.dll"
 fi

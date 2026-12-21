@@ -69,6 +69,91 @@ class WindowFexTest(unittest.TestCase):
         fex.runtime("install-view")
         fex.check_build("view")
 
+    def setup_lifetime(self):
+        view = self.binary[:81] + b"SetSnapshotMapper"
+        lifetime = view + b"Lifetime"
+        for folder, binary in ((fex.BUILDS["view"], view), (fex.LIFETIME_BUILD, lifetime)):
+            path = self.root / "build/fibers" / folder / fex.BINARY
+            path.parent.mkdir(parents=True)
+            path.write_bytes(binary)
+        mock = patch.multiple(fex, VIEW_SHA256=fex.sha(view), LIFETIME_SHA256=fex.sha(lifetime))
+        mock.start()
+        self.addCleanup(mock.stop)
+        return view, lifetime
+
+    def test_lifetime_round_trip_preserves_profile_and_original(self):
+        view, lifetime = self.setup_lifetime()
+        base, desktop, _ = self.setup_profile()
+        profile = base / "fex-view.json"
+        profile.write_bytes(b"existing view settings")
+        fex.runtime("install-view")
+        save = self.root / fex.SAVE
+        originals = {path: path.read_bytes() for path in [save / "original.dll", save / "original.dll.sha256"]}
+
+        for _ in range(2):
+            fex.runtime("install-lifetime")
+            self.assertEqual(self.target.read_bytes(), lifetime)
+            self.assertEqual((save / "installed").read_text().strip(), fex.sha(lifetime))
+            fex.check_build("lifetime")
+            with self.assertRaises(subprocess.CalledProcessError):
+                fex.check_build("view")
+
+        # A/B rollback needs the known view bytes and the candidate digest, not
+        # the local candidate artifact itself.
+        (self.root / "build/fibers" / fex.LIFETIME_BUILD / fex.BINARY).unlink()
+        for _ in range(2):
+            fex.runtime("restore-view")
+            self.assertEqual(self.target.read_bytes(), view)
+            self.assertEqual((save / "installed").read_text().strip(), fex.sha(view))
+            fex.check_build("view")
+
+        for backup, contents in originals.items():
+            self.assertEqual(backup.read_bytes(), contents)
+        self.assertEqual(desktop.read_bytes(), self.desktop)
+        self.assertEqual(profile.read_bytes(), b"existing view settings")
+        fex.runtime("restore")
+        self.assertEqual(self.target.read_bytes(), b"test")
+
+    def test_lifetime_only_switches_verified_view_and_recovers_interrupted_manifest(self):
+        view, lifetime = self.setup_lifetime()
+        with self.assertRaises(subprocess.CalledProcessError):
+            fex.runtime("install-lifetime")
+        self.assertEqual(self.target.read_bytes(), b"test")
+        fex.runtime("install-view")
+        save = self.root / fex.SAVE
+        installed = save / "installed"
+
+        self.target.write_bytes(lifetime)
+        self.assertEqual(installed.read_text().strip(), fex.sha(view))
+        fex.runtime("install-lifetime")
+        self.assertEqual(installed.read_text().strip(), fex.sha(lifetime))
+        self.target.write_bytes(view)
+        fex.runtime("restore-view")
+        self.assertEqual(installed.read_text().strip(), fex.sha(view))
+
+        self.target.write_bytes(b"foreign emulator")
+        for action in ("install-lifetime", "restore-view"):
+            with self.assertRaises(subprocess.CalledProcessError):
+                fex.runtime(action)
+            self.assertEqual(self.target.read_bytes(), b"foreign emulator")
+
+        self.target.write_bytes(view)
+        (save / "original.dll").write_bytes(b"invalid backup")
+        with self.assertRaises(subprocess.CalledProcessError):
+            fex.runtime("install-lifetime")
+        self.assertEqual(self.target.read_bytes(), view)
+
+    def test_lifetime_rejects_unpinned_local_binary_before_device_access(self):
+        view, lifetime = self.setup_lifetime()
+        for folder, contents in ((fex.BUILDS["view"], view), (fex.LIFETIME_BUILD, lifetime)):
+            path = self.root / "build/fibers" / folder / fex.BINARY
+            path.write_bytes(contents + b"changed")
+            with patch.object(fex, "private") as device:
+                with self.assertRaisesRegex(ValueError, "emulator for the lifetime comparison"):
+                    fex.runtime("install-lifetime")
+                device.assert_not_called()
+            path.write_bytes(contents)
+
     def test_profile(self):
         self.assertEqual(fex.variant(self.desktop), self.desktop.replace(b"fex-window", b"fex-reuse"))
         for marker in (b"stratosWindow=1", b"mapMergeShim=1", b"libstratos_pages.so", b"fex-window"):

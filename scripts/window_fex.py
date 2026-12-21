@@ -23,6 +23,9 @@ SAVE = HOME + "/.window-fex"
 PROBE = "StratosReuseProbe"
 BINARY = Path("fexbuild/Bin/libarm64ecfex.dll")
 BUILDS = {"reuse": "window-current", "view": "view-current", "compact": "current"}
+LIFETIME_BUILD = "lifetime-current"
+VIEW_SHA256 = "1934e9f98b319cdd1d3dc0d3bb51009a3f716fc7256b6f62e37fe9640e47327e"
+LIFETIME_SHA256 = "14e3312c088d987b50e6686fb50ffa4335ee827ec7be39c1c4602175cbca22c5"
 DESKTOP = DRIVE + "/users/xuser/Desktop/"
 READY = CHECK + IDLE + """
 test "$(readlink files/imagefs/home/xuser)" = ./xuser-4
@@ -37,6 +40,54 @@ def private(cmd, data=None):
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def lifetime_binary(mode):
+    name, expected = {
+        "view": (BUILDS["view"], VIEW_SHA256),
+        "lifetime": (LIFETIME_BUILD, LIFETIME_SHA256),
+    }[mode]
+    data = (ROOT / "build/fibers" / name / BINARY).read_bytes()
+    if (sha(data) != expected or not data.startswith(b"MZ")
+            or data[64:81] != b"Wine builtin DLL\0" or b"SetSnapshotMapper" not in data):
+        raise ValueError(f"Unexpected {mode} emulator for the lifetime comparison")
+    return data
+
+
+def switch_lifetime(guard, mode):
+    # Check the rollback build before switching away from view. Rollback itself
+    # remains possible using the pinned digest if the candidate file disappears.
+    view = lifetime_binary("view")
+    new = lifetime_binary("lifetime") if mode == "lifetime" else view
+    original = sha((ROOT / "build/fibers/current" / BINARY).read_bytes())
+    expected = sha(new)
+    private(f"""
+for dir in {HOME}/.wine {DRIVE} {DRIVE}/windows {DRIVE}/windows/system32; do
+    test -d "$dir" && test ! -L "$dir" || exit 1
+done
+""" + guard + f"""
+test -f "$b" && test -f "$m" && test -f "$b.sha256" || exit 1
+test "$(digest "$b")" = {original}
+test "$(cat "$b.sha256")" = {original}
+before=$(digest "$t")
+installed=$(cat "$m")
+case "$before" in {VIEW_SHA256}|{LIFETIME_SHA256}) ;; *) exit 1 ;; esac
+case "$installed" in {VIEW_SHA256}|{LIFETIME_SHA256}) ;; *) exit 1 ;; esac
+tmp=
+record=
+trap 'if test -n "$tmp"; then rm -f "$tmp"; fi; if test -n "$record"; then rm -f "$record"; fi' EXIT
+tmp=$(mktemp "$t.XXXXXX")
+cat >"$tmp"
+chmod 700 "$tmp"
+test "$(digest "$tmp")" = {expected}
+record=$(mktemp "$m.XXXXXX")
+printf '%s\\n' {expected} >"$record"
+test ! -L "$t" && test ! -L "$m" || exit 1
+test "$(digest "$t")" = "$before"
+test "$(cat "$m")" = "$installed"
+if test "$before" != {expected}; then mv -f "$tmp" "$t"; fi
+if test "$installed" != {expected}; then mv -f "$record" "$m"; fi
+""", new)
 
 
 def runtime(action):
@@ -60,6 +111,9 @@ cp -p "$b" "$tmp"
 test "$(digest "$tmp")" = "$(digest "$b")"
 mv -f "$tmp" "$t"
 """)
+        return
+    if action in ("install-lifetime", "restore-view"):
+        switch_lifetime(guard, "lifetime" if action == "install-lifetime" else "view")
         return
     baseline = sha((ROOT / "build/fibers/current" / BINARY).read_bytes())
     view = action in ("install-view", "install-tuned")
@@ -122,8 +176,10 @@ def variant(data, mode="reuse"):
 
 
 def check_build(mode):
-    build = BUILDS[mode]
-    digest = sha((ROOT / "build/fibers" / build / BINARY).read_bytes())
+    if mode == "lifetime":
+        digest = sha(lifetime_binary(mode))
+    else:
+        digest = sha((ROOT / "build/fibers" / BUILDS[mode] / BINARY).read_bytes())
     private(f"""test "$(sha256sum {TARGET} | cut -d' ' -f1)" = {digest}""")
 
 
@@ -237,8 +293,13 @@ awk '/stratos-xr\\/{directory_name}\\/.*[.]foz/ {{if ($2 !~ /^r--/) exit 1; ++n}
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["install", "install-view", "install-tuned", "restore", *BUILDS,
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog=("install-lifetime switches an installed view DLL to the pinned lifetime build. "
+                "restore-view switches back to the pinned view build. restore recovers the original DLL."),
+    )
+    parser.add_argument("action", choices=["install", "install-view", "install-tuned", "install-lifetime",
+                                          "restore-view", "restore", *BUILDS,
                                           "probe-on", "probe-off", "probe-view", "probe-limit"])
     args = parser.parse_args()
     try:

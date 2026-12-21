@@ -185,6 +185,22 @@ class Window1080InstallTest(unittest.TestCase):
     def assert_dlls(self, expected):
         self.assertEqual({name: path.read_bytes() for name, path in self.targets.items()}, expected)
 
+    def test_fex_lifetime_requires_explicit_selection_at_install_and_launch(self):
+        window.install(fex_lifetime=True)
+        self.check_build.assert_called_once_with("lifetime")
+        self.assertEqual(self.entry.read_bytes(), NATIVE_DESKTOP)
+        with patch("scripts.window_hwvideo.prepare", return_value=("temp", "probe")) as prepare, \
+                patch.object(window, "start_shortcut"):
+            window.launch(fex_lifetime=True)
+            self.check_build.assert_called_with("lifetime")
+            prepare.assert_called_once_with(NATIVE_DESKTOP, conversion_trace=False, conversion_meta=False)
+            self.check_build.side_effect = ValueError("wrong DLL")
+            with self.assertRaises(ValueError):
+                window.launch()
+            self.check_build.assert_called_with("view")
+            self.assertEqual(prepare.call_count, 1)
+        self.assertEqual(self.window_config.read_bytes(), NATIVE)
+
     def test_wsi_build_switches_and_restores_without_changing_quality(self):
         name = "d3d12core.dll"
         binary = self.root / "build/window-wsi-diagnostic" / name

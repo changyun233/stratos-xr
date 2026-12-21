@@ -161,8 +161,8 @@ def alternate(name, *, diagnostic=False, pace=False):
     return data, "|".join(sorted(accepted))
 
 
-def install(*, wsi=False, pace=False, control=False):
-    check_build("view")
+def install(*, wsi=False, pace=False, control=False, fex_lifetime=False):
+    check_build("lifetime" if fex_lifetime else "view")
     desktop = shortcut(private("cat " + DESKTOP + "StratosView.desktop"))
     original = private(f'test ! -L "{CFG}"; cat "{CFG}"')
     new = profile(original)
@@ -248,12 +248,12 @@ def probe():
 
 
 def launch(*, wsi=False, pace=False, control=False, sync_normal=False, conversion_trace=False,
-           conversion_meta=False, memory_trace=False, gpu_color=False):
+           conversion_meta=False, memory_trace=False, gpu_color=False, fex_lifetime=False):
     if __package__:
         from .window_hwvideo import prepare
     else:
         from window_hwvideo import prepare
-    check_build("view")
+    check_build("lifetime" if fex_lifetime else "view")
     base = private(f"cat {ENTRY}")
     original = private("cat " + DESKTOP + "StratosView.desktop")
     if base != shortcut(original):
@@ -323,6 +323,8 @@ if __name__ == "__main__":
     timing = parser.add_mutually_exclusive_group()
     timing.add_argument("--wsi", action="store_true", help="use the pinned WSI build and measure queue waits")
     parser.add_argument("--pace", action="store_true", help="pace a bounded startup burst of graphics allocations")
+    parser.add_argument("--fex-lifetime", action="store_true",
+                        help="require the separately installed FEX pool lifetime candidate instead of view")
     timing.add_argument("--control", action="store_true", help="use the same WSI build without queue timing")
     parser.add_argument("--sync-normal", action="store_true",
                         help="launch once with the Winlator Normal frame sync policy")
@@ -339,15 +341,15 @@ if __name__ == "__main__":
     if args.action != "launch" and any((args.sync_normal, args.conversion_trace, args.conversion_meta,
                                         args.memory_trace, args.gpu_color)):
         parser.error("sync, conversion and memory diagnostics only apply to launch")
-    if (args.wsi or args.control or args.pace) and args.action not in ("install", "launch"):
+    if (args.wsi or args.control or args.pace or args.fex_lifetime) and args.action not in ("install", "launch"):
         parser.error("DLL options only apply to install and launch")
     try:
         if args.action == "launch":
             launch(wsi=args.wsi, pace=args.pace, control=args.control, sync_normal=args.sync_normal,
                    conversion_trace=args.conversion_trace, conversion_meta=args.conversion_meta,
-                   memory_trace=args.memory_trace, gpu_color=args.gpu_color)
+                   memory_trace=args.memory_trace, gpu_color=args.gpu_color, fex_lifetime=args.fex_lifetime)
         elif args.action == "install":
-            install(wsi=args.wsi, pace=args.pace, control=args.control)
+            install(wsi=args.wsi, pace=args.pace, control=args.control, fex_lifetime=args.fex_lifetime)
         else:
             actions[args.action]()
     except (OSError, subprocess.CalledProcessError, ValueError) as exc:
