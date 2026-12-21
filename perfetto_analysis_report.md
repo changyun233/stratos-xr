@@ -720,3 +720,45 @@ bash scripts/build-window-fex.sh lifetime
 ```
 
 FEX 独立候选仅在正常析构时回收块链接元数据池，避免隐式复制。以同一头文件运行宿主测试，7 个分配块的析构余额 200704→0 字节，64 次相继分配的峰值由 262144 降到 4096 字节，包含重复显式释放和复用。已编译独立 ARM64EC 版本，未计入 hw11 或 hw12 的游戏实测。
+
+### hw12 实际硬件解码和 GPU 色彩转换
+
+04:10:35 开始，沿用热缓存、原版 view、资源分配节流、1920×1080 双层 100% 和原有 PICO 2D 窗口。安装选项为 `--pace --wsi`，启动选项增加 `--gpu-color --memory-trace --conversion-meta`。与 hw11 相比增加了 WSI 计时和 GPU 色彩转换。游戏 PID 6275、Wine PID 1340。04:12:01 发现窗口降为 foreground，04:12:12 返回 top-app。04:14:57 查验 3840×2160 NV12 转同尺寸 BGRA 已有至少 6840 帧在 Adreno 完成，随后同一游戏进程的高通 c2.qti.avc.decoder 报告 7098 帧。私有插件映射和硬件注册表核验通过。计数来源及采集时间不同。
+
+在第四组挂载期间用 99 Hz 采样五秒。hw11 与 hw12 均按对应进程过滤，按调用栈叶所在库分组。下表中 libc 子项已含在 libc 中。
+
+| 轮次 | 总样本 | libgstvideo | libc | libc 中 __memmove_aarch64_nt | 匿名映射 | 主线程匿名映射 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| hw11 | 1690 | 461 | 414 | 110 | 699 | 297 |
+| hw12 | 1502 | 2 | 574 | 213 | 791 | 318 |
+
+libgstvideo 的样本占比下降到 0.13%。复制相关样本上升，无法从库名直接归因于单个插件。04:15:13 的另一次六秒调度跟踪中，主线程运行 4055.5 毫秒，渲染线程运行 4339.7 毫秒，kswapd0 占 155.0 毫秒。应用 UID 在 GPU 1 的 5.568 秒统计范围内活跃 1.122 秒。不同计数器的覆盖时间独立。加载时的前一段 610 次成功提交均请求 immediate，应用调用平均 2.8602 毫秒、等待请求完成 1.9309 毫秒、另一个线程等待 blit 3.6416 毫秒。线程耗时存在重叠。播放加载视频期间的呈现不计入游戏场景验收。
+
+```sh
+sed 's/8385/6275/g' tools/xr/window_media_samples.sql >build/window/hw12-raw.sql
+trace_processor query --format csv build/window/hw12-raw.pftrace -f build/window/hw12-raw.sql
+trace_processor query --format csv build/window/hw12-mount.pftrace -f tools/xr/pressure.sql
+python3 -B scripts/window_wsi.py build/full/hw12init-wsi.csv 24723000000000 24739000000000
+```
+
+复核 libc 子项时分别以 8385 和 6275 替换下方 PID。
+
+```sql
+SELECT f.name, count(*) samples FROM perf_sample s
+JOIN thread t USING(utid) JOIN process p USING(upid)
+JOIN stack_profile_callsite c ON c.id=s.callsite_id
+JOIN stack_profile_frame f ON f.id=c.frame_id JOIN stack_profile_mapping m ON m.id=f.mapping
+WHERE p.pid=6275 AND m.name GLOB '*libc.so' GROUP BY 1 ORDER BY 2 DESC LIMIT 8;
+```
+
+04:17:19 首次观察到第四组挂载完成，游戏记录 292.3410 秒，第三组到第四组结束的两次采样之间主线程执行 178.607 秒、可运行等待 64.472 秒。相比 hw11 第四组短 82.0684 秒，仍比 hw3 长 28.1152 秒。04:18:03 窗口为 48% SimObjects，04:18:58 为 68% Loading world data。第一轮集中分配后图形堆使用 992 MiB，已累计 52 次节流、5747 毫秒。最后图形堆使用 2088 MiB，累计节流 12977 毫秒。日志至少有 20520 帧 GPU 色彩转换。
+
+04:20:30 第一次观察到从 top-app 变为 foreground。04:20:35 系统可用 485 MiB，游戏匿名驻留 694 MiB、换出 5710 MiB。04:20:36.664 Android lowmemorykiller 报告 critical pressure，结束 Winlator 主进程，oom_score_adj 为 102。窗口恢复检查时游戏已退出。此轮启动失败，没有可用的菜单或地图样本。
+
+对 hw11 的 109469 字节完整备份另作数字导出。前三列之外的计数及偏移与当时的 259 行前缀逐行相符，备份有独立 inode。成功轮的堆使用峰值达到 2271 MiB。成功轮在 2081→2096 MiB 的上升段仍为 top-app，系统可用量由 551 降至 344 MiB。失败轮首次观察到 2088 MiB 时已为 foreground。样本存在约一秒的压力观测和约五秒的调度组观测误差。不能单用某个可用量、绝对堆峰值或前台状态解释这次失败。
+
+```sh
+python3 -B scripts/window_startup.py build/pages/hw11.log build/pages/hw12.log
+python3 -B scripts/window_budget.py build/full/hw12-budget.log build/full/hw12-pressure.log \
+    --boot-record build/full/hw12.json --expect-truncation 109469 3958
+```
