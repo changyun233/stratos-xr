@@ -1,0 +1,14 @@
+--- a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
++++ b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+@@ -1803,4 +1803,11 @@
+         }
+ 
++        // FEX reads its environment after AppOverrides. Remove the container-wide
++        // disk-cache switch only when the shortcut explicitly selects this profile.
++        if ("C:/stratos-xr/fex-window.json".equals(envVars.get("FEX_APP_CONFIG"))
++                && !(this instanceof XrActivity)) {
++            envVars.remove("FEX_DISKCACHE");
++        }
++
+         boolean enableGstreamer = container.isGstreamerWorkaround();
+         if (shortcut != null && shortcut.hasExtra("gstreamerWorkaround")) {

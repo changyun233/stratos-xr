@@ -10,10 +10,10 @@ from pathlib import Path
 
 if __package__:
     from .turnip import add_driver_options, select_v41
-    from .phase1 import APP, APPID, CONFIG, EXE, ROOT, Pico, require, settings, shortcut
+    from .phase1 import ACTIVE_DISPLAY, APP, APPID, CONFIG, EXE, IMMERSIVE, ROOT, WINDOW, Pico, require, settings, shortcut
 else:
     from turnip import add_driver_options, select_v41
-    from phase1 import APP, APPID, CONFIG, EXE, ROOT, Pico, require, settings, shortcut
+    from phase1 import ACTIVE_DISPLAY, APP, APPID, CONFIG, EXE, IMMERSIVE, ROOT, WINDOW, Pico, require, settings, shortcut
 
 BUILD = ROOT / "build/steam"
 STEAM = "Program Files (x86)/Steam"
@@ -23,12 +23,13 @@ CLIENT = ("SDL3.dll video64.dll steamclient64.dll tier0_s64.dll vstdlib_s64.dll 
           "bin/service_minimum_versions.vdf resource/sourceinit.dat steamwebrtc64.dll").split()
 
 
-def profile(container_id, login, debug_session=False, *, vr_test=False, spirv_cache=False):
+def profile(container_id, login, debug_session=False, *, vr_test=False, spirv_cache=False, fex_cache=False):
     # Steam sets the game's AppID when it launches the owned entry.
     extra = dict(MADEIRA_STEAM_HOST_PROBE="1", MADEIRA_STEAM_HOST_SESSION="1",
                  MADEIRA_STEAM_HOST_LOG=r"C:\stratos-xr\steam.txt")
     require(not (vr_test and debug_session), "Use standard diagnostics in the VR test container")
     require(not spirv_cache or (vr_test and login), "SPIR-V cache requires a VR test launch")
+    require(not fex_cache or (login and not vr_test), "FEX cache requires a windowed game launch")
     host = "StratosLight.exe" if vr_test else ("StratosNetHost.exe" if login and debug_session else "dockhost.exe")
     if login:
         extra.update(MADEIRA_STEAM_HOST_LOGIN="1", MADEIRA_STEAM_HOST_APPID=APPID,
@@ -49,11 +50,15 @@ def profile(container_id, login, debug_session=False, *, vr_test=False, spirv_ca
                      DXVK_LOG_PATH=r"C:\stratos-xr")
     if spirv_cache:
         extra.update(settings(CONFIG / "vr-spirv.env"))
+    if fex_cache:
+        # An environment-wide switch would override the per-executable rules.
+        del extra["FEX_DISKCACHE"]
+        extra["FEX_APP_CONFIG"] = "C:/stratos-xr/fex-window.json"
     if debug_session:
         extra.update(WINEDEBUG="-all,err+module,err+seh,err+mf,err+mfplat,err+ole,err+dxgi,err+vulkan,"
                                "err+winhttp,err+schannel,err+secur32,err+mshtml,trace+stratoshttp,trace+loaddll")
     return shortcut(container_id, False, diagnostics=not login or debug_session,
-                    host=host, extra_env=extra)
+                    host=host, extra_env=extra, immersive=vr_test)
 
 
 def install(p):
@@ -90,7 +95,8 @@ def start_probe(p):
     p.put(entry, profile(p.id, False, vr_test=getattr(p, "vr_test", False)))
     p.private(f": > {p.base}/steam.txt; : > {p.base}/steam-probed")
     appdir = p.private("pwd")
-    print(p.shell(shlex.join(["am", "start", "-W", "-n", APP + "/com.winlator.xr.runtime.Pico",
+    component = IMMERSIVE if getattr(p, "vr_test", False) else WINDOW
+    print(p.shell(shlex.join(["am", "start", "-W", "-n", component,
                               "--ei", "container_id", str(p.id), "--es", "shortcut_path",
                               f"{appdir}/{entry}", "--es", "shortcut_name", "StratosSteamProbe"])))
     previous = ""
@@ -163,7 +169,13 @@ def manifest_for_launch(p, steamapps, manifest):
     return game_manifest(steamapps, stamp)
 
 
-def prepare_game(p, steamapps, debug_session=False, turnip_v41=None, *, spirv_cache=False):
+def stage_fex_cache(p):
+    p.private(f"cd {p.base} && test ! -L fex-msfs && test ! -L fex-window.json && "
+              "test ! -L fex-window.json.tmp && mkdir -p fex-msfs")
+    p.put(f"{p.base}/fex-window.json", (CONFIG / "fex-window.json").read_bytes())
+
+
+def prepare_game(p, steamapps, debug_session=False, turnip_v41=None, *, spirv_cache=False, fex_cache=False):
     apps = shlex.quote(f"{p.drive}/{STEAM}/steamapps")
     manifest = f"{apps}/appmanifest_{APPID}.acf"
     data = manifest_for_launch(p, steamapps, manifest)
@@ -177,7 +189,9 @@ def prepare_game(p, steamapps, debug_session=False, turnip_v41=None, *, spirv_ca
     if not getattr(p, "vr_test", False):
         p.put(f"{p.home}/.fex-emu/AppConfig/{EXE}.json", (CONFIG / "fex-oryon-gen3.json").read_bytes())
     desktop = profile(p.id, True, debug_session, vr_test=getattr(p, "vr_test", False),
-                      spirv_cache=spirv_cache)
+                      spirv_cache=spirv_cache, fex_cache=fex_cache)
+    if fex_cache:
+        stage_fex_cache(p)
     if spirv_cache:
         p.private(f"test ! -L {p.base}/vkd3d-spirv && mkdir -p {p.base}/vkd3d-spirv")
     if debug_session:
@@ -240,10 +254,11 @@ def request_session(p, action):
           flush=True)
 
 
-def launch(p, steamapps, debug_session=False, turnip_v41=None, fresh_login=False, *, spirv_cache=False):
+def launch(p, steamapps, debug_session=False, turnip_v41=None, fresh_login=False, *,
+           spirv_cache=False, fex_cache=False):
     require(p.private(f"cat {p.base}/steam-probed 2>/dev/null || true") == "1769731672",
             "Run steam.py probe first")
-    prepare_game(p, steamapps, debug_session, turnip_v41, spirv_cache=spirv_cache)
+    prepare_game(p, steamapps, debug_session, turnip_v41, spirv_cache=spirv_cache, fex_cache=fex_cache)
     prepare_redist(p, steamapps)
     p.private(f": > {p.base}/steam.txt")
     request_session(p, "fresh" if fresh_login else "resume")
@@ -257,6 +272,8 @@ def main():
                         help="Use the verified VR test prefix and its separate Steam Guard session")
     parser.add_argument("--spirv-cache", action="store_true",
                         help="Test serialized SPIR-V instead of driver identifiers in a separate directory")
+    parser.add_argument("--fex-cache", action="store_true",
+                        help="Test persistent FEX 2610 translation caching for windowed MSFS only")
     add_driver_options(parser)
     parser.add_argument("--debug-session", action="store_true",
                         help="Enable Wine diagnostics and test HTTPS connectivity")
@@ -265,12 +282,14 @@ def main():
     args = parser.parse_args()
     if args.spirv_cache and (not args.vr_test or args.action != "launch"):
         parser.error("--spirv-cache requires launch --vr-test")
+    if args.fex_cache and (args.vr_test or args.action != "launch"):
+        parser.error("--fex-cache requires a windowed launch")
     p = Pico(args.serial or subprocess.check_output(["adb", "get-serialno"], text=True).strip(),
              vr_test=args.vr_test)
     if args.action == "status":
         print(p.private(f"cat {p.base}/steam.txt"))
         return
-    require(not p.shell(f"pidof {APP}:vr_process || true"), "Close the current WinlatorXR session first")
+    require(not p.shell(ACTIVE_DISPLAY), "Close the current WinlatorXR session first")
     require(not p.private("if test -s cache/stratos-qr.png; then echo active; fi"),
             "A Steam sign-in is pending. Reopen scripts/steam-qr.py to view it.")
     if args.action == "forget":
@@ -279,7 +298,7 @@ def main():
     install(p)
     if args.action == "launch":
         launch(p, args.steamapps, args.debug_session, args.turnip_v41, args.fresh_login,
-               spirv_cache=args.spirv_cache)
+               spirv_cache=args.spirv_cache, fex_cache=args.fex_cache)
     else:
         start_probe(p)
 

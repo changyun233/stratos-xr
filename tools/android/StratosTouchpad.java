@@ -1,9 +1,12 @@
 package com.winlator.cmod;
 
 import android.content.Context;
+import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.text.InputType;
 import android.util.Log;
+import android.view.Gravity;
 import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.View;
@@ -11,6 +14,8 @@ import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
+import android.widget.FrameLayout;
+import android.widget.ImageButton;
 
 import com.winlator.cmod.widget.TouchpadView;
 import com.winlator.cmod.xserver.XServer;
@@ -20,10 +25,44 @@ final class StratosTouchpad extends TouchpadView {
     static final int FALLBACK_MENU_ID = View.generateViewId();
     private final XServer server;
     private boolean editing;
+    private boolean windowed;
 
     StratosTouchpad(Context context, XServer server, Handler handler, Runnable hideControls) {
         super(context, server, handler, hideControls);
         this.server = server;
+    }
+
+    @Override protected boolean useDirectTouch() {
+        return windowed;
+    }
+
+    void attachKeyboardButton(FrameLayout root) {
+        windowed = true;
+        float density = getResources().getDisplayMetrics().density;
+        int size = Math.round(48 * density);
+        int margin = Math.round(8 * density);
+        ImageButton key = new ImageButton(getContext());
+        key.setImageResource(R.drawable.icon_keyboard);
+        key.setColorFilter(Color.WHITE);
+        key.setContentDescription("PICO 键盘");
+        key.setTooltipText("PICO 键盘 · 长按移到另一侧");
+        key.setFocusable(false);
+        GradientDrawable circle = new GradientDrawable();
+        circle.setShape(GradientDrawable.OVAL);
+        circle.setColor(0x990D1823);
+        key.setBackground(circle);
+        key.setPadding(margin, margin, margin, margin);
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                size, size, Gravity.END | Gravity.CENTER_VERTICAL);
+        params.setMargins(margin, 0, margin, 0);
+        key.setOnClickListener(v -> showKeyboard());
+        key.setOnLongClickListener(v -> {
+            params.gravity = Gravity.CENTER_VERTICAL |
+                    (params.gravity == (Gravity.END | Gravity.CENTER_VERTICAL) ? Gravity.START : Gravity.END);
+            key.setLayoutParams(params);
+            return true;
+        });
+        root.addView(key, params);
     }
 
     void showKeyboard() {

@@ -58,6 +58,7 @@ public final class StratosSteamActivity extends Activity {
     private Thread worker;
     private volatile boolean cancelled;
     private boolean launched;
+    private boolean immersive;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -101,6 +102,14 @@ public final class StratosSteamActivity extends Activity {
                 !new File(drive, "stratos-xr/dockhost.exe").isFile())) {
             show("setup", "Steam launch profile missing.");
             return;
+        }
+        if (!"forget".equals(action)) {
+            try {
+                immersive = Files.readAllLines(shortcut.toPath()).contains("stratosWindow=0");
+            } catch (IOException unavailable) {
+                show("setup", "Steam launch profile unreadable.");
+                return;
+            }
         }
         worker = new Thread(this::authenticate, "StratosSteam");
         worker.start();
@@ -319,7 +328,7 @@ public final class StratosSteamActivity extends Activity {
         if (cancelled) { transfer.delete(); return; }
         show("launch", "Steam  ·  Starting Microsoft Flight Simulator 2024…");
         main.postDelayed(transfer::delete, 60000);
-        startActivity(new Intent(this, Pico.class)
+        startActivity(new Intent(this, immersive ? Pico.class : XServerDisplayActivity.class)
                 .putExtra("container_id", container)
                 .putExtra("shortcut_path", shortcut.getAbsolutePath())
                 .putExtra("shortcut_name", "StratosSteam"));

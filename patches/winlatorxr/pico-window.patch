@@ -1,0 +1,86 @@
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -73,4 +73,6 @@
+             android:launchMode="singleTask"
+             android:supportsPictureInPicture="true"
++            android:resizeableActivity="true"
++            android:windowSoftInputMode="stateAlwaysHidden|adjustNothing"
+             android:screenOrientation="sensorLandscape"
+             android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize|density|navigation"
+--- a/app/src/main/java/com/winlator/xr/XrActivity.java
++++ b/app/src/main/java/com/winlator/xr/XrActivity.java
+@@ -375,5 +375,8 @@
+     public static boolean isEnabled(Context context) {
+         if (context != null) {
+-            isEnabled = PreferenceManager.getDefaultSharedPreferences(context).getBoolean("use_xr", true);
++            // Renderer callbacks query isEnabled(null). A plain display must also
++            // clear the cached XR flag, even on an XR-capable headset.
++            boolean window = context instanceof XServerDisplayActivity && !(context instanceof XrActivity);
++            isEnabled = !window && PreferenceManager.getDefaultSharedPreferences(context).getBoolean("use_xr", true);
+         }
+         return isEnabled && XrDevice.isSupported();
+--- a/app/src/main/java/com/winlator/cmod/ShortcutsFragment.java
++++ b/app/src/main/java/com/winlator/cmod/ShortcutsFragment.java
+@@ -1647,5 +1647,5 @@
+ 
+         private void launchShortcut(Activity activity, Shortcut shortcut) {
+-            if (!XrActivity.isEnabled(activity)) {
++            if ("1".equals(shortcut.getExtra("stratosWindow", "0")) || !XrActivity.isEnabled(activity)) {
+                 Intent intent = new Intent(activity, XServerDisplayActivity.class);
+                 intent.putExtra("container_id", shortcut.container.id);
+--- a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
++++ b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+@@ -420,4 +420,6 @@
+         } else {
+             menu.findItem(R.id.main_menu_xr).setVisible(false);
++            if (XrDevice.getDevice() == XrDevice.HmdModel.PICO_SPACE_PRO)
++                menu.findItem(R.id.main_menu_keyboard).setTitle("PICO 键盘");
+         }
+         menu.findItem(R.id.main_menu_toggle_fullscreen).setVisible(false);
+@@ -1409,8 +1411,10 @@
+ 
+             case R.id.main_menu_keyboard:
+-                if (XrActivity.isEnabled(this)) {
++                if (touchpadView instanceof StratosTouchpad pico) {
+                     drawerLayout.closeDrawers();
+-                    if (touchpadView instanceof StratosTouchpad pico) pico.showKeyboard();
+-                    else XrActivity.getInstance().callMenuAction(id);
++                    pico.showKeyboard();
++                } else if (XrActivity.isEnabled(this)) {
++                    drawerLayout.closeDrawers();
++                    XrActivity.getInstance().callMenuAction(id);
+                 } else {
+                     AppUtils.showKeyboard(this);
+@@ -2019,5 +2023,5 @@
+ 
+         globalCursorSpeed = preferences.getFloat("cursor_speed", 1.0f);
+-        touchpadView = XrActivity.isEnabled(this) && XrDevice.getDevice() == XrDevice.HmdModel.PICO_SPACE_PRO
++        touchpadView = XrDevice.getDevice() == XrDevice.HmdModel.PICO_SPACE_PRO
+                 ? new StratosTouchpad(this, xServer, timeoutHandler, hideControlsRunnable)
+                 : new TouchpadView(this, xServer, timeoutHandler, hideControlsRunnable);
+@@ -2051,4 +2055,7 @@
+             rootView.addView(frameRating);
+         }
++
++        if (touchpadView instanceof StratosTouchpad pico && !(this instanceof XrActivity))
++            pico.attachKeyboardButton(rootView);
+ 
+         // Get the fullscreen stretched extra from the shortcut if available
+--- a/app/src/main/java/com/winlator/cmod/widget/TouchpadView.java
++++ b/app/src/main/java/com/winlator/cmod/widget/TouchpadView.java
+@@ -183,5 +183,5 @@
+         if (toolType == MotionEvent.TOOL_TYPE_STYLUS) {
+             return handleStylusEvent(event);
+-        } else if (isTouchscreenMode) {
++        } else if (isTouchscreenMode || useDirectTouch()) {
+             return handleTouchscreenEvent(event);
+         } else {
+@@ -190,4 +190,8 @@
+     }
+ 
++
++    protected boolean useDirectTouch() {
++        return false;
++    }
+ 
+     private void resetTouchscreenTimeout() {

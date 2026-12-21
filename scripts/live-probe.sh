@@ -33,11 +33,33 @@ fi
 if [[ -z $exe ]]; then
     # Read the active prefix, including a separately provisioned UI test session.
     # Guest reports are snapshots. Sample CPU and streamed data independently.
-    "${device[@]}" "${app[@]}" sh -es "$pid" <<'PROGRESS'
+    # /proc/stat is readable to adb shell but unavailable to the application.
+    boot=$("${device[@]}" shell -T "grep '^btime ' /proc/stat" | awk '{print $2}')
+    [[ $boot =~ ^[0-9]+$ ]] || { echo 'Cannot read system boot time' >&2; exit 1; }
+    "${device[@]}" "${app[@]}" sh -es "$pid" "$boot" <<'PROGRESS'
 date
 grep -E '^(MemAvailable|SwapFree):' /proc/meminfo
 grep -E '^(VmRSS|VmSwap|Threads):' "/proc/$1/status"
 awk '{print "Main thread CPU time (ms):",int($1/1000000)}' "/proc/$1/schedstat"
+# Previous reports survive a relaunch until the corresponding subsystem starts.
+# Remove pid and the parenthesized comm (which can contain spaces) before taking
+# field 22, the process start time in clock ticks since boot.
+ticks=$(getconf CLK_TCK)
+start=$(sed 's/^.*) //' "/proc/$1/stat" | awk -v boot="$2" -v hz="$ticks" '{printf "%.0f", boot + int($20/hz)}')
+current_file() {
+    test -f "$1" && test "$(stat -c %Y "$1")" -ge "$start"
+}
+printf 'Scheduling group: '
+cat "/proc/$1/cpuset"
+grep '^Cpus_allowed_list:' "/proc/$1/status"
+log=files/imagefs/home/xuser/.wine/drive_c/stratos-xr/msfs-vkd3d.log
+if current_file "$log" && grep -Eq 'err:.*vr (= )?-4([^0-9]|$)' "$log"; then
+    echo "VK_ERROR_DEVICE_LOST in this launch. Check GPU errors before retrying."
+fi
+if tr '\000' '\n' < "/proc/$1/environ" | grep -Fxq 'FEX_APP_CONFIG=C:/stratos-xr/fex-window.json'; then
+    fex=files/imagefs/home/xuser/.wine/drive_c/stratos-xr/fex-msfs
+    if test -d "$fex"; then du -sk "$fex" | awk '{print "FEX cache (including index):", $1, "KiB"}'; fi
+fi
 cache_dir=vkd3d-cache
 if tr '\000' '\n' < "/proc/$1/environ" | grep -Fxq 'VKD3D_SHADER_CACHE_PATH=C:\stratos-xr\vkd3d-spirv'; then
     cache_dir=vkd3d-spirv
@@ -52,9 +74,13 @@ cd "$dir"
 for f in ROLLINGCACHE.CCC Packages/StreamedPackages; do
     if test -e "$f"; then du -sk "$f" | awk '{print $2, $1, "KiB allocated"}'; fi
 done
-if test -f VFSTimings.csv; then wc -c VFSTimings.csv; fi
+if current_file VFSTimings.csv; then
+    wc -c VFSTimings.csv
+    awk '/Command list .* in total took/{++n; last=$(NF-1)}
+         END{if(n) print "Completed VFS lists:", n, "last (s):", last}' VFSTimings.csv
+fi
 report=AsoboReport-RunningSession.txt
-if test -s "$report"; then
+if current_file "$report" && test -s "$report"; then
     ls -l "$report"
     grep -E '^(Where|FrameCount|TimeSpentRunningMs|LastStates|ExitApp)=' "$report" | cut -c1-160
 fi

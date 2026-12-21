@@ -35,10 +35,12 @@ fi
 git -C "$src" ls-files --recurse-submodules -z |
     rsync -a --from0 --files-from=- --exclude='app/src/main/cpp/jniLibs/arm64-v8a/libevshim.so' "$src/" "$work/"
 # Normalize the upstream CRLF sources only in the build tree.
-sed -i 's/\r$//' "$work/app/src/main/"{AndroidManifest.xml,java/com/winlator/cmod/MainActivity.java}
+sed -i 's/\r$//' "$work/app/src/main/"{AndroidManifest.xml,java/com/winlator/cmod/{MainActivity,ShortcutsFragment,widget/TouchpadView}.java}
 cp tools/android/Stratos{SteamActivity,SessionStore,Browser,LoginUri,Touchpad}.java "$work/app/src/main/java/com/winlator/cmod/"
 patch --batch --forward --fuzz=0 -d "$work" -p1 <patches/winlatorxr/space-pro.patch
 patch --batch --forward --fuzz=0 -d "$work" -p1 <patches/winlatorxr/pico-ime.patch
+patch --batch --forward --fuzz=0 -d "$work" -p1 <patches/winlatorxr/pico-window.patch
+patch --batch --forward --fuzz=0 -d "$work" -p1 <patches/winlatorxr/fex-profile.patch
 unzip -oq "$release" assets/imagefs.tzst assets/proton-9.0-{arm64ec,x86_64}.tzst -d "$work/app/src/main"
 cd "$work"
 ./gradlew --no-configuration-cache --max-workers=6 :app:assembleDebug "$@"

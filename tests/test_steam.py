@@ -1,4 +1,5 @@
 """Offline coverage of the Steam integration. No account or network required."""
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -10,6 +11,43 @@ from tests.test_phase1 import LocalContainer
 
 
 class SteamTests(unittest.TestCase):
+    def test_display_mode_follows_the_launch_not_the_headset(self):
+        for login in (True, False):
+            self.assertIn(b"\nstratosWindow=1\n", steam.profile(3, login))
+            self.assertIn(b"\nstratosWindow=0\n", steam.profile(4, login, vr_test=True))
+        for probe in (True, False):
+            self.assertIn(b"\nstratosWindow=1\n", phase1.shortcut(3, probe))
+
+    def test_fex_cache_is_game_only_and_opt_in(self):
+        self.assertIn(b"FEX_DISKCACHE=0", steam.profile(3, True))
+        for login, vr in ((False, False), (True, True), (False, True)):
+            with self.assertRaises(ValueError):
+                steam.profile(3, login, vr_test=vr, fex_cache=True)
+        data = steam.profile(3, True, fex_cache=True)
+        self.assertNotIn(b"FEX_DISKCACHE=", data)
+        self.assertIn(b"FEX_APP_CONFIG=C:/stratos-xr/fex-window.json", data)
+        self.assertIn(b"FEX_MAXINST=500", data)
+        self.assertIn(b"FEX_TSOENABLED=1", data)
+        self.assertIn(b"mapMergeShim=1", data)
+        self.assertIn(b"dxgi.maxDeviceMemory=4096;dxgi.maxSharedMemory=5120", data)
+        p = LocalContainer(self.root)
+        root = Path(p.base)
+        root.mkdir()
+        steam.stage_fex_cache(p)
+        config = json.loads((root / "fex-window.json").read_text())
+        self.assertEqual(config["Config"]["DiskCache"], "0")
+        self.assertEqual(list(config["AppOverrides"]), [phase1.EXE])
+        msfs = config["AppOverrides"][phase1.EXE]
+        self.assertEqual(msfs["DiskCache"], "1")
+        self.assertEqual(msfs["DiskCachePath"], "C:/stratos-xr/fex-msfs/")
+        cache = root / "fex-msfs"
+        (cache / "existing.foz").write_bytes(b"cache")
+        steam.stage_fex_cache(p)
+        self.assertEqual((cache / "existing.foz").read_bytes(), b"cache")
+        (root / "fex-window.json.tmp").symlink_to(cache / "existing.foz")
+        with self.assertRaises(subprocess.CalledProcessError):
+            steam.stage_fex_cache(p)
+
     def test_spirv_cache_is_separate_and_explicit(self):
         for login, vr_test in [(False, False), (False, True), (True, False)]:
             with self.assertRaises(ValueError):

@@ -19,6 +19,7 @@ def main():
     parser.add_argument("--serial")
     parser.add_argument("--vr-test", action="store_true", help="Use the separate VR test container")
     parser.add_argument("--spirv-cache", action="store_true", help="Use the VR test SPIR-V cache")
+    parser.add_argument("--fex-cache", action="store_true", help="Test windowed MSFS code caching")
     add_driver_options(parser)
     parser.add_argument("--launch", action="store_true", help="Start Steam sign-in on this headset")
     parser.add_argument("--debug-session", action="store_true")
@@ -26,6 +27,8 @@ def main():
     args = parser.parse_args()
     if args.spirv_cache and not (args.launch and args.vr_test):
         parser.error("--spirv-cache requires --launch --vr-test")
+    if args.fex_cache and (args.vr_test or not args.launch):
+        parser.error("--fex-cache requires --launch without --vr-test")
     serial = args.serial or subprocess.check_output(["adb", "get-serialno"], text=True).strip()
     root = tk.Tk()
     root.title("StratosXR · PICO Space Pro")
@@ -51,6 +54,7 @@ def main():
                                      "launch", "--serial", serial] + (["--debug-session"] if args.debug_session else [])
                                      + (["--vr-test"] if args.vr_test else [])
                                      + (["--spirv-cache"] if args.spirv_cache else [])
+                                     + (["--fex-cache"] if args.fex_cache else [])
                                      + (["--fresh-login"] if args.fresh_login else [])
                                      + (["--turnip-v41-patched"] if args.turnip_v41 == "patched" else
                                         ["--turnip-v41"] if args.turnip_v41 else []))

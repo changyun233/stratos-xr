@@ -4,6 +4,8 @@
 
 ## 真机进展
 
+[窗口启动](docs/PHASE1.md#pico-系统窗口)已在 PICO Space Pro 上验证。游戏启动时保留系统环境，窗口可以移动，右侧按钮可打开 PICO 系统键盘。默认启动不创建 OpenXR 会话。
+
 [Phase 1 真机验证](docs/PHASE1.md#首次登录后的加载) 已在 PICO Space Pro 上完成 Steam 与 Xbox 登录，进入 MSFS 2024 的 2D 主界面。此次使用[独立测试容器](docs/PHASE1.md#pico-上的第二次独立测试)与临时授权的官方 Steam CEF。Steam 重启可自动登录，微软页面支持 PICO 系统键盘。头显内已确认自由飞行等菜单按钮和背景正常显示。默认轻量容器仍停在 Xbox Network 关联页。
 
 [Phase 2 真机试验](docs/PHASE2.md) 已在头显中确认 MSFS 的立体画面和转头跟随，并打开自由飞行地图。当前用 WinlatorXR 预览复制，每眼 640×720。独立 SPIR-V 缓存[复测](perfetto_analysis_report.md)中主菜单为 12.56 FPS，自由飞行地图两个一分钟窗口分别为 13.65 和 13.43 FPS。地图初测约 2.14 FPS，两轮条件有差异。尚未验证驾驶舱和流畅飞行。

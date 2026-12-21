@@ -1,0 +1,14 @@
+{
+  "Config": {
+    "DiskCache": "0"
+  },
+  "AppOverrides": {
+    "FlightSimulator2024.exe": {
+      "DiskCache": "1",
+      "DiskCachePath": "C:/stratos-xr/fex-msfs/",
+      "DiskCacheFileMapping": "0",
+      "DiskCachePruneStaleEntries": "0",
+      "DiskCacheMaxFileSize": "1073741824"
+    }
+  }
+}

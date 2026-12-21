@@ -6,9 +6,9 @@ import shlex
 import time
 
 if __package__:
-    from .phase1 import APP, ROOT, Pico, require, shortcut
+    from .phase1 import ACTIVE_DISPLAY, ROOT, WINDOW, Pico, require, shortcut
 else:
-    from phase1 import APP, ROOT, Pico, require, shortcut
+    from phase1 import ACTIVE_DISPLAY, ROOT, WINDOW, Pico, require, shortcut
 
 BUILD = ROOT / 'build/fibers/current'
 NTDLL = '93de8cc20492f4d69f28e1e0bf02e7b902d86f9680a4f6b4591273a72f30dbe7'
@@ -20,7 +20,7 @@ D3D12CORE = '229fcb781cdb199314f4b942ca2cfa210d5fbbbd6264957695de4f04790f1831'
 
 
 def idle(p):
-    require(not p.shell(f'pidof {APP}:vr_process || true'), 'Close the active WinlatorXR session first')
+    require(not p.shell(ACTIVE_DISPLAY), 'Close the active WinlatorXR session first')
 
 
 def deploy(p, restore, dxvk=False, vkd3d=False):
@@ -84,13 +84,13 @@ def probe(p):
     report = f'{p.base}/context.txt'
     p.private(f': > {report}')
     directory = p.private('pwd')
-    print(p.shell(shlex.join(['am', 'start', '-W', '-n', APP + '/com.winlator.xr.runtime.Pico',
+    print(p.shell(shlex.join(['am', 'start', '-W', '-n', WINDOW,
                               '--ei', 'container_id', str(p.id), '--es', 'shortcut_path',
                               f'{directory}/{entry}', '--es', 'shortcut_name', name])), flush=True)
     for i in range(40):
         time.sleep(1)
         result = p.private(f'cat {report}')
-        if 'result=pass' in result or (i > 5 and not p.shell(f'pidof {APP}:vr_process || true')):
+        if 'result=pass' in result or (i > 5 and not p.shell(ACTIVE_DISPLAY)):
             break
     print(result)
     require('result=pass' in result, 'Context probe failed')

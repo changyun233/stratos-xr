@@ -79,6 +79,10 @@ class VRTest(unittest.TestCase):
         log = "".join(stage("init", f, 1) for f in vfs_times.FIELDS)
         mount = "".join(stage("mount", f, n) for f, n in zip(vfs_times.FIELDS, [367, 2, 33, 402]))
         self.assertEqual(vfs_times.last_complete(log + mount)["in total"], 402.0)
+        with self.assertRaisesRegex(ValueError, "stage counts"):
+            vfs_times.compare(log + mount, log)
+        host, pico = vfs_times.compare(log + mount, log + mount.replace("mount", "other"))
+        self.assertEqual(host, pico)
         with self.assertRaises(ValueError):
             vfs_times.last_complete(log + stage("mount", "main execution", 367))
         with self.assertRaises(ValueError):

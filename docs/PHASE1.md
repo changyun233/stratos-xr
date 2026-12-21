@@ -5,7 +5,7 @@
 | 验证项 | 结果 |
 | --- | --- |
 | 头显部署时的 Linux Steam 源 | AppID 2537590，build 27142086，共 28,730 个文件，10,630,515,702 字节 |
-| WinlatorXR | dawn-42，包名 `com.winlator.cmod`，与 `com.winlator` 分开安装。PICO Activity 运行于 `:vr_process` |
+| WinlatorXR | dawn-42，包名 `com.winlator.cmod`，与 `com.winlator` 分开安装。默认使用系统窗口，显式 VR 测试才使用 `:vr_process` |
 | 容器 | Proton 11.0-2 ARM64EC WXR，内置 FEX 2609，游戏使用实验版 FEX 2610，Turnip Gen8 V37，DXVK 4ea31ab ARM64EC，VKD3D 3.0.1 已在本容器替换为 b5cecb26 + ROV 补丁，1280×720 |
 | x64 自测 | Adreno 840，D3D12 FL 12_0 设备、直接队列、Fence 及设备状态检查通过。自测查询至 Shader Model 6.7，默认返回 6.0 |
 | 内存 | DXGI 报告独立 4096 MiB、共享 5120 MiB。游戏进程映射了 `libmap_merge_shim.so`。系统拒绝读取 `vm.max_map_count` |
@@ -105,6 +105,28 @@ Winlator 的 `XrFpsOverlay` 统计前台 X11 窗口重绘，超过两秒没有�
 - 18:41:40 记录 `LOADING_FULLCHAPTER` 和第 33833 帧，用户听到背景音乐。18:43 左右用户在头显中看到主界面按钮，背景仍黑。游戏写入 `GlobalFlowLevelState_G::LastFrameInState`，第 34555 帧。首次登录窗口关闭至出现按钮约 18 分钟。同一次运行中用户随后确认能看到自由飞行等菜单按钮，背景也恢复了。整个游戏运行在头显端，主机没有串流画面。
 - 采用 Low 预设，首次加载期间系统可用内存曾跌至约 50 MiB。DXGI 适配器报告的 4096/5120 MiB 限额与实时可用预算不同。第 34555 帧报告中的 `VideoMemoryBudget` 约为 608 MiB。尚未达到飞行验证要求的可用内存余量。
 
+## PICO 系统窗口
+
+新构建的 StratosXR 快捷方式默认写入 `stratosWindow=1`。Winlator 快捷方式、Steam Guard 完成后的交接和命令行探针都使用普通的 `XServerDisplayActivity`。PICO 系统控制窗口的位置和大小。窗口内的触摸按客户区位置映射，缩放时由 TouchpadView 重新计算坐标。显式 `--vr-test` 仍走独立的 Pico Activity。两种方式在启动时选定，不支持在同一游戏进程中把这个系统窗口切换到独占 VR。
+
+1. 先点游戏里的输入框，再点窗口右侧的键盘按钮。长按按钮可以将它移到另一侧。
+2. 从 Winlator 菜单选择「PICO 键盘」也能打开系统输入法。输入只转成来宾键盘事件，支持的字符取决于 Android 虚拟键盘映射。
+3. 在真机上，系统窗口大小为 1920×1080，游戏窗口为 1280×720。用户确认可移动、可见系统环境和按钮。测试点击按钮后，`dumpsys input_method` 显示 `PicoIME` 和 `mInputShown=true`，收起后为 false。此轮 Steam 自动登录，没有再次输入微软凭据。
+
+### 游戏代码缓存试验
+
+在已按本文配置好的轻量容器中，使用更新的 APK 和 FEX 2610 执行以下命令。此选项只改变转译缓存，不改变该容器的 Xbox 登录支持。
+
+```bash
+./scripts/steam-qr.py --launch --fex-cache
+./scripts/live-probe.sh progress
+./scripts/vfs_times.py
+```
+
+FEX 先应用进程配置，再应用环境变量。仅当普通窗口明确选择 [fex-window.json](../configs/fex-window.json) 时，启动器移除覆盖应用配置的 `FEX_DISKCACHE`。配置只为 `FlightSimulator2024.exe` 开启缓存，保留 TSO 和原有图形内存上限。代码数据写入容器私有的 `C:\stratos-xr\fex-msfs\`，数据文件上限为 1 GiB，索引另计。省略 `--fex-cache` 重新启动即可回到关闭状态，已有缓存保留。
+
+性能试验使用已获临时授权且已登录的独立测试容器。普通构建和上面的命令均不安装桌面网页客户端。比对主机和头显时，先确认本次进程已经重写 `VFSTimings.csv`，再等待两边的完整命令组数一致。详细数据见[实测报告](../perfetto_analysis_report.md#系统窗口和-fex-缓存)。
+
 ## 构建
 
 需要 Linux、Git、GNU tar、rsync、patch、curl、unzip、Python 3.9+、ADB、JDK 17 和 Android SDK。此机使用 Android 34、Build Tools 35.0.0、NDK 27.0.12077973、CMake 3.22.1。脚本优先使用本地 `build/android-sdk`，也可用已有的 `ANDROID_HOME`。自测需要 x86_64-w64-mingw32-gcc，或 Clang + LLD 配合 `MINGW_SYSROOT` 指向含 include 和 lib 的 x86_64 MinGW 目录。
@@ -160,7 +182,7 @@ serial=$(adb get-serialno)
 - 轻量启动器使用 [Android Keystore](https://developer.android.com/privacy-and-security/keystore) 中按容器生成的 AES 密钥，以 GCM 加密 Steam 会话并存放在应用的非备份目录。后续启动需要有效的一次性私有请求，Steam 客户端仍会验证登录和游戏许可。密钥不可用时不保存明文，新登录仍可用一次。会话过期后重新扫码。如果 Steam 提前撤销授权，可运行 `./scripts/steam-qr.py --launch --fresh-login` 重新授权。关闭容器后执行 `./scripts/steam.py forget` 删除此轻量启动器的本地会话与密钥。桌面 Steam 的“记住我”和游戏内 Xbox 会话由各自的客户端管理。
 - 正常重启只需最后一条命令。关闭容器后，可用 `./scripts/arm64ec.py restore --serial "$serial"` 恢复原版 PE 库。`phase1.py launch --diagnostics` 只适用于复现没有客户端会话的早期故障。
 
-本机更新前的同签名调试 APK 保存在 `build/net/stratos-before-browser.apk`。关闭游戏和虚拟屏后，使用 `adb install -r --no-incremental build/net/stratos-before-browser.apk` 可就地恢复。该操作仅回退 APK，保留容器。不要卸载应用或清除数据。
+本机窗口版更新前的同签名调试 APK 保存在 `build/window/b8e1cdb.apk`，SHA-256 与更新前设备上的 APK 一致。关闭游戏和容器后执行 `adb install -r --no-incremental build/window/b8e1cdb.apk` 可回退 APK，保留容器。旧版登录入口更新前的备份仍在 `build/net/stratos-before-browser.apk`。这些备份仅在本地构建目录中。
 
 默认轻量路径目前验证到 Xbox Network 关联页。成功进入主菜单的是上文中的独立测试容器，登录由账号持有人在头显内完成。未验证关闭桌面 CEF 后能否沿用既有 Xbox 会话。
 

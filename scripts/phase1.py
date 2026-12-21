@@ -17,6 +17,12 @@ else:
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = "com.winlator.cmod"
+WINDOW = APP + "/.XServerDisplayActivity"
+IMMERSIVE = APP + "/com.winlator.xr.runtime.Pico"
+# MainActivity can remain alive after the dashboard is opened. Check for a
+# display task instead of treating the whole package as a running game.
+ACTIVE_DISPLAY = (f"pidof {APP}:vr_process || dumpsys activity activities | "
+                  f"grep -F 'mActivityComponent={WINDOW}' || true")
 APPID = "2537590"
 EXE = "FlightSimulator2024.exe"
 PROTON = "Proton-11.0-2-arm64ec-7"
@@ -44,7 +50,7 @@ def settings(path):
     return result
 
 
-def shortcut(container_id, probe, diagnostics=False, *, host=None, extra_env=None):
+def shortcut(container_id, probe, diagnostics=False, *, host=None, extra_env=None, immersive=False):
     env = settings(CONFIG / "container-env.env")
     budget = settings(DXGI)
     require(budget.get("dxgi.maxDeviceMemory") == "4096" and budget.get("dxgi.maxSharedMemory") == "5120",
@@ -69,6 +75,7 @@ def shortcut(container_id, probe, diagnostics=False, *, host=None, extra_env=Non
         "[Desktop Entry]", "Type=Application", f"Name={Path(exe).stem}",
         f"Exec=wine {escaped}", f"StartupWMClass={exe}", "", "[Extra Data]",
         f"container_id={container_id}", "screenSize=1280x720", "mapMergeShim=1",
+        f"stratosWindow={int(not immersive)}",
         "use_pt=0", "use_xr_fps=1", f"stratosDiagnostics={int(probe or diagnostics)}",
         "envVars=" + " ".join(f"{k}={v}" for k, v in env.items()), "",
     ]).encode()
@@ -197,7 +204,7 @@ class Pico:
         name = "StratosProbe" if probe else "StratosMSFS2024"
         entry = f"{self.desktop}/{name}.desktop"
         appconfig = self.home + "/.fex-emu/AppConfig"
-        if self.shell(f"pidof {APP}:vr_process || true"):
+        if self.shell(ACTIVE_DISPLAY):
             raise ValueError("A WinlatorXR session is already open. Close it before launching.")
         self.private(f"mkdir -p {self.base}/vkd3d-cache {self.desktop} {appconfig}")
         if probe:
@@ -216,7 +223,7 @@ class Pico:
             profile = select_v41(self, profile, turnip_v41)
         self.put(entry, profile)
         appdir = self.private("pwd")
-        print(self.shell(shlex.join(["am", "start", "-W", "-n", APP + "/com.winlator.xr.runtime.Pico",
+        print(self.shell(shlex.join(["am", "start", "-W", "-n", WINDOW,
                                      "--ei", "container_id", str(self.id), "--es", "shortcut_path",
                                      f"{appdir}/{entry}", "--es", "shortcut_name", name])), flush=True)
         if probe or diagnostics:
