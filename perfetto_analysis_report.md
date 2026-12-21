@@ -1074,3 +1074,78 @@ python3 -B scripts/window_1080.py launch --steam-tray --l1-layout --pace --wsi -
 以第四组完成到超时附近为范围，BOOTTIME 33408.11 至 33614.69 秒，系统最低可用约 254.9 MiB，最高 GfxTotal 约 3918.6 MiB，换入 2026209 页，换出 3319995 页。故障出现时存在严重换页和焦点变化，不能以时间顺序单独确定根因。06:41:28 发出正常关闭请求，未响应。06:42:00 核查仍无响应、进程身份、窗口无对话框、相同帧序和设备丢失后发 SIGTERM。
 
 06:42:39 再次验证仍无响应且帧序未变，仅结束游戏进程。06:42:43 Steam 记录退出码 1，06:42:47 上传成功。客户端正常退出，保留日志，关闭空闲容器。下一轮切回 lifetime。
+
+### hw25 显式显存分配与同轮时钟
+
+切回 FEX lifetime。06:43:42 构建私有启动项，游戏进程 17987、创建 tick 3385804、Wine PID 1340。诊断仅启用每设备分配计数、原有呈现及 WSI 计时和 [托盘时钟](docs/WINDOW_BUDGET.md#用独立托盘程序采集配对时钟)。游戏进程中的 VKD3D_CONFIG 仍为 no_upload_hvv。06:46:20 认证 22/22，06:46:28 从系统 Dock 或桌面恢复前台，06:46:34 已从 c2.qti.avc.decoder 核实至少 715 帧输出，06:46:41 报告 3 张交换链图像。06:49:47 Adreno 转色至少 8040 帧 4K NV12 至 BGRA。
+
+托盘未写第一条应答前，空应答文件由同会话唯一的 wineserver 持有，客户端已持有请求文件。补充两端文件在同一服务中的检查，只在两者均为空时适用。首次配对读到的 BOOTTIME 范围为 33939.770–33940.360 秒，QPC 33940.2417227 秒。早期和挂载中两次导出均通过各自的局部对齐检查。样本 53、148 的 QPC 分别为 33977.7508775、34074.1024081 秒，累计分配峰值均为 261444608 字节，尚未开始节流等待。
+
+06:47:46 至 06:47:55 用 linux.perf 以 99 Hz 采集 8 秒。已核对 FEX DLL 的 SHA-256 为 14e3312c088d987b50e6686fb50ffa4335ee827ec7be39c1c4602175cbca22c5。smaps 在对应长度范围仅有一段 2204 KiB 可执行映射。541 个主线程有效叶帧有 250 个按该映射归到 FEX。最近符号中 ConstrainedRAPass::Run 29、LookupCache::AddBlockMapping 19、Decoder::NormalOp 18、Arm64JITCore::CompileCode 15。该方法只按叶地址和本地符号表定位，不能作全局耗时占比。hw17 原有活动地图轨迹的 counter_track 中 GPU 相关轨只有 GPU Memory，未记录时钟频率。
+
+```sh
+python3 -B scripts/window_fex.py install-lifetime
+python3 -B scripts/window_1080.py install --fex-lifetime --alloc-stats --pace --wsi
+python3 -B scripts/window_1080.py launch --steam-tray --tray-clock --fex-lifetime --alloc-stats \
+    --pace --wsi --gpu-color --conversion-meta
+python3 -B scripts/window_alloc_clock.py build/full/hw25.json build/full/hw25-pairs.log \
+    capture window-alloc-1340-1-33922741.csv --samples 22 --interval 30
+out=build/full/hw25-snapshot-mount
+python3 -B scripts/window_alloc_clock.py build/full/hw25.json build/full/hw25-pairs.log \
+    export build/full/hw25-pressure.log "$out"
+python3 -B scripts/window_alloc_report.py "$out"/window-alloc-*.csv "$out/pressure.log" \
+    build/full/hw25.json --clock-anchors "$out/anchors.json" --max-offset-width 0.8
+python3 build/xr/record_android_trace -u -n -c build/window/hw25-middle.pbtxt -o build/window/hw25-middle.pftrace
+python3 -B scripts/fex_samples.py build/fibers/lifetime-current/fexbuild/Bin/libarm64ecfex.dll \
+    17987 0x6ffc411000 build/window/hw25-middle.pftrace
+trace_processor query --format csv build/window/hw17-map-active.pftrace \
+    "SELECT name, count(*) FROM counter_track WHERE lower(name) LIKE '%gpu%' OR lower(name) LIKE '%freq%' GROUP BY name"
+```
+
+第三组用时 9.8503 秒，第四组 248.8541 秒。首见完成时的进程年龄分别约 112 和 360 秒。主线程实际执行增加 143.687 秒，就绪等待增加 59.848 秒。06:51:01 加载 SimObjects 36%，06:51:57 加载世界数据 55%。06:53:59 确认 Start，06:54:16 点击，紧随点击的截图仍显示 Start。06:54:29 确认菜单与地球，窗口响应 158 毫秒。启动 569.640–582.110 秒，含操作等待。host2 仍无完整主菜单证据。
+
+在 hw25-snapshot-late，样本 392 到 393 间隔 54.1556234 秒，跨过了 142 次分配。分配文件只在成功呈现或销毁时更新。不能把等待次数平摊到空档或将第 393 条记录的采样时刻当成首次耗尽。样本 393 已报告额度耗尽，累计 100 次等待，请求 13576 毫秒。到样本 404，直接成功申请的累计字节从样本 393 的 2248992896 增加到 2770791040，三种类型合计存量峰值 2370288256 字节。最后一次等待完成的 QPC 单独有记录。按有效配对读数，发生在 BOOTTIME 34371.441–34372.151 秒。样本 393 的 QPC 为 34375.573 秒。压力数据如下。页数为系统值，无法推断每次申请的物理成本。
+
+| BOOTTIME 区间（秒） | 换入页 | 换出页 | 最低可用 MiB | 最高 GfxTotal MiB |
+| --- | ---: | ---: | ---: | ---: |
+| 34218.54–34439.42 | 470782 | 1189439 | 466.3 | 3957.9 |
+| 34373.13–34439.42 | 287586 | 547825 | 466.3 | 3957.9 |
+| 34376.18–34439.42 | 263295 | 503105 | 466.3 | 3957.9 |
+
+```sh
+python3 -B scripts/boot_compare.py build/full/host2.json build/full/hw25-complete.json
+out=build/full/hw25-snapshot-late
+python3 -B scripts/window_alloc_report.py "$out"/window-alloc-*.csv "$out/pressure.log" \
+    build/full/hw25.json --clock-anchors "$out/anchors.json" --max-offset-width 0.8
+awk 'NR>1 && $1>=34373.13 && $1<=34439.42 {if(!m){m=$2; a=$11; b=$12}
+    if($2<m)m=$2; if($6>g)g=$6; i=$11; o=$12}
+    END{print i-a, o-b, m/1024, g/1024}' build/full/hw25-pressure.log
+```
+
+22 次配对时钟请求均得到响应。地图结束后 780 条分配样本已导出，显式存量为 1616357248 字节，峰值仍为 2370288256 字节。导入类的 33316864 字节已释放。分配和压力的相对时间仅在合格锚点之间有效。
+
+两场景均达到预定采样时长，画质摘要与 hw23 相同，无序号缺口，均没有小于等于 1/36 秒的帧间隔。独立窗口探针完整运行 410 秒并正常退出。两次 120 秒均每秒有前台、有焦点且未最小化记录。第一次稳定 100 毫秒节奏分别位于起点约 26、29 秒后。前段逐帧平均分别为 16.871 / 18.298 FPS，最慢四分之一分别为 15.322 / 16.830 FPS。前段比 hw23 快，但两次静置后的应用请求都接近每秒 10 次。分配样本和队列同步等待不能证明这种节奏属于哪个内部选项。
+
+| 场景 | 总间隔数 | 平均 FPS | 最慢四分之一数量 / 秒 | 最慢四分之一 FPS | 1% low FPS | 最长毫秒 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 主菜单 | 1380 | 11.488 | 345 / 34.592301 | 9.973 | 9.890 | 101.772 |
+| 赛斯纳 172 实时全球地图 | 1442 | 12.009 | 361 / 36.2092956 | 9.970 | 9.885 | 102.003 |
+
+按最后输入 60 秒阈值切分 WSI 的完整采样桶。菜单应用请求率 17.013→10.000，Present 平均耗时 33.110→0.699 毫秒，队列提前获取图像 32.529→0.027 毫秒。地图应用请求率 18.286→10.002，Present 29.399→0.816 毫秒，提前获取 28.775→0.032 毫秒。
+
+```sh
+menu=build/benchmarks/main-menu-34462042917200
+map=build/benchmarks/free-flight-map-34638780976600
+baseline=$(cat build/benchmarks/graphics-baseline.txt)
+python3 -B scripts/window_fps.py suite --main-menu "$menu"/{*.csv,scene.json} \
+    --free-flight-map "$map"/{*.csv,scene.json} --expected-graphics-sha256 "$baseline"
+for scene in "$menu" "$map"; do
+    python3 -B scripts/window_idle.py "$scene"/window*.csv build/full/hw25-idle.csv \
+        --scene-json "$scene/scene.json" --expected-graphics-sha256 "$baseline" \
+        --wine-pid 1340 --idle-exit-code 0
+done
+python3 -B scripts/window_wsi_segments.py build/full/hw25-wsi.csv --idle build/full/hw25-idle.csv \
+    --age-ms 60000 --scene-json "$menu/scene.json" --scene-json "$map/scene.json"
+```
+
+07:00:48 从地图返回主菜单，07:01:33 请求正常退出，07:01:55 退出码 0，07:01:59 Steam 云同步成功。退出后导出共 869 行，未观察到最终销毁标记。末次记录只能解释为运行期间的快照。
