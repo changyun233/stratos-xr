@@ -73,6 +73,20 @@ python3 -B scripts/boot_compare.py build/benchmarks/host-1.json build/benchmarks
 
 只有头显总用时上界不超过主机总用时下界的两倍才通过。两个区间跨过阈值或缺少就绪证据时，结果为 `unverified`。扣除人工等待的比值只用于诊断。详见[设备记录](../perfetto_analysis_report.md#原生-1080p-普通窗口)和[解码开销对照](WINDOW_MEDIA.md)。
 
+## FEX 元数据池的回收对照
+
+在同一份 `view` 文件缓存、相同 TSO 和画质下比较[块链接页释放补丁](../patches/fex/block-links-lifetime.patch)。只在空闲的独立调试容器操作。基线使用相同参数，省去两处 `--fex-lifetime`。保留前一轮图形日志和测量结果。
+
+```sh
+bash tests/test-fex-lifetime.sh
+bash scripts/build-window-fex.sh lifetime
+python3 -B scripts/window_fex.py install-lifetime
+python3 -B scripts/window_1080.py install --pace --wsi --fex-lifetime
+python3 -B scripts/window_1080.py launch --pace --wsi --fex-lifetime --gpu-color --memory-trace --conversion-meta
+```
+
+独立输出使用 `build/fibers/lifetime-current`，不切换 view-current。切换前会校验原库备份、view 和候选的 SHA-256。重建产生的不同散列必须先复核源码、工具链和 PE 标记，不能跳过校验。启动前后记录实际库散列，主动终止、设备内存回收和图形超时均保留为失败样本。计时和画质口径不变。游戏退出、云同步结束并正常关闭 Steam 和 Wine 后，用 `python3 -B scripts/window_fex.py restore-view` 回到基线。原有的 `restore` 用于回到最早保存的原库。
+
 ## FEX 调度候选
 
 `scripts/build-window-fex.sh view-tuned` 从同一份只读缓存映射补丁构建独立 DLL。与 `view` 一样用 Release、通用 ISA 和默认的非 LTO 链接。仅在编译模拟器 C/C++ 时加 `-mtune=oryon-1`，不指定新的指令集。用 LLVM-MinGW 23.1.2 编译后两个文件均包含 Wine 标记，25 个导出名和序号相同。测试过的 ARM64EC ThinLTO 构建在链接时缺少带前缀的 EC 符号，未部署。
@@ -80,6 +94,13 @@ python3 -B scripts/boot_compare.py build/benchmarks/host-1.json build/benchmarks
 仅在已退出游戏、Steam 和 Wine 的独立调试容器中，先用 `scripts/window_fex.py restore` 恢复有校验记录的原始 DLL，再用 `scripts/window_fex.py install-tuned` 选择候选。单独运行[整数栅格化探针](../tools/probes/geometry-probe.md)，然后退出探针会话，执行 `restore` 和 `install-view` 回到正式测量版。调试容器的游戏启动器仍要求完全匹配已验证的 view 文件。微基准不能代替真实游戏帧率和启动记录。
 
 ## 诊断交换链等待
+
+在成功呈现和无输入状态观测均有效时，用下列命令在同一轮实测中比较最后一次输入后第 60 秒前后的表现。三个 CSV 及场景资料必须来自同个进程和交换链。先用 `window_idle.py` 核对传入探针的 Wine PID、退出状态、时间范围和桌面状态。每个角色只计完全落在同一时段内且已写完的计时桶。跨界桶、焦点中断和年龄阈值两侧观测之间的空白都不插值。应用、队列和等待线程可能并行。此分析只用于定位耗时，验收仍使用完整 120 秒成功呈现间隔。
+
+```sh
+python3 -B scripts/window_wsi_segments.py "$wsi" --idle "$idle" --age-ms 60000 \
+    --scene-json "$menu/scene.json" --scene-json "$map/scene.json"
+```
 
 当 Perfetto 显示主线程由 vkd3d_queue 唤醒，且该线程又由 WSI 唤醒时，使用单独的[计时补丁](../patches/vkd3d-proton/window-wsi.patch)。先按前文构建常规测量版，再执行以下操作。各次安装前都需确保私有 Wine 会话已正常退出。
 
