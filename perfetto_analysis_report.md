@@ -1200,3 +1200,37 @@ python3 -B scripts/window_pace_compare.py \
 ### hw29 与 hw30 优先使用系统内存的 Turnip 候选
 
 07:17:19 恢复普通 paced WSI、无时钟托盘，另加 TU_AUTOTUNE_ALGO=prefer_sysmem。07:17:52 Steam 云同步成功，未创建游戏进程。07:19:20 通过官方客户端重试一次，仍未创建。07:19:57 正常请求关闭，托盘记录退出码 0。07:20:33 关闭空闲的 Wine 服务。07:20:35 重试，游戏进程 28743，创建 tick 3606725，进程中确认 prefer_sysmem、映射合并和硬解标志。
+
+07:23:00 截图为认证 20/22。07:23:06 硬解验证通过，组件 c2.qti.avc.decoder，至少 315 帧。07:23:16 截图为包注册 2%。07:26:21 激活 14%。07:26:27 Adreno 4K NV12 → BGRA 至少 7560 帧，07:27:32 复核硬解输出至少 10067 帧。第三与第四组分别 8.5574 秒、249.4909 秒，首个完成观测位于进程年龄约 106 / 354 秒。主线程运行和就绪等待分别增加 156.351、52.727 秒。挂载期间 07:25:41 采到的单次游戏 PSS / SwapPss 为 3310034 / 1025556 KiB。6 个 Steam 网页辅助进程合计 422968 / 1971380 KiB。
+
+07:27:48 加载 SimObjects 38%，07:28:46 世界数据 64%。BOOTTIME 36422.10–36598.97 秒，最低可用 266.84 MiB，GfxTotal 最高 3929.91 MiB，系统换入 / 换出 869307 / 1882195 页。07:30:25 观察到 foreground，按现有同活动和桌面焦点检查恢复一次 top-app，07:30:30 已再次退至 foreground。07:30:32 系统以 LOW_MEMORY 结束容器。lowmemorykiller 报告低交换空间（816780 < 838860 kB）及 thrashing 59%。这条记录与 /proc/meminfo 的全系统 SwapFree 口径有别，不能直接用其剩余量判定有充足余量。无完整启动或两场景成绩。
+
+```sh
+python3 -B scripts/window_1080.py install --fex-lifetime --pace --wsi
+python3 -B scripts/window_1080.py launch --steam-tray --turnip-prefer-sysmem --fex-lifetime --pace --wsi --gpu-color --conversion-meta
+adb shell -T run-as com.winlator.cmod sh -s 28743 < tools/android/window-translation-memory.sh
+awk 'NR>1 && $1>=36421.25 && $1<=36598.97 {if(!m){m=$2; a=$11; b=$12}
+    if($2<m)m=$2; if($6>g)g=$6; i=$11; o=$12}
+    END{print i-a, o-b, m/1024, g/1024}' build/full/hw30-pressure.log
+```
+
+### hw31 与 hw32 图形主队列计时
+
+撤回 Turnip 算法覆盖。[诊断方法和开销](docs/WINDOW_GPU_QUEUE.md)。07:32:43 左右 hw31 进程 12821，启动 tick 3673295，07:33:39 退出码 −1073741819。图形日志与 hw30 备份逐字节一致，未创建队列 CSV。07:33:40 同步结束。07:34:05 在同一客户端按原应用号和 -FastLaunch 请求重试，硬解工厂目录不变，诊断文件按进程独立创建。
+
+```sh
+python3 -B scripts/window_1080.py install --fex-lifetime --gpu-queue --pace --wsi
+python3 -B scripts/window_1080.py launch --steam-tray --fex-lifetime --gpu-queue --pace --wsi --gpu-color --conversion-meta
+python3 -B scripts/window_gpu_queue.py build/full/hw32-gpu-queue.csv
+```
+
+hw32 进程 13740，启动 tick 3681970，Wine PID 1480，第一条链 tick 36875761。07:35:23 早期队列数据共 286 个完整帧，1144 个提交批次无跳过、缺失。每帧最长单批跨度的中位数 0.484 毫秒，P75 0.499 毫秒，最大值 110.23 毫秒。仅为启动早期诊断。07:35:42 截图为认证 22/22。07:35:46 注册表和插件审计通过，高通 c2.qti.avc.decoder 记录至少 581 帧。实机 1920×1080 和三张交换链图像。
+
+07:37:25–31 分组采样成功。之前两次 Android awk 语法差异和零长度条目的拒绝均未留下有效样本。设备 smaps 中有起止相同、Size=0 的文件映射，已按[分组规则](docs/WINDOW_VMA_GROUPS.md)处理。按匿名私有读写页合计，游戏 PSS 2295876、SwapPss 1102004 KiB，六个辅助进程为 166408、1089104 KiB。六个辅助进程中匿名私有只读与只读可执行的 SwapPss 分别为 297188 和 248624 KiB。分组无法区分具体分配器，不能把整组都归为可回收内存。
+
+```sh
+sh tests/test-window-vma-groups.sh
+adb shell -T run-as com.winlator.cmod sh -s 13740 3681970 <tools/android/window-vma-groups.sh >build/full/hw32-mount-groups.tsv
+awk '$3!="total" && $1!="role" {k=$1" "$3" "$4; a[k]+=$11; b[k]+=$12}
+    END {for(k in a) if(a[k]+b[k]>48000) print k,a[k],b[k]}' build/full/hw32-mount-groups.tsv
+```
