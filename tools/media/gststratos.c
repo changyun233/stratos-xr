@@ -5,6 +5,9 @@
 
 GST_DEBUG_CATEGORY_STATIC(stratos_category);
 #define GST_CAT_DEFAULT stratos_category
+#ifdef STRATOS_REVIEW_CONVERSION
+#include "gst-conversion-trace.h"
+#endif
 #define PACKAGE "stratos-xr"
 #define MAX_HEADERS (1024u * 1024u)
 #define WAIT_US 10000
@@ -221,6 +224,9 @@ static GstFlowReturn publish(GstStratos *s, const StratosFrame *out)
                     out->format == STRATOS_I420 ? "I420" : "NV12", out->color_standard,
                     out->color_range, out->color_transfer, s->finished - s->reported,
                     now - s->report_time, s->finished);
+#ifdef STRATOS_REVIEW_CONVERSION
+                sample_conversion(dec);
+#endif
                 s->report_time = now;
                 s->reported = s->finished;
             }

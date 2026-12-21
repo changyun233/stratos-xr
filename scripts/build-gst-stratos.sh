@@ -2,6 +2,16 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out=${GST_STRATOS_BUILD:-$PWD/build/gst-stratos}
+trace=0
+if (( $# )); then
+    if [[ $# != 1 || $1 != --conversion-trace ]]; then
+        echo "Usage: $0 [--conversion-trace]" >&2
+        exit 2
+    fi
+    trace=1
+    # Never inherit a production output directory for a diagnostic build.
+    out=$PWD/build/gst-stratos-review
+fi
 image=${WINLATOR_IMAGEFS:-$PWD/build/wxr/app/src/main/assets/imagefs.tzst}
 ndk=${ANDROID_NDK_HOME:-$PWD/build/android-sdk/ndk/27.0.12077973}
 cc="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang"
@@ -10,11 +20,16 @@ libs=(libgstvideo-1.0.so.0.2601.0 libgstreamer-1.0.so.0.2601.0 libgobject-2.0.so
 # These are the only plugin modules visible to the private H.264 MF test profile.
 plugins=(coreelements app typefindfunctions videoparsersbad videoconvertscale playback isomp4 debug deinterlace videofilter)
 audio_plugins=(libav asf audioconvert audioresample audioparsers)
+args=()
+if (( trace )); then
+    args+=(-DSTRATOS_REVIEW_CONVERSION)
+    libs+=(libgstbase-1.0.so.0.2601.0)
+    audio_plugins=()
+fi
 members=()
 for name in "${libs[@]}"; do members+=("usr/lib/$name"); done
 for name in "${plugins[@]}" "${audio_plugins[@]}"; do members+=("usr/lib/gstreamer-1.0/libgst$name.so"); done
 tar -xf "$image" -C "$out/sysroot" "${members[@]}"
-args=()
 if [[ -n ${GST_ANDROID_SDK_ROOT:-} ]]; then
     args+=(-I"$GST_ANDROID_SDK_ROOT/include/gstreamer-1.0" -I"$GST_ANDROID_SDK_ROOT/include/glib-2.0"
            -I"$GST_ANDROID_SDK_ROOT/lib/glib-2.0/include")
@@ -41,6 +56,10 @@ for name in "${libs[@]}"; do link+=("$out/sysroot/usr/lib/$name"); done
 for name in "${plugins[@]}"; do cp "$out/sysroot/usr/lib/gstreamer-1.0/libgst$name.so" "$out/profile/"; done
 cp "$out/libgststratos.so" "$out/profile/"
 chmod u+r "$out/profile/"*.so
+if (( trace )); then
+    sha256sum "$out/profile/libgststratos.so"
+    exit 0
+fi
 "$cc" -std=c11 -O2 -Wall -Wextra -Werror -Wl,-z,defs,-z,relro,-z,now,-z,max-page-size=16384 \
     "${args[@]}" tools/media/gst-stratos-ranks.c "${link[@]}" -o "$out/gst-stratos-ranks"
 mkdir -p "$out/audio-profile"

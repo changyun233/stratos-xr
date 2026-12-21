@@ -16,6 +16,20 @@ scripts/build-gst-stratos-test.sh --parser
 
 主机测试使用真实 GStreamer 基类、动态插件注册器及模拟硬件输出。用三帧乱序提交验证 nanosecond PTS、参考元数据、奇数裁剪尺寸、填充步长、颜色范围、EOS 及硬件创建失败。可选的 `--parser` 使用已经生成的公开 720p H.264 夹具，实际 `h264parse` 向模拟硬件插件交付 72 帧。它还用合成正弦音生成 WMAv2，验证附加音频配置能通过 `decodebin` 输出非空 PCM。主机测试不执行软件视频解码，也不能验证设备硬件像素输出。设备回报的非零原点裁剪超出已暴露像素平面时，当前核心会显式拒绝该帧。模拟硬件的 720p 解析测试仅验证压缩数据流协商。
 
+## 可选的下游转换诊断
+
+~~~sh
+scripts/build-gst-stratos.sh --conversion-trace
+tests/test-gst-conversion.sh
+tests/test-gst-conversion.sh --leaks
+~~~
+
+诊断构建固定写入 `build/gst-stratos-review/profile/libgststratos.so`，忽略 `GST_STRATOS_BUILD`，仅生成严格视频配置。普通构建不编译探针。诊断版仍要求高通硬解，沿用 `GST_DEBUG=stratoscodec:4`。独立验证时应核对新插件的实际 SHA-256，并保留原有音频专用模块、注册表隔离和硬解准入检查。主机测试仅用模拟输出队列，`--leaks` 只在主机检查退出时遗留的 GStreamer 对象。两轮各 7005 帧的测试还检查了 EOS、积压帧刷新与停止时的解码器释放。
+
+每次现有 `hardware-output` 统计后，探针沿当前解码器的同步连接查找前两处 `videoconvert`。各自下一次推送原始帧时记录一条 `raw-conversion`，包含链中次序、两端固定格式、尺寸、颜色和基类透传状态。未知枚举记为 `other`，缺失颜色记为 `absent`，Wine 设置的 `0:0:0:0` 记为 `unset`。新增消息不写对象名称、原始 caps、来源或帧内容。
+
+`passthrough=0` 且格式变化表示该次推送实际经过格式转换。`passthrough=1` 只说明该点透传。`stage=unobserved` 表示在限定路径内没有找到转换器。探针不跨队列、分支或独立的后续 MFT，也不会在无后续推送时报告。不能据此断定其他处理阶段的 CPU 占用或关联并发视频。
+
 ## 独立进程
 
 把 `profile/` 的模块和 `gst-stratos-run.sh` 放入独立实验目录。提供可写私有临时目录，保留该 Wine 进程原来的库搜索路径。对自行管理 Binder 的 Android 应用进程，应沿用其 Binder 生命周期。独立 Wine 命令行进程可显式设置 `STRATOS_CODEC_BINDER=1`。下面的参数为占位路径。
@@ -57,3 +71,5 @@ scripts/build-mf-source.sh
 可将 `build/hwcodec-test` 的测试 ELF、`1080p.fixture`、`1080p.h264` 放入头显 shell 私有测试目录，执行 `./stratos-hwcodec-test 1080p.fixture 1080p.h264`。逐帧校验、跳转测试和吞吐量分开。720p 特殊样片测试非零原点裁切，设备报告的原始裁切超出输出内存边界时核心会拒绝。仅在已经启动的空闲测试 Wine 中执行 `scripts/test-mf-source.sh`，使用独立合成 MP4，检查 NV12、60 个样本、时间间隔、硬件输出、硬件 EOS 和关闭。完整游戏运行时不要同时运行此探针。
 
 游戏启动后核对 `scripts/window_codec_evidence.py` 的 `collect_codec_evidence` 结果。游戏原生进程的硬件视频输出尺寸由视频源决定。窗口分辨率和游戏渲染精度由图形配置与逐帧记录另行核对。调试文本只保留在应用私有目录，仓库记录摘要。
+
+要在游戏里定位后续颜色转换，先使用 `scripts/build-gst-stratos.sh --conversion-trace` 单独构建诊断插件。在 `scripts/window_1080.py launch` 和对应的 `scripts/window_capture.py` 命令上都加 `--conversion-trace`，使预检、实际加载、测量前后均匹配同一诊断插件。常规运行省略此项。核对 GStreamer 日志中的 raw-conversion 行时，透传结论只适用于已观测的两个节点，后续独立转换器仍可能消耗 CPU。查阅[合成 4K 输出格式对照](mf4k/README.md)可分别测量交付 NV12 和 I420 所需的时间。

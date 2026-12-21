@@ -229,7 +229,7 @@ def probe():
     raise ValueError("Media probe timed out")
 
 
-def launch(*, wsi=False, control=False, sync_normal=False):
+def launch(*, wsi=False, control=False, sync_normal=False, conversion_trace=False):
     if __package__:
         from .window_hwvideo import prepare
     else:
@@ -255,7 +255,7 @@ grep -oE '"graphicsDriverConfig" *: *"[^"]*"' {HOME}/.container""").strip()
         if not match:
             raise ValueError("Missing or ambiguous container graphics configuration")
         instance = normal_sync(instance, match[1])
-    entry, name = prepare(instance)
+    entry, name = prepare(instance, conversion_trace=conversion_trace)
     directory = private(f"""
 test -d {SAVE} && test ! -L {SAVE} || exit 1
 for mark in finish ready; do
@@ -305,14 +305,17 @@ if __name__ == "__main__":
     timing.add_argument("--control", action="store_true", help="use the same WSI build without queue timing")
     parser.add_argument("--sync-normal", action="store_true",
                         help="launch once with the Winlator Normal frame sync policy")
+    parser.add_argument("--conversion-trace", action="store_true",
+                        help="use the hardware plugin with raw pixel format diagnostics")
     args = parser.parse_args()
-    if args.sync_normal and args.action != "launch":
-        parser.error("--sync-normal only applies to launch")
+    if (args.sync_normal or args.conversion_trace) and args.action != "launch":
+        parser.error("--sync-normal and --conversion-trace only apply to launch")
     if (args.wsi or args.control) and args.action not in ("install", "launch"):
         parser.error("WSI options only apply to install and launch")
     try:
         if args.action == "launch":
-            launch(wsi=args.wsi, control=args.control, sync_normal=args.sync_normal)
+            launch(wsi=args.wsi, control=args.control, sync_normal=args.sync_normal,
+                   conversion_trace=args.conversion_trace)
         elif args.action == "install":
             install(wsi=args.wsi, control=args.control)
         else:

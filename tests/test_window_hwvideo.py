@@ -1,6 +1,7 @@
 import unittest
+from unittest.mock import patch
 
-from scripts.window_hwvideo import render
+from scripts.window_hwvideo import hardware_plugin, render
 
 
 class HardwareVideoProfile(unittest.TestCase):
@@ -18,6 +19,13 @@ class HardwareVideoProfile(unittest.TestCase):
                          ("GST_PLUGIN_PATH", "plugins")):
             for suffix in ("", "_1_0"):
                 self.assertIn(f"{key}{suffix}={self.directory}/{end}".encode(), result.split())
+
+    def test_normal_and_trace_plugins_are_distinct(self):
+        for binary, trace in ((b"default", False), (b"raw-conversion stage=%s", True)):
+            with patch("pathlib.Path.read_bytes", return_value=binary):
+                self.assertEqual(hardware_plugin(trace), binary)
+                with self.assertRaises(ValueError):
+                    hardware_plugin(not trace)
 
     def test_reject_foreign_paths(self):
         for directory in ("/sdcard/hwavc.2GfVR1", self.directory.replace("-4", "-1"),

@@ -61,6 +61,16 @@ class WindowCaptureTest(unittest.TestCase):
     def assert_no_report(self):
         self.assertFalse((self.folder / "result.json").exists())
 
+    def test_conversion_review_checks_specific_plugin_at_both_boundaries(self):
+        self.read.side_effect = [self.first, self.cursor, self.end]
+        self.export.return_value = self.trace(self.end + SECOND)
+        with patch("scripts.window_hwvideo.hardware_plugin", return_value=b"diagnostic plugin") as plugin:
+            self.assertEqual(capture.capture(ANDROID_PID, NAME, self.scene, conversion_trace=True), 0)
+            plugin.assert_called_once_with(True)
+        self.assertEqual(len(self.codec.call_args_list), 2)
+        for checked in self.codec.call_args_list:
+            self.assertEqual(checked.kwargs["expected_plugin_sha256"], capture.sha(b"diagnostic plugin"))
+
     def test_capture_marks_forward_only_boundaries_and_binds_trace_hash(self):
         self.read.side_effect = [self.first, self.cursor, self.end - 1, self.end]
         self.export.return_value = self.trace(self.end + SECOND)

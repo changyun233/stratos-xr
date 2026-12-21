@@ -4,9 +4,11 @@
 
 struct StratosCodec { gint64 pts[8]; guint n; gboolean eos; };
 static gboolean reject;
-static guint opens;
+static guint opens, closes;
 #ifndef GST_STRATOS_FACTORY_TEST
 static GstCaps *clock_caps;
+#else
+static gboolean hold_output;
 #endif
 static guint8 y[3 * 8], uv[2 * 8];
 
@@ -24,7 +26,7 @@ StratosCodec *stratos_codec_create(int w,int h,const uint8_t *csd,size_t n,char 
 }
 const char *stratos_codec_error(const StratosCodec *c) { (void)c; return "mock"; }
 const char *stratos_codec_name(const StratosCodec *c) { (void)c; return "mock"; }
-void stratos_codec_destroy(StratosCodec *c) { g_free(c); }
+void stratos_codec_destroy(StratosCodec *c) { closes++; g_free(c); }
 int stratos_codec_push(StratosCodec *c,const uint8_t *au,size_t n,int64_t pts,int64_t wait)
 {
     (void)wait; g_assert_nonnull(au); g_assert_cmpuint(n, >=, 5);
@@ -39,7 +41,7 @@ int stratos_codec_pull(StratosCodec *c,StratosFrame *out,int64_t wait)
 #ifndef GST_STRATOS_FACTORY_TEST
     if (!c->eos) return STRATOS_AGAIN;
 #else
-    if (!c->eos && !c->n) return STRATOS_AGAIN;
+    if (!c->eos && (!c->n || hold_output)) return STRATOS_AGAIN;
 #endif
     if (!c->n) return STRATOS_EOS;
     guint first=0;
@@ -116,6 +118,7 @@ int main(int argc,char **argv)
     g_assert_cmpint(gst_harness_push(h,packet(headers,sizeof(headers),0)),==,GST_FLOW_OK);
     g_assert_cmpint(gst_harness_push(h,packet(picture,sizeof(picture),0)),==,GST_FLOW_ERROR);
     g_assert_cmpuint(opens,==,1);
+    g_assert_cmpuint(closes,==,opens);
     gst_harness_teardown(h);
     gst_caps_unref(clock_caps);
     return 0;
