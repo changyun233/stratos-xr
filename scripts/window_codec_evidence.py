@@ -9,8 +9,10 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 PROFILE = re.compile(r"/data/(?:user/0|data)/com[.]winlator[.]cmod/files/imagefs/home/xuser-4/hwavc\.[A-Za-z0-9]{6}")
+PROFILE_NAME = re.compile(r"hwavc\.[A-Za-z0-9]{6}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
-IDENTITY = re.compile(r"[0-9]+:[0-9]+")
+INODE = re.compile(r"[1-9][0-9]*")
+IDENTITY = re.compile(r"[0-9]+:[1-9][0-9]*")
 DECODER = "c2.qti.avc.decoder"
 RANKS = {"stratosh264dec:512", "avdec_wmav1:512", "avdec_wmav2:512", "avdec_wmapro:512"}
 PLUGINS = {
@@ -234,18 +236,70 @@ def collect_codec_evidence(pid, device, *, expected_plugin_sha256=None, expected
         return {"verified": False, "acceptance_issues": [str(error)]}
 
 
-def compare_codec_evidence(before, after):
+def _positive_int(value):
+    return type(value) is int and 0 < value <= (1 << 64) - 1
+
+
+def _matches(pattern, value):
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def _snapshot_issues(evidence, label):
+    if not isinstance(evidence, dict):
+        return [f"{label}: missing hardware video snapshot"]
+    if evidence.get("verified") is not True:
+        details = evidence.get("acceptance_issues")
+        if isinstance(details, list) and details and all(isinstance(item, str) and item for item in details):
+            return [f"{label}: {item}" for item in details]
+        return [f"{label}: unverified hardware video snapshot"]
+
+    checks = {
+        "acceptance_issues": evidence.get("acceptance_issues") == [],
+        "scope": evidence.get("scope") == "wine-gstreamer",
+        "pid": _positive_int(evidence.get("pid")),
+        "start_ticks": _positive_int(evidence.get("start_ticks")),
+        "profile": _matches(PROFILE_NAME, evidence.get("profile")),
+        "plugin_inode": _matches(INODE, evidence.get("plugin_inode")),
+        "strict_registry_audit": evidence.get("strict_registry_audit") is True,
+        "decoder": evidence.get("decoder") == DECODER,
+    }
+    for key in ("hardware_plugin_sha256", "audio_plugin_sha256", "audit_sha256", "registry_sha256", "log_head_sha256"):
+        checks[key] = _matches(DIGEST, evidence.get(key))
+    for key in ("registry_identity", "log_identity"):
+        checks[key] = _matches(IDENTITY, evidence.get(key))
+    for key in ("log_size", "hardware_output_records", "hardware_frames_reported"):
+        checks[key] = _positive_int(evidence.get(key))
+    invalid = [key for key, valid in checks.items() if not valid]
+    if invalid:
+        return [f"{label}: invalid hardware video fields: {', '.join(invalid)}"]
+    if evidence["log_size"] < 128:
+        return [f"{label}: hardware video log is too short to contain the recorded output"]
+    if evidence["hardware_frames_reported"] < evidence["hardware_output_records"]:
+        return [f"{label}: inconsistent hardware video frame and output record counts"]
+    return []
+
+
+def compare_codec_evidence(before, after, *, expected_pid=None):
     """Return any failures in the hardware evidence at the two sample boundaries."""
-    issues = []
-    for label, evidence in (("start", before), ("end", after)):
-        if not evidence.get("verified"):
-            issues.extend(f"{label}: {issue}" for issue in evidence.get("acceptance_issues", ["Unverified codec evidence"]))
+    issues = _snapshot_issues(before, "start") + _snapshot_issues(after, "end")
     if issues:
         return issues
+    if expected_pid is not None and (not _positive_int(expected_pid) or
+                                     before["pid"] != expected_pid or after["pid"] != expected_pid):
+        issues.append("Hardware video evidence does not match the measured Android PID")
     keys = ("pid", "start_ticks", "profile", "hardware_plugin_sha256", "audio_plugin_sha256", "audit_sha256",
             "plugin_inode", "registry_identity", "registry_sha256", "log_identity", "log_head_sha256")
-    if any(before.get(key) != after.get(key) for key in keys):
+    if any(before[key] != after[key] for key in keys):
         issues.append("Game process, codec profile, registry or log was replaced during measurement")
     if any(after[key] < before[key] for key in ("log_size", "hardware_output_records", "hardware_frames_reported")):
         issues.append("Hardware output evidence went backwards during measurement")
     return issues
+
+
+def hardware_video_issues(hardware_video, *, expected_pid):
+    """Verify the hardware video snapshots stored with an offline frame sample."""
+    if not isinstance(hardware_video, dict):
+        return ["metadata hardware_video start and end evidence is required"]
+    if not _positive_int(expected_pid):
+        return ["metadata hardware_video requires the measured Android PID"]
+    return compare_codec_evidence(hardware_video.get("start"), hardware_video.get("end"), expected_pid=expected_pid)

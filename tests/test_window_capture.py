@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from scripts import window_capture as capture
 from scripts import window_fps as fps
+from tests.test_window_codec_evidence import codec_snapshot
 
 
 SECOND = fps.NANOSECONDS
@@ -36,9 +37,10 @@ class WindowCaptureTest(unittest.TestCase):
         self.identify = mocks.enter_context(patch.object(capture, "identify", return_value=TOKEN))
         self.export = mocks.enter_context(patch.object(capture, "export_trace", return_value=self.trace(self.end)))
         self.graphics = mocks.enter_context(patch.object(capture, "config_digest", return_value="a" * 64))
-        self.codec = mocks.enter_context(patch.object(capture, "collect_codec_evidence",
-            return_value={"verified": True, "pid": ANDROID_PID, "start_ticks": 1122}))
-        self.compare = mocks.enter_context(patch.object(capture, "compare_codec_evidence", return_value=[]))
+        before = codec_snapshot(ANDROID_PID, ticks=1122)
+        after = codec_snapshot(ANDROID_PID, ticks=1122, frames=15, log_size=950)
+        self.codec = mocks.enter_context(patch.object(capture, "collect_codec_evidence", side_effect=[before, after]))
+        self.compare = mocks.enter_context(patch.object(capture, "compare_codec_evidence", wraps=capture.compare_codec_evidence))
         mocks.enter_context(patch.object(capture, "ROOT", self.root))
         mocks.enter_context(patch.object(capture.time, "monotonic", lambda: self.time))
         mocks.enter_context(patch.object(capture.time, "sleep", self.advance))
@@ -71,6 +73,7 @@ class WindowCaptureTest(unittest.TestCase):
         self.assertEqual(metadata["pid"], ANDROID_PID)
         self.assertTrue(metadata["hardware_video"]["start"]["verified"])
         self.assertTrue(metadata["hardware_video"]["end"]["verified"])
+        self.assertEqual(metadata["hardware_video"]["end"]["hardware_frames_reported"], 15)
         self.assertEqual(report["first_present_ns"], self.start)
         self.assertEqual(report["last_present_ns"], self.end)
         self.assertEqual(report["metrics"]["slowest_25_percent_fps"], 40)
@@ -79,10 +82,10 @@ class WindowCaptureTest(unittest.TestCase):
         self.export.assert_called_once_with(ANDROID_PID, NAME, TOKEN)
 
     def test_require_hardware_output_from_same_process(self):
-        self.codec.return_value = {"verified": False, "acceptance_issues": ["missing output"]}
+        self.codec.side_effect = [{"verified": False, "acceptance_issues": ["missing output"]},
+                                  codec_snapshot(ANDROID_PID, ticks=2222)]
         with self.assertRaisesRegex(ValueError, "missing output"):
             self.run_capture()
-        self.codec.return_value = {"verified": True, "start_ticks": 2222}
         with self.assertRaisesRegex(ValueError, "another process"):
             self.run_capture()
         self.read.assert_not_called()

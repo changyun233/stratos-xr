@@ -11,7 +11,8 @@ Metadata keys are schema_version (1), scene (main-menu, free-flight-map, or
 c172-runway), process (FlightSimulator2024.exe), source (vkd3d-present), api
 (d3d12), mode (windowed-2d), output_size and render_size ([1920, 1080]),
 render_size_source (UserCfg TAA fixed at 100% of native output), frame_generation
-(false), pid, graphics_sha256, timestamp_file_sha256, start_ns and end_ns.
+(false), pid, graphics_sha256, timestamp_file_sha256, start_ns, end_ns and
+hardware_video with verified start and end evidence for the same Android PID.
 For c172-runway, set aircraft to Cessna 172.
 
 Run a suite in one PICO boot so all native vkd3d timestamps share the Wine QPC
@@ -28,6 +29,11 @@ import json
 from pathlib import Path
 import re
 import sys
+
+if __package__:
+    from .window_codec_evidence import hardware_video_issues
+else:
+    from window_codec_evidence import hardware_video_issues
 
 
 NANOSECONDS = 1_000_000_000
@@ -188,6 +194,7 @@ def capture_issues(metadata, header, scene, surface_sizes, buffer_sizes):
         issues.append("metadata frame_generation must be false")
     if type(metadata.get("pid")) is not int or not 0 < metadata["pid"] <= MAX_U64:
         issues.append("metadata pid must be a positive Android process ID")
+    issues.extend(hardware_video_issues(metadata.get("hardware_video"), expected_pid=metadata.get("pid")))
     for field in ("graphics_sha256", "timestamp_file_sha256"):
         if not is_sha256(metadata.get(field)):
             issues.append(f"metadata {field} must be a lowercase SHA-256 digest")

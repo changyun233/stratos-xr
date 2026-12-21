@@ -8,6 +8,7 @@ import tempfile
 import unittest
 
 from scripts import window_fps as fps
+from tests.test_window_codec_evidence import codec_snapshot
 
 
 MS = 1_000_000
@@ -79,6 +80,7 @@ class WindowAcceptanceTest(unittest.TestCase):
 
     def metadata(self, name="metadata.json", *, trace=None, **settings):
         path = self.root / "present.csv" if trace is None else trace
+        pid = settings.get("pid", 1234)
         metadata = {
             "schema_version": 1,
             "scene": "main-menu",
@@ -91,6 +93,7 @@ class WindowAcceptanceTest(unittest.TestCase):
             "render_size_source": "UserCfg TAA fixed at 100% of native output",
             "frame_generation": False,
             "pid": 1234,
+            "hardware_video": {"start": codec_snapshot(pid), "end": codec_snapshot(pid, frames=15, log_size=950)},
             "graphics_sha256": GRAPHICS,
             "timestamp_file_sha256": sha256(path.read_bytes()).hexdigest(),
             "start_ns": 0,
@@ -164,6 +167,40 @@ class WindowAcceptanceTest(unittest.TestCase):
         changed = fps.analyze(path, good, expected_graphics_sha256="b" * 64)
         self.assertEqual(changed["verdict"], "unverified")
         self.assertIn("graphics SHA-256 does not match the expected baseline", changed["acceptance_issues"])
+
+    def test_hardware_video_omission_or_damage_keeps_only_diagnostic_metrics(self):
+        path = self.trace(range(0, fps.MIN_DURATION_NS + 1, 25 * MS))
+        metadata = self.metadata()
+        data = json.loads(metadata.read_text(encoding="utf-8"))
+        del data["hardware_video"]
+        metadata.write_text(json.dumps(data), encoding="utf-8")
+        report = fps.analyze(path, metadata)
+        self.assertEqual(report["verdict"], "unverified")
+        self.assertEqual(report["metrics"]["slowest_25_percent_fps"], 40)
+        self.assertRegex(report["acceptance_issues"][0], "hardware_video")
+
+        valid = codec_snapshot()
+        for evidence in (None, {"start": valid}, {"start": valid, "end": {"verified": True}},
+                         {"start": valid, "end": codec_snapshot(ticks=5601)},
+                         {"start": valid, "end": valid | {"hardware_frames_reported": 1}},
+                         {"start": codec_snapshot(1235), "end": codec_snapshot(1235)}):
+            with self.subTest(evidence=evidence):
+                report = fps.analyze(path, self.metadata(hardware_video=evidence))
+                self.assertEqual(report["verdict"], "unverified")
+                self.assertEqual(report["metrics"]["slowest_25_percent_fps"], 40)
+                self.assertTrue(report["acceptance_issues"])
+
+    def test_suite_requires_hardware_evidence_in_every_scene_even_when_fps_misses_target(self):
+        duration = fps.MIN_DURATION_NS
+        path = self.trace(range(0, 2 * duration + 1, 40 * MS))
+        menu = self.metadata()
+        map_scene = self.metadata("map.json", scene="free-flight-map", start_ns=duration, end_ns=2 * duration,
+                                  hardware_video=None)
+        report = fps.suite({"main-menu": (path, menu), "free-flight-map": (path, map_scene)})
+        self.assertEqual(report["verdict"], "unverified")
+        self.assertEqual(report["scenes"]["main-menu"]["verdict"], "fail")
+        self.assertEqual(report["scenes"]["free-flight-map"]["verdict"], "unverified")
+        self.assertAlmostEqual(report["scenes"]["free-flight-map"]["metrics"]["slowest_25_percent_fps"], 25)
 
     def test_suite_requires_both_primary_scenes_and_shared_graphics(self):
         duration = fps.MIN_DURATION_NS

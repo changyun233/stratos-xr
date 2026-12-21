@@ -14,8 +14,8 @@ OUTPUT = ("hardware-output component=c2.qti.avc.decoder size=1920x1080 format=NV
           "standard=1 range=2 transfer=3 frames=12 elapsed_us=1000000 total=13")
 
 
-def environment():
-    values = {"ticks": "5600", "STRATOS_CODEC_BINDER": "1", "GST_REGISTRY_FORK": "no", "GST_DEBUG": "stratoscodec:4",
+def environment(ticks=5600):
+    values = {"ticks": str(ticks), "STRATOS_CODEC_BINDER": "1", "GST_REGISTRY_FORK": "no", "GST_DEBUG": "stratoscodec:4",
               "GST_DEBUG_FILE": f"{PROFILE}/video-%p.log", "GST_DEBUG_NO_COLOR": "1", "GST_PLUGIN_FEATURE_RANK": RANK}
     for suffix in ("", "_1_0"):
         values["GST_PLUGIN_SYSTEM_PATH" + suffix] = PROFILE + "/empty"
@@ -24,16 +24,24 @@ def environment():
     return "".join(f"{key}={value}\n" for key, value in values.items()).encode()
 
 
-def runtime(*, output=OUTPUT, inode=16, unsafe=0, software=0, errors=0):
+def runtime(*, output=OUTPUT, inode=16, unsafe=0, software=0, errors=0, log_size=800):
     lines = [
         "plugin_inode=16", "registry_identity=1:32", f"registry_sha256={'d' * 64}",
-        "log_identity=1:33", "log_size=800", f"log_head_sha256={'e' * 64}",
+        "log_identity=1:33", f"log_size={log_size}", f"log_head_sha256={'e' * 64}",
         f"mapping={inode} {PROFILE.replace('/data/user/0/', '/data/data/')}/plugins/libgststratos.so",
         f"unsafe_maps={unsafe}", "strict_audit=1", f"software_logs={software}", f"codec_errors={errors}",
     ]
     if output is not None:
         lines.append("output=" + output)
     return ("\n".join(lines) + "\n").encode()
+
+
+def codec_snapshot(pid=PID, *, ticks=5600, frames=12, log_size=800):
+    """Run the real evidence collector against one synthetic process snapshot."""
+    env = environment(ticks)
+    output = OUTPUT.replace("frames=12", f"frames={frames}").replace("total=13", f"total={frames + 1}")
+    device = Mock(side_effect=[env, runtime(output=output, log_size=log_size), env])
+    return evidence.collect_codec_evidence(pid, device, **HASHES)
 
 
 class WindowCodecEvidenceTest(unittest.TestCase):
@@ -87,6 +95,19 @@ class WindowCodecEvidenceTest(unittest.TestCase):
         after["log_identity"] = "2:99"
         after["log_size"] -= 1
         self.assertEqual(len(evidence.compare_codec_evidence(before, after)), 2)
+
+    def test_rejects_malformed_snapshots_even_with_verified_flag(self):
+        before = codec_snapshot()
+        for damaged in ({"hardware_output_records": False}, {"hardware_frames_reported": 0},
+                        {"verified": 1}, {"acceptance_issues": ["discarded frame"]}, {"log_identity": 33},
+                        {"strict_registry_audit": None}, {"decoder": "another.decoder"}, {"log_size": 1},
+                        {"audio_plugin_sha256": "not a digest"}, {"start_ticks": 0}):
+            with self.subTest(damaged=damaged):
+                self.assertTrue(evidence.compare_codec_evidence(before, before | damaged))
+        incomplete = {key: value for key, value in before.items() if key != "registry_sha256"}
+        self.assertIn("registry_sha256", evidence.compare_codec_evidence(before, incomplete)[0])
+        self.assertTrue(evidence.compare_codec_evidence(before, {"verified": False, "acceptance_issues": []}))
+        self.assertTrue(evidence.compare_codec_evidence(before, None))
 
     def test_awk_exports_only_structured_logs_from_selected_pid(self):
         _, device = self.collect([environment(), runtime(), environment()])
