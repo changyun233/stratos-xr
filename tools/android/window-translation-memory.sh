@@ -155,7 +155,7 @@ classify_processes() {
             print pid, "game"
         else if (name ~ /(^|\/)stratosui\/steam[.]exe$/)
             print pid, "steam"
-        else if (name ~ /(^|\/)stratosui\/([^/]+\/)*steamwebhelper[.]exe$/ && name !~ /\/[.]([.])?\//)
+        else if (name ~ /(^|\/)stratosui\/([^\/]+\/)*steamwebhelper[.]exe$/ && name !~ /\/[.]([.])?\//)
             print pid, "steamwebhelper"
     }'
 }

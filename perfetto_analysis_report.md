@@ -782,3 +782,70 @@ python3 -B scripts/window_budget.py build/full/hw13-budget.log build/full/hw13-p
 04:30:48 画面为 49%，04:32:03 为 68%。04:33:03 观察到 PICO 桌面或 Dock 上前，核验调试进程和当前活动后恢复原窗口一次。04:33:08 已在 top-app，系统可用约 461 MiB，游戏匿名驻留 720 MiB、换出 5392 MiB。04:33:08.398 仍被 lowmemorykiller 终止，oom_score_adj 为 0，原因是交换余量 824772 kB 低于阈值 838860 kB，同时报告 33% 抖动。此处是 lowmemorykiller 的判定值，须与全机 meminfo 的 SwapFree 分开。图形堆峰值 2216 MiB，末值 2152 MiB，累计分配等待 12716 毫秒。未进入菜单。设备内原始图形日志另存并逐字节核对。
 
 04:33:36 在空闲容器用 `python3 -B scripts/window_color_test.py host-import` 运行独立能力探针，实际加载 Gen8 V37。Wrapper (Adreno 840) 未枚举 VK_EXT_external_memory_host，返回 3。没有导入任何外部内存，保留 hw12 的 GPU 暂存路径。
+
+### hw14 只切换到托盘入口
+
+沿用 hw13 的 lifetime、GPU 色彩、分配节流和 WSI 计时，启动时增加 `--steam-tray`。04:36:20 前后创建游戏进程。从 Steam 客户端创建到游戏进程出现的约 57 秒单独记录。04:37:51 的认证画面是 22/22，硬件解码器校验通过。第四组挂载记录耗时 241.7175 秒。第三组到第四组结束的两次采样相隔约 237 秒，主线程执行 147.793 秒、可运行等待 51.621 秒。04:42:11 游戏 PSS/SwapPss 2707.7/1875.7 MiB，Steam 进程组合计 437.0/2303.1 MiB。仍有 6 个 WebHelper，托盘启动没有带来可确认的内存改善。
+
+04:42:46 已加载 1229/1229 个 SimObjects。04:43:57 为 68% Loading world data，04:45:12 已观察到堆使用 2323 MiB，102 次等待累计 13267 毫秒。加载末段的焦点观察未执行恢复操作。04:45:33 已确认 Start，04:45:52 点击。点击后第一帧取样仍为 Start，04:46:05 可见主菜单和完整地球背景，窗口响应 23 毫秒。由最后确认仍在 Start 的截图请求下界与首次确认菜单后的时钟上界，进程创建至菜单就绪为 572.430–584.810 秒，含操作等待。主机没有完整菜单证据，启动倍数未核实。单次成功不能认定已解决内存不足。
+
+```sh
+python3 -B scripts/boot_compare.py build/full/host2.json build/full/hw14-complete.json
+menu=build/benchmarks/main-menu-26758476470400
+map=build/benchmarks/free-flight-map-26932008193500
+python3 -B scripts/window_fps.py suite --main-menu "$menu"/{*.csv,scene.json} \
+    --free-flight-map "$map"/{*.csv,scene.json} \
+    --expected-graphics-sha256 "$(cat build/benchmarks/graphics-baseline.txt)"
+python3 -B scripts/window_wsi_segments.py build/full/hw14-wsi.csv --idle build/full/hw14-idle.csv \
+    --age-ms 60000 --scene-json "$menu/scene.json" --scene-json "$map/scene.json"
+```
+
+同一 Wine PID 1392、交换链 1，VSync 开启。实际场景为主菜单和已选 Cessna 172 Skyhawk G1000 Cargo 的默认全球自由飞行地图，实时条件，无起降点。采集器对画质、尺寸、进程和硬解无异议。主菜单共 1272 个间隔，平均 10.591 FPS，最慢 318 个合计 31.8923622 秒，9.971 FPS。地图共 1306 个间隔，平均 10.880 FPS，最慢 327 个合计 32.7744972 秒，9.977 FPS。两段均未通过。
+
+被动窗口诊断的主机连接退出码为 143，未确认辅助程序正常结束。取回的 380 行记录分别夹住了两个场景全部 120 个一秒桶，每一次观察均为前台、有焦点、未最小化。两个场景各有一次最后输入年龄跨过 60 秒，分别在采样第 25、29 秒附近转入约 100 毫秒的稳定帧间隔。按完整 WSI 桶对照如下。呈现请求始终为 sync1/FIFO，各组 done_timeouts 为零。
+
+| 场景与输入年龄 | 应用请求/秒 | Present 平均毫秒 | 队列提前获取图像毫秒/请求 | 等待线程 blit 毫秒/请求 |
+| --- | ---: | ---: | ---: | ---: |
+| 菜单 <60s | 12.828 | 50.084 | 49.456 | 77.982 |
+| 菜单 ≥60s | 10.000 | 0.626 | 0.028 | 0.522 |
+| 地图 <60s | 13.709 | 45.403 | 44.784 | 72.927 |
+| 地图 ≥60s | 10.000 | 0.647 | 0.030 | 0.201 |
+
+各角色桶独立，列之间不能相加。超过 60 秒后的额外时长主要发生在应用调用 Present 之间。04:52:24 核验 [匿名页统计脚本](tools/android/window-translation-memory.sh)，已修正设备 awk 对正则表达式字符组中斜杠的转义要求。网页进程组 PSS/SwapPss 为 133094/2167348 KiB，在 16/32/64/128 MiB 减单页的尺寸桶内分别观察到 6/3/3/1 个匿名可执行映射，有匹配的 4 KiB 保护页的数量分别为 6/2/3/1。不能从形状确定分配者。
+
+### hw140 同进程只改垂直同步
+
+04:55:19 左右在游戏图形设置保存 VSync 0。退出后核对备份，276 行仅 VSync 一行不同，画质摘要不变。两次重建都记录三张 Vulkan 图像，DXGI BufferCount 仍为 2。关闭 VSync 后开始第二组测量，先测自由飞行全球地图，后测主菜单。两次均为同一 1920×1080 交换链、TAA 100%，没有操作或补帧。被动观察程序退出码为 0，两个场景各有 120 个完整一秒桶，全部前台、有焦点、未最小化。
+
+| 场景 | 间隔 | 平均 FPS | 最慢间隔数 | 最慢总秒数 | 最慢 25% FPS | 约 10 FPS 开始时间 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 主菜单 | 1339 | 11.150 | 335 | 33.5791005 | 9.976 | 采样第 30 秒 |
+| 赛斯纳 172 全球地图 | 1248 | 10.396 | 312 | 31.3470446 | 9.953 | 采样第 13 秒 |
+
+两段都未达标。全部应用桶为 sync0、即时呈现，没有完成超时。两次变化都伴随最后输入年龄跨越 60 秒。应用、队列及等待线程独立统计。
+
+| 场景与输入年龄 | 应用请求/秒 | Present 平均毫秒 | 队列提前获取图像毫秒/请求 | 等待线程 blit 毫秒/请求 |
+| --- | ---: | ---: | ---: | ---: |
+| 菜单 <60s | 14.635 | 42.093 | 41.398 | 68.330 |
+| 菜单 ≥60s | 10.000 | 0.626 | 0.028 | 0.348 |
+| 地图 <60s | 13.685 | 45.960 | 45.324 | 73.065 |
+| 地图 ≥60s | 10.000 | 0.862 | 0.035 | 0.409 |
+
+两项正式测试结束后，分别在主菜单静置、正常悬停自由飞行入口后采集一次 6 秒 Perfetto。以轨迹时钟快照对齐相同 Wine 进程的原生呈现，只比较完整的 GPU 工作区间。静置 4.636 秒内 46 个间隔，10.000 FPS，应用 UID 的 GPU 活跃占比 47.9%，系统 UID 22.0%，主线程运行占比 86.9%。悬停后 5.571 秒内 82 个间隔，14.743 FPS，应用 UID 69.2%，系统 UID 22.9%，主线程运行占比 26.2%。活动样本中主线程 82 次由 vkd3d_queue 唤醒，相关休眠共 3.346 秒，该队列 82 次由 WSI 事件线程唤醒，共等待 3.310 秒。等待有重叠。GPU 统计按 UID 聚合，含同 UID 的其他进程。活动轨迹的导入报告丢弃两条相互重叠的完整 slice，未从唤醒关联推断单个 GPU 命令的耗时。
+
+```sh
+menu=build/benchmarks/main-menu-27489130436500
+map=build/benchmarks/free-flight-map-27317589624100
+python3 -B scripts/window_fps.py suite --main-menu "$menu"/{*.csv,scene.json} \
+    --free-flight-map "$map"/{*.csv,scene.json} \
+    --expected-graphics-sha256 "$(cat build/benchmarks/graphics-baseline.txt)"
+python3 -B scripts/window_wsi_segments.py build/full/hw140-wsi.csv --idle build/full/hw140-idle.csv \
+    --age-ms 60000 --scene-json "$menu/scene.json" --scene-json "$map/scene.json"
+trace_processor query --format csv build/window/hw14-menu-active.pftrace -f tools/xr/pressure.sql
+python3 -B scripts/window_trace.py --pid 8004 --render-tid 9191 --uid 10179 --other-uid 1000 \
+    --refresh-hz 60 build/full/hw14menu-extended.csv build/window/hw14-menu-{idle,active}.pftrace
+python3 -B scripts/window_budget.py build/full/hw14-{budget,pressure}.log \
+    --boot-record build/full/hw14.json --expect-truncation 73097 2670
+```
+
+05:04:37 从主菜单请求正常退出，退出码 0，05:05:03 Steam 报告云同步完成。托盘客户端退出码 0，剩余 Wine 服务经核实为空闲后关闭。

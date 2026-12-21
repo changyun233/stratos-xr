@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Prepare the opt-in, native-resolution window benchmark on the isolated PICO."""
 import argparse
+import json
 import re
 import subprocess
 import time
@@ -21,6 +22,7 @@ done
 """
 CFG = DRIVE + "/users/xuser/AppData/Roaming/Microsoft Flight Simulator 2024/UserCfg.opt"
 ENTRY = DESKTOP + "Stratos1080.desktop"
+SWAPCHAIN_IMAGES = b"VKD3D_SWAPCHAIN_IMAGES"
 TRAY_SHA256 = "e7001bf78e4b7f3d0c8d7c9098027abd4d45886ef4caf6de25f9151753a3f802"
 PREVIOUS_MEDIA = "8f3aab19c57195bbd80d4010f638e5ce7f42b6b15c29345feab9fac3211462ed"
 PACE_WSI_SHA256 = "2a1be4935f3318211e4ee648484f3c3f9cf01b021f6b5f88091178806f97f276"
@@ -65,20 +67,36 @@ def profile(data):
     return b"".join(lines)
 
 
-def shortcut(original, *, wsi=False, pace=False, memory_trace=False):
+def environment_keys(fields):
+    keys = set()
+    for field in fields:
+        key, separator, _ = field.partition(b"=")
+        key = key.upper()
+        if not separator or not key:
+            raise ValueError("Invalid environment setting")
+        if key in keys:
+            raise ValueError("Duplicate environment setting")
+        keys.add(key)
+    if SWAPCHAIN_IMAGES in keys:
+        raise ValueError("Existing VKD3D_SWAPCHAIN_IMAGES override")
+    return keys
+
+
+def shortcut(original, *, wsi=False, pace=False, memory_trace=False, four_images=False):
     rows = original.splitlines()
     required = {b"screenSize=1280x720", b"stratosWindow=1", b"mapMergeShim=1", b"container_id=4"}
     for item in required:
         prefix = item.split(b"=", 1)[0] + b"="
-        if [x for x in rows if x.startswith(prefix)] != [item]:
+        if [x for x in rows if x.lstrip().startswith(prefix)] != [item]:
             raise ValueError("Missing or conflicting window setting")
     if b"StratosUITest.exe" not in original:
         raise ValueError("Expected isolated 2D window")
-    env, = (x for x in rows if x.startswith(b"envVars="))
+    env_rows = [x for x in rows if x.lstrip().startswith(b"envVars=")]
+    if len(env_rows) != 1 or not env_rows[0].startswith(b"envVars="):
+        raise ValueError("Expected a single shortcut environment")
+    env = env_rows[0]
     fields = env[8:].split()
-    keys = [x.partition(b"=")[0] for x in fields if x]
-    if len(set(keys)) != len(keys):
-        raise ValueError("Duplicate environment setting")
+    keys = environment_keys(fields)
     if (b"DXVK_CONFIG=dxgi.maxDeviceMemory=4096;dxgi.maxSharedMemory=5120" not in fields
             or b"FEX_APP_CONFIG=C:/stratos-xr/fex-view.json" not in fields
             or b"libstratos_pages.so" not in env or b"libmap_merge_shim.so" not in env
@@ -87,6 +105,8 @@ def shortcut(original, *, wsi=False, pace=False, memory_trace=False):
     trace = b" VKD3D_WINDOW_WSI=1" if wsi else b""
     if pace:
         trace += b" VKD3D_WINDOW_PACE=1"
+    if four_images:
+        trace += b" " + SWAPCHAIN_IMAGES + b"=4"
     launch_env = env
     if memory_trace:
         expected = b"VKD3D_CONFIG=no_upload_hvv"
@@ -273,9 +293,24 @@ def tray_launcher(instance):
     return instance.replace(old, b"StratosTray.exe")
 
 
+def check_container_image_override():
+    def unique_fields(pairs):
+        data = dict(pairs)
+        if len(data) != len(pairs):
+            raise ValueError("Duplicate container setting")
+        return data
+
+    path = f"{HOME}/.container"
+    raw = private(f'test -f "{path}" && test ! -L "{path}" && cat "{path}"')
+    config = json.loads(raw, object_pairs_hook=unique_fields)
+    if not isinstance(config, dict) or config.get("id") != 4 or not isinstance(config.get("envVars"), str):
+        raise ValueError("Expected the isolated container environment")
+    environment_keys(config["envVars"].encode().split())
+
+
 def launch(*, wsi=False, pace=False, control=False, sync_normal=False, conversion_trace=False,
            conversion_meta=False, memory_trace=False, gpu_color=False, fex_lifetime=False, steam_tray=False,
-           helper_mib=None):
+           helper_mib=None, four_images=False):
     if __package__:
         from .window_hwvideo import prepare
     else:
@@ -285,6 +320,8 @@ def launch(*, wsi=False, pace=False, control=False, sync_normal=False, conversio
     original = private("cat " + DESKTOP + "StratosView.desktop")
     if base != shortcut(original):
         raise ValueError("Benchmark shortcut changed")
+    if four_images:
+        check_container_image_override()
     raw = private(f'cat "{CFG}"')
     if profile(raw) != raw:
         raise ValueError("Restore native resolution before starting")
@@ -293,7 +330,7 @@ def launch(*, wsi=False, pace=False, control=False, sync_normal=False, conversio
         target = f"{SYSTEM32}/{name}"
         private(LOCAL_PREFIX + f'test ! -L {target}; test "$(sha256sum {target} | cut -d" " -f1)" = {expected}')
     # Measurement flags live only in this launch's private hardware profile.
-    instance = shortcut(original, wsi=wsi, pace=pace, memory_trace=memory_trace)
+    instance = shortcut(original, wsi=wsi, pace=pace, memory_trace=memory_trace, four_images=four_images)
     if helper_mib is not None:
         instance = helper_profile(instance, helper_mib)
     if steam_tray:
@@ -373,7 +410,11 @@ if __name__ == "__main__":
                        help="report negotiated converter metadata across GStreamer bins")
     parser.add_argument("--memory-trace", action="store_true",
                         help="log Vulkan heap sizes in the existing private vkd3d log for this run")
+    parser.add_argument("--four-images", action="store_true",
+                        help="request four vkd3d swapchain images for this launch")
     args = parser.parse_args()
+    if args.four_images and args.action != "launch":
+        parser.error("--four-images only applies to launch")
     if args.action != "launch" and any((args.sync_normal, args.conversion_trace, args.conversion_meta,
                                         args.memory_trace, args.gpu_color, args.steam_tray)):
         parser.error("sync, conversion, tray and memory options only apply to launch")
@@ -385,7 +426,7 @@ if __name__ == "__main__":
             launch(wsi=args.wsi, pace=args.pace, control=args.control, sync_normal=args.sync_normal,
                    conversion_trace=args.conversion_trace, conversion_meta=args.conversion_meta,
                    memory_trace=args.memory_trace, gpu_color=args.gpu_color, fex_lifetime=args.fex_lifetime,
-                   steam_tray=args.steam_tray, helper_mib=args.helper_mib)
+                   steam_tray=args.steam_tray, helper_mib=args.helper_mib, four_images=args.four_images)
         elif args.action == "install":
             install(wsi=args.wsi, pace=args.pace, control=args.control,
                     fex_lifetime=args.fex_lifetime, helper_mib=args.helper_mib)

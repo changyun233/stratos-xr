@@ -1,5 +1,6 @@
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -95,14 +96,44 @@ class Window1080ConfigTest(unittest.TestCase):
                 window.shortcut(DESKTOP.replace(missing, b""))
 
     def test_reject_conflicting_shortcut_resolution(self):
-        conflicting = DESKTOP + b"screenSize=1024x768\n"
-        with self.assertRaises(ValueError):
-            window.shortcut(conflicting)
+        for setting in (b"screenSize=1024x768", b"  screenSize=1024x768", b"\tmapMergeShim=0"):
+            with self.subTest(setting=setting), self.assertRaises(ValueError):
+                window.shortcut(DESKTOP + setting + b"\n")
 
     def test_reject_implicit_measurement_flags(self):
-        for flag in (b"WSI", b"PACE", b"PRESENT", b"BLIT_TIMING"):
-            with self.subTest(flag=flag), self.assertRaises(ValueError):
-                window.shortcut(DESKTOP.replace(b"envVars=", b"envVars=VKD3D_WINDOW_" + flag + b"=1 "))
+        for key in (b"VKD3D_WINDOW_WSI", b"VKD3D_WINDOW_PACE", b"VKD3D_WINDOW_PRESENT",
+                    b"VKD3D_WINDOW_BLIT_TIMING", b"vkd3d_window_present"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                window.shortcut(DESKTOP.replace(b"envVars=", b"envVars=" + key + b"=1 "))
+
+    def test_four_images_adds_only_its_environment_setting(self):
+        for eol in (b"\n", b"\r\n"):
+            source = DESKTOP.replace(b"\n", eol)
+            baseline = window.shortcut(source, wsi=True, pace=True)
+            expected = baseline.replace(b"VKD3D_WINDOW_PACE=1" + eol,
+                                        b"VKD3D_WINDOW_PACE=1 VKD3D_SWAPCHAIN_IMAGES=4" + eol)
+            self.assertEqual(window.shortcut(source, wsi=True, pace=True, four_images=True), expected)
+            self.assertNotIn(b"VKD3D_SWAPCHAIN_IMAGES", baseline)
+
+    def test_reject_conflicting_shortcut_environment(self):
+        for fields in (b"VKD3D_SWAPCHAIN_IMAGES=3 ", b"vkd3d_swapchain_images=4 ",
+                       b"VKD3D_SWAPCHAIN_IMAGES= ", b"VKD3D_SWAPCHAIN_IMAGES=4 VKD3D_SWAPCHAIN_IMAGES=4 ",
+                       b"dxvk_config=other ", b"VKD3D_SWAPCHAIN_IMAGES "):
+            invalid = DESKTOP.replace(b"envVars=", b"envVars=" + fields)
+            for four_images in (False, True):
+                with self.subTest(fields=fields, four_images=four_images), self.assertRaises(ValueError):
+                    window.shortcut(invalid, four_images=four_images)
+        for prefix in (b"", b" ", b"\t"):
+            with self.subTest(prefix=prefix), self.assertRaises(ValueError):
+                window.shortcut(DESKTOP + prefix + b"envVars=VKD3D_SWAPCHAIN_IMAGES=3\n", four_images=True)
+
+    def test_four_images_cli_is_launch_only(self):
+        for action in ("install", "restore", "probe"):
+            with self.subTest(action=action):
+                result = subprocess.run([sys.executable, "-B", window.__file__, action, "--four-images"],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("--four-images only applies to launch", result.stderr)
 
     def test_memory_trace_changes_only_the_private_budget_flag(self):
         budget = b"VKD3D_CONFIG=no_upload_hvv"
@@ -244,6 +275,43 @@ class Window1080InstallTest(unittest.TestCase):
             self.check_build.assert_called_with("view")
             self.assertEqual(prepare.call_count, 1)
         self.assertEqual(self.window_config.read_bytes(), NATIVE)
+
+    def test_four_images_only_changes_the_private_launch_profile(self):
+        window.install()
+        container = self.root / window.HOME / ".container"
+        settings = b'{"id":4,"envVars":"WINEESYNC=1"}\n'
+        container.write_bytes(settings)
+        with patch("scripts.window_hwvideo.prepare", return_value=("temp", "probe")) as prepare, \
+                patch.object(window, "start_shortcut"):
+            window.launch(four_images=True, gpu_color=True, conversion_meta=True)
+            prepare.assert_called_once_with(
+                NATIVE_DESKTOP.replace(b"VKD3D_WINDOW_PRESENT=1\n",
+                                       b"VKD3D_WINDOW_PRESENT=1 VKD3D_SWAPCHAIN_IMAGES=4\n"),
+                conversion_trace=False, conversion_meta=True, gpu_color=True,
+            )
+            window.launch()
+            prepare.assert_called_with(NATIVE_DESKTOP, conversion_trace=False, conversion_meta=False)
+        self.assertEqual(self.window_config.read_bytes(), NATIVE)
+        self.assertEqual(self.entry.read_bytes(), NATIVE_DESKTOP)
+        self.assertEqual(self.view_desktop.read_bytes(), DESKTOP)
+        self.assertEqual(container.read_bytes(), settings)
+        self.assert_dlls(self.alternates)
+
+    def test_four_images_rejects_an_existing_container_override(self):
+        window.install()
+        container = self.root / window.HOME / ".container"
+        for settings in (b'{"id":4,"envVars":"VKD3D_SWAPCHAIN_IMAGES=3"}',
+                         b'{"id":4,"envVars":"vkd3d_swapchain_images=4"}',
+                         b'{"id":4,"envVars":"VKD3D_SWAPCHAIN_IMAGES=4 vkd3d_swapchain_images=3"}',
+                         b'{"id":4,"envVars":"VKD3D_SWAPCHAIN_IMAGES=4","envVars":""}'):
+            with self.subTest(settings=settings), \
+                    patch("scripts.window_hwvideo.prepare") as prepare, patch.object(window, "start_shortcut") as start:
+                container.write_bytes(settings)
+                with self.assertRaises(ValueError):
+                    window.launch(four_images=True)
+                prepare.assert_not_called()
+                start.assert_not_called()
+                self.assertEqual(container.read_bytes(), settings)
 
     def test_wsi_build_switches_and_restores_without_changing_quality(self):
         name = "d3d12core.dll"
