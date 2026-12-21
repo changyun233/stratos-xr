@@ -104,6 +104,23 @@ class Window1080ConfigTest(unittest.TestCase):
             with self.subTest(flag=flag), self.assertRaises(ValueError):
                 window.shortcut(DESKTOP.replace(b"envVars=", b"envVars=VKD3D_WINDOW_" + flag + b"=1 "))
 
+    def test_sync_changes_only_single_instance_driver_field(self):
+        config = (b"version=adrenotools-Turnip_Gen8_V37;blacklistedExtensions=;maxDeviceMemory=0;"
+                  b"adrenotoolsTurnip=1;frameSync=Never")
+        for eol in (b"\n", b"\r\n"):
+            desktop = NATIVE_DESKTOP.replace(b"screenSize", b"[Extra Data]\nscreenSize").replace(b"\n", eol)
+            result = window.normal_sync(desktop, config)
+            override = b"graphicsDriverConfig=" + config.replace(b"Never", b"Normal") + eol
+            self.assertEqual(result, desktop.replace(b"screenSize", override + b"screenSize"))
+            for conflicting in (result, NATIVE_DESKTOP, desktop + b"frameSync=Always\n",
+                                desktop.replace(b"envVars=", b"envVars=WRAPPER_DISABLE_PRESENT_WAIT=1 ")):
+                with self.assertRaises(ValueError):
+                    window.normal_sync(conflicting, config)
+        for bad in (config + b";frameSync=Never", config.replace(b"Never", b"Always"),
+                    config.replace(b"Turnip=1", b"Turnip=0"), config + b"\nenvVars=wrong"):
+            with self.assertRaises(ValueError):
+                window.normal_sync(desktop, bad)
+
 
 class Window1080InstallTest(unittest.TestCase):
     def setUp(self):

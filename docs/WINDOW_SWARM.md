@@ -92,3 +92,7 @@ python3 -B scripts/window_1080.py launch --wsi
 用 `--control` 替换上面两处 `--wsi` 可运行同一 DLL 但不开额外计时。两处都不带参数时恢复原始呈现测量版。启动前校验实验 DLL 摘要。常规恢复命令仍可还原原始库和配置。所有路径保留高通硬解预检。
 
 在 `C:\stratos-xr` 中按相同 Wine PID、链号和创建 tick 配对 `window-present-*.csv` 与 `window-wsi-*.csv`。前者仍是唯一的帧率数据源。后者按应用、队列、等待线程分别写入约一秒的计数、总纳秒和峰值。在同一角色内用该项总耗时除以实际调用数。各线程可能同时等待，不把跨线程时间相加。模式计数代表 vkd3d 请求，实际生效模式还需核对下层驱动或包装库。默认不开 GPU blit 时间戳采样。
+
+同一计时 DLL 可单独试验 Winlator 的 Normal 同步策略。安装继续用 `install --wsi`，只在启动命令后追加 `--sync-normal`。该选项要求容器原本为 Turnip 且 frameSync=Never，复制现有图形驱动配置，仅在该轮生成的硬解快捷方式中切换 frameSync。缺失字段、重复选项或已有同名覆盖时拒绝启动。下一次省略选项即可继续使用原策略。验证时检查实际进程中的 WRAPPER_DISABLE_PRESENT_WAIT、MESA_VK_WSI_PRESENT_MODE 和设备创建日志，确认扩展确实可用。
+
+使用 `python3 -B scripts/window_wsi.py "$wsi_csv" "$start_ns" "$end_ns"` 汇总完整落入取样区间的记录。起止值用同一交换链的 Wine QPC 纳秒。各线程分开统计，跨界和关闭时写出的 partial 行不计入均值。用 [D3D12 清屏探针](../tools/probes/wsi-present.md) 单独核对图像回收与同步路径，不能代替真实游戏测量。

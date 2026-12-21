@@ -88,6 +88,32 @@ def shortcut(original, *, wsi=False):
                     for raw, line in zip(original.splitlines(keepends=True), rows))
 
 
+def normal_sync(desktop, driver_config):
+    """Only affect this launch. Keep the current driver, memory and extension choices."""
+    sections = desktop.splitlines()
+    if (sections.count(b"[Extra Data]") != 1
+            or any(line.startswith((b"graphicsDriverConfig=", b"frameSync=")) for line in sections)
+            or b"WRAPPER_DISABLE_PRESENT_WAIT=" in desktop):
+        raise ValueError("Unexpected frame sync override")
+    if not re.fullmatch(rb"[A-Za-z0-9_]+=[A-Za-z0-9_.,-]*(;[A-Za-z0-9_]+=[A-Za-z0-9_.,-]*)*", driver_config):
+        raise ValueError("Invalid graphics configuration")
+    fields = driver_config.split(b";")
+    keys = [field.partition(b"=")[0] for field in fields]
+    if (len(set(keys)) != len(keys) or b"frameSync=Never" not in fields
+            or b"adrenotoolsTurnip=1" not in fields or b"version" not in keys):
+        raise ValueError("Expected the existing Turnip profile with frameSync=Never")
+    fields[fields.index(b"frameSync=Never")] = b"frameSync=Normal"
+    result = []
+    for line in desktop.splitlines(keepends=True):
+        result.append(line)
+        if line.rstrip(b"\r\n") == b"[Extra Data]":
+            eol = line[len(b"[Extra Data]"):]
+            if not eol:
+                raise ValueError("Missing shortcut options")
+            result.append(b"graphicsDriverConfig=" + b";".join(fields) + eol)
+    return b"".join(result)
+
+
 def alternate(name, *, diagnostic=False):
     directory, original = LIBS[name]
     data = (ROOT / "build" / directory / name).read_bytes()
@@ -203,7 +229,7 @@ def probe():
     raise ValueError("Media probe timed out")
 
 
-def launch(*, wsi=False, control=False):
+def launch(*, wsi=False, control=False, sync_normal=False):
     if __package__:
         from .window_hwvideo import prepare
     else:
@@ -221,7 +247,15 @@ def launch(*, wsi=False, control=False):
         target = f"{SYSTEM32}/{name}"
         private(LOCAL_PREFIX + f'test ! -L {target}; test "$(sha256sum {target} | cut -d" " -f1)" = {expected}')
     # Measurement flags live only in this launch's private hardware profile.
-    entry, name = prepare(shortcut(original, wsi=wsi))
+    instance = shortcut(original, wsi=wsi)
+    if sync_normal:
+        field = private(f"""test ! -L {HOME}/.container
+grep -oE '"graphicsDriverConfig" *: *"[^"]*"' {HOME}/.container""").strip()
+        match = re.fullmatch(rb'"graphicsDriverConfig" *: *"([^"]*)"', field)
+        if not match:
+            raise ValueError("Missing or ambiguous container graphics configuration")
+        instance = normal_sync(instance, match[1])
+    entry, name = prepare(instance)
     directory = private(f"""
 test -d {SAVE} && test ! -L {SAVE} || exit 1
 for mark in finish ready; do
@@ -269,12 +303,18 @@ if __name__ == "__main__":
     timing = parser.add_mutually_exclusive_group()
     timing.add_argument("--wsi", action="store_true", help="use the pinned WSI build and measure queue waits")
     timing.add_argument("--control", action="store_true", help="use the same WSI build without queue timing")
+    parser.add_argument("--sync-normal", action="store_true",
+                        help="launch once with the Winlator Normal frame sync policy")
     args = parser.parse_args()
+    if args.sync_normal and args.action != "launch":
+        parser.error("--sync-normal only applies to launch")
     if (args.wsi or args.control) and args.action not in ("install", "launch"):
         parser.error("WSI options only apply to install and launch")
     try:
-        if args.action in ("install", "launch"):
-            actions[args.action](wsi=args.wsi, control=args.control)
+        if args.action == "launch":
+            launch(wsi=args.wsi, control=args.control, sync_normal=args.sync_normal)
+        elif args.action == "install":
+            install(wsi=args.wsi, control=args.control)
         else:
             actions[args.action]()
     except (OSError, subprocess.CalledProcessError, ValueError) as exc:
