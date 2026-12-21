@@ -138,6 +138,20 @@ pico-cli capture screenshot --spatial --device "$ANDROID_SERIAL" --size 1920x108
 
 上轮异常退出后，启动视频上可能有一个由游戏绘制的选择框。`window` 返回 `dialogs=0` 时仍可能看到它。普通启动要选 **Continue**。若光标隐藏，先检查 Wine 焦点，再移动鼠标，确认 Continue 高亮后再点击。此次真机测试中，直接触摸能把 Wine 指针移到正确位置，但游戏直到收到相对鼠标移动才显示光标和按钮高亮。空间截图随头部姿态变化，不要直接复用像素坐标。
 
+### 独立窗口容器的文件页共享
+
+仅供已经装有桌面客户端、获准使用该客户端的独立窗口测试容器 4 使用。正常 APK、轻量启动器与 VR 配置不依赖它。脚本不安装或启动客户端。先正常退出测试客户端和容器。用本项目的 Android NDK 编译，在本机用 `ANDROID_SERIAL` 选定调试头显。
+
+```bash
+./scripts/window_pages.py build    # 只在主机编译
+./scripts/window_pages.py enable   # 编译并更新 StratosUITest.desktop
+./scripts/window_pages.py disable  # 移除新增环境选项，保留磁盘缓存
+```
+
+脚本要求 `.stratos-ui-test`、`stratosWindow=1` 和 `mapMergeShim=1`，更新前将原快捷方式保存在该容器私有目录的 `.window-pages.*/saved.desktop`。保留原有共享内存、输入和映射合并库，拒绝替换未知的预加载列表。Android 安装 APK 时可能更改原生库路径。更新 APK 前先禁用这个实验，更新后重新启用。若重新生成过测试快捷方式，也需重新启用。
+
+此版本只处理实测的 64 位 `libcef.dll` 三段大块读取。在 Wine 读取完成后，按 4 KiB 整页逐字节比对原数据。符合条件的整页改用文件支持的私有映射，进程写入时只复制修改的页。末尾不满一页的部分保留在原缓冲区。只读副本在容器的 `C:\stratos-xr\pe-pages`，约占 207 MiB 磁盘。文件长度或内容不匹配时沿用 Wine 的读取结果。库升级后不能假定仍会匹配。不要导出缓存或把它加入版本库。
+
 ### 游戏代码缓存试验
 
 在已按本文配置好的轻量容器中，使用更新的 APK 和 FEX 2610 执行以下命令。此选项只改变转译缓存，不改变该容器的 Xbox 登录支持。
