@@ -99,6 +99,21 @@ $3 == "anon" && $4 == "rw-p" && $9 == 0 {adjacency_broken++}
 $3 == "total" && $6 == 2 && $7 == 8 && $11 == 4 {unchanged_totals++}
 END {exit !(adjacency_broken == 1 && unchanged_totals == 1)}
 '
+named=$(
+    for label in scudo:primary scudo:secondary libc_malloc stack_and_tls:12345 scudo:primary_private; do
+        printf '%s\n' "10000000-10001000 rw-p 00000000 00:00 0 [anon:$label]" \
+            'Size: 4 kB' 'Rss: 4 kB' 'Pss: 4 kB' 'SwapPss: 0 kB'
+    done | sh "$probe" --stdin game
+)
+printf '%s\n' "$named" | awk -F '\t' '
+/12345|primary_private|scudo:/ {bad++}
+$3 == "scudo_primary_named" || $3 == "scudo_secondary_named" ||
+$3 == "libc_malloc_named" || $3 == "thread_stack_tls_named" || $3 == "anon" {
+    if ($5 == "4" && $6 == 1 && $11 == 4) count++
+}
+$3 == "total" && $6 == 5 && $11 == 20 {total++}
+END {exit !(!bad && count == 5 && total == 1)}
+'
 for metric in 'Pss: 1 kB' 'Swap: 1 kB' 'Referenced: 1 kB'; do
     if printf '%s\n' '10001000-10001000 r-xp 00000000 00:01 11 /PRIVATE_EMPTY' 'Size: 0 kB' "$metric" |
         sh "$probe" --stdin game >/dev/null 2>&1; then

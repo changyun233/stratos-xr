@@ -23,6 +23,10 @@ groups() {
             if (name == "[anon:FEXMem_Frontend]") return "fex_decode_scratch_named"
             if (name == "[anon:FEXMem_CPUBackend]") return "fex_asm_scratch_named"
             if (name ~ /^\[anon:FEXMem_(BlockLinks|Lookup|Lookup_L1)\]$/) return "fex_lookup_named"
+            if (name == "[anon:scudo:primary]") return "scudo_primary_named"
+            if (name == "[anon:scudo:secondary]") return "scudo_secondary_named"
+            if (name == "[anon:libc_malloc]") return "libc_malloc_named"
+            if (name ~ /^\[anon:stack_and_tls:[0-9]+\]$/) return "thread_stack_tls_named"
             return "anon"
         }
         if (name ~ /^\[/ || (inode == "0" && name == "")) return "special"
@@ -61,7 +65,7 @@ groups() {
             return
         }
         if (start == end || size < 1) { bad = 1; return }
-        anon = (kind == "anon" || kind ~ /^fex_(jit|lookup|ir_scratch|decode_scratch|asm_scratch)_named$/)
+        anon = (kind == "anon" || kind ~ /_named$/)
         guard = anon && perms == "---p" && size == 4 && ("Rss:" in metric) && metric["Rss:"] == 0
         key = kind SUBSEP perms SUBSEP (anon ? bucket(size) : "all")
         if (previous_end == start) {
