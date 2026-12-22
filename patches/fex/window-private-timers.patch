@@ -1,0 +1,182 @@
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -295,9 +295,21 @@
+   if (Breakpoints.Active() && !WasActive) {
+     Thread->CPUBackend->SetPrivateCodeBuffer(true);
+     ClearCodeCache(Thread, true);
+-  } else if (WindowProfileCauses::PrivateExecPages.load(std::memory_order_acquire) &&
+-             Previous.NumExec && Breakpoints.NumExec && !Previous.NumWatch && !Breakpoints.NumWatch &&
+-             !Thread->CurrentFrame->SignalHandlerRefCounter && Thread->CPUBackend->PrivateMapBounds(Thread->LookupCache->Shared, ExecStart, ExecEnd)) {
++    return;
++  }
++
++  const bool ExecPages = WindowProfileCauses::PrivateExecPages.load(std::memory_order_acquire);
++  auto* const Timers = ExecPages ? WindowProfileCauses::ExecTimers.load(std::memory_order_relaxed) : nullptr;
++  const auto Clock = [Timers]() -> uint64_t {
++    if (!Timers) return 0;
++    std::atomic_signal_fence(std::memory_order_seq_cst);
++    const auto Tick = SHMStats::GetCycleCounter();
++    std::atomic_signal_fence(std::memory_order_seq_cst);
++    return Tick;
++  };
++  const auto Start = Clock();
++  if (ExecPages && Previous.NumExec && Breakpoints.NumExec && !Previous.NumWatch && !Breakpoints.NumWatch &&
++      !Thread->CurrentFrame->SignalHandlerRefCounter && Thread->CPUBackend->PrivateMapBounds(Thread->LookupCache->Shared, ExecStart, ExecEnd)) {
+     // SetDebugRegisters runs with this guest stopped. Keep the original
+     // register updates, all local cache resets and all return resets.
+     // Include unchanged pages to cover reordered/aliased DR slots.
+@@ -308,19 +320,34 @@
+         Pages[Count++] = Set->Execs[i].Address & FEXCore::Utils::FEX_PAGE_MASK;
+       }
+     }
++    GuestToHostMap::ExecPageWork Work {};
++    bool Retained {};
++    uint64_t Acquired {}, Checked {}, Releasing {};
++    const auto Acquiring = Clock();
+     {
+       const auto lk = Thread->LookupCache->AcquireWriteLock();
++      Acquired = Clock();
+       auto* Map = Thread->LookupCache->Shared;
+       size_t Result {};
+-      if (!Map->InvalidateExecPages({Pages, Count}, lk, ExecStart, ExecEnd, &Result)) {
++      Retained = Map->InvalidateExecPages({Pages, Count}, lk, ExecStart, ExecEnd, &Result, Timers ? &Work : nullptr);
++      Checked = Clock();
++      if (!Retained) {
+         WindowProfileCauses::Add(WindowProfileCauses::Field::OtherFlush);
+         Thread->LookupCache->ClearCache(lk);
+       } else {
+         Thread->LookupCache->ClearExecLocalCaches(lk);
+       }
+       WindowProfileCauses::Decision(Result);
+-    }
++      Releasing = Clock();
++    }
++    const auto Unlocked = Clock();
+     Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
++    if (Timers) {
++      const auto End = Clock();
++      Timers->Add(Retained, {Work.BlocksValidated, Work.BlocksClassified, Work.LinksValidated, Work.LinksDelinked, Work.KeysErased,
++                            Acquiring - Start, Acquired - Acquiring, Checked - Acquired, Releasing - Checked, Unlocked - Releasing,
++                            End - Unlocked});
++    }
+   } else {
+     if (Previous.NumExec && Breakpoints.NumExec && !Previous.NumWatch && !Breakpoints.NumWatch) {
+       WindowProfileCauses::Decision(Thread->CurrentFrame->SignalHandlerRefCounter ? 7 : 8);
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -149,9 +149,24 @@
+   // arguments contain the union of *all* previous and new execution
+   // breakpoint pages. The per-entry list covers the full compilation unit,
+   // including its other entrypoints. Do not consume the SMC reverse index.
+-  bool InvalidateExecPages(std::span<const uint64_t> Pages, const LookupCacheWriteLockToken& Lock, uintptr_t Start, uintptr_t End, size_t* Result = nullptr) {
++  struct ExecPageWork {
++    size_t BlocksValidated {};
++    size_t BlocksClassified {};
++    size_t LinksValidated {};
++    size_t LinksDelinked {};
++    size_t KeysErased {};
++  };
++
++  bool InvalidateExecPages(std::span<const uint64_t> Pages, const LookupCacheWriteLockToken& Lock, uintptr_t Start, uintptr_t End,
++                           size_t* Result = nullptr, ExecPageWork* Work = nullptr) {
++    size_t LinksVisited {}, BlocksVisited {};
++    if (Work) *Work = {};
+     const auto Reject = [&](size_t Index) {
+       if (Result) *Result = Index;
++      if (Work) {
++        Work->LinksValidated = LinksVisited;
++        Work->BlocksValidated = BlocksVisited;
++      }
+       return false;
+     };
+     if (Result) *Result = 0;
+@@ -163,6 +178,7 @@
+     // Verify provenance before touching a link. A reference to an older
+     // generation must only ever take the original full-clear path.
+     for (const auto& Link : *BlockLinks) {
++      ++LinksVisited;
+       const auto* Record = Link.first.HostLink;
+       const uintptr_t At = reinterpret_cast<uintptr_t>(Record);
+       if (!Record || !Link.second || At < Start || At - Start < 0x10 || At >= End || End - At < sizeof(*Record) || (At & 3) ||
+@@ -177,6 +193,7 @@
+       }
+     }
+     for (const auto& Item : BlockList) {
++      ++BlocksVisited;
+       if (Item.second.HostCode < Start || Item.second.HostCode > End - 4 || (Item.second.HostCode & 3)) {
+         return Reject(4);
+       }
+@@ -194,7 +211,8 @@
+     // The pinned unordered_dense container fills each erased slot from the
+     // tail. Descending order visits every original key exactly once without
+     // allocating scratch storage in a context callback. Copy before Erase.
+-    for (size_t N = BlockList.size(); N; --N) {
++    const auto BlocksBefore = BlockList.size();
++    for (size_t N = BlocksBefore; N; --N) {
+       const auto& Item = BlockList.values()[N - 1];
+       const auto Address = Item.first;
+       bool Affected = Item.second.Superseded;
+@@ -206,6 +224,13 @@
+       if (Affected) {
+         Erase(Address, Lock);
+       }
++    }
++    if (Work) {
++      Work->LinksValidated = LinksVisited;
++      Work->BlocksValidated = BlocksVisited;
++      Work->BlocksClassified = BlocksBefore;
++      Work->LinksDelinked = LinksVisited - BlockLinks->size();
++      Work->KeysErased = BlocksBefore - BlockList.size();
+     }
+     return true;
+   }
+--- a/FEXCore/include/FEXCore/Utils/WindowProfileCauses.h
++++ b/FEXCore/include/FEXCore/Utils/WindowProfileCauses.h
+@@ -57,11 +57,46 @@
+ };
+ static_assert(sizeof(ExecStats) == 112 && Offset + Bytes <= 512 && 512 + sizeof(ExecStats) <= 4096);
+ inline constinit std::atomic<ExecStats*> Decisions {};
++
++inline constexpr size_t ExecTimerOffset = 640;
++inline constexpr uint64_t ExecTimerMagic = 0x31584d5458465453ULL; // STFXTMX1
++inline constexpr uint32_t ExecTimerVersion = 1;
++inline constexpr uint32_t ExecTimerBytes = 208;
++inline constexpr size_t ExecTimerFields = 12;
++
++struct ExecTimerStats {
++  std::atomic<uint64_t> Ready {};
++  uint32_t FormatVersion {ExecTimerVersion};
++  uint32_t Size {ExecTimerBytes};
++  // The successful local path, then the fallback after validation under the lock.
++  std::array<std::array<std::atomic<uint64_t>, ExecTimerFields>, 2> Sums {};
++
++  void Add(bool Retained, const std::array<uint64_t, ExecTimerFields - 1>& Values) {
++    auto& Group = Sums[Retained ? 0 : 1];
++    for (size_t Index = 0; Index < Values.size(); ++Index) {
++      if (Values[Index]) {
++        Group[Index + 1].fetch_add(Values[Index], std::memory_order_relaxed);
++      }
++    }
++    Group[0].fetch_add(1, std::memory_order_relaxed);
++  }
++};
++
++static_assert(std::atomic<ExecTimerStats*>::is_always_lock_free);
++static_assert(sizeof(ExecTimerStats) == ExecTimerBytes && offsetof(ExecTimerStats, Sums) == 16);
++static_assert(ExecTimerOffset % alignof(ExecTimerStats) == 0 && 512 + sizeof(ExecStats) <= ExecTimerOffset &&
++              ExecTimerOffset + ExecTimerBytes <= 4096);
++inline constinit std::atomic<ExecTimerStats*> ExecTimers {};
++
+ inline void EnableExecPages() {
+   if (auto* Base = Destination.load(std::memory_order_acquire)) {
+-    auto* Stats = ::new (reinterpret_cast<std::byte*>(Base) + (512 - Offset)) ExecStats {};
++    const auto View = reinterpret_cast<uintptr_t>(Base) - Offset;
++    auto* Stats = ::new (reinterpret_cast<void*>(View + 512)) ExecStats {};
+     Stats->Ready.store(0x3158504558465453ULL, std::memory_order_release); // STFXEPX1
+     Decisions.store(Stats, std::memory_order_release);
++    auto* Timers = ::new (reinterpret_cast<void*>(View + ExecTimerOffset)) ExecTimerStats {};
++    Timers->Ready.store(ExecTimerMagic, std::memory_order_release);
++    ExecTimers.store(Timers, std::memory_order_release);
+     PrivateExecPages.store(true, std::memory_order_release);
+   }
+ }

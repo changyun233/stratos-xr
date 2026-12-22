@@ -21,6 +21,8 @@ READER = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/probes/
 COUNTERS = READER["COUNTERS"]
 CAUSES_COUNTERS = READER["CAUSES_COUNTERS"]
 EXEC_COUNTERS = READER["EXEC_COUNTERS"]
+EXEC_TIMING_BUCKETS = READER["EXEC_TIMING_BUCKETS"]
+EXEC_TIMING_COUNTERS = READER["EXEC_TIMING_COUNTERS"]
 FILE_BYTES = READER["FILE_BYTES"]
 LIFETIME = ("started", "retired", "dropped", "peak_live", "epoch")
 CLOCK = "CLOCK_BOOTTIME"
@@ -154,6 +156,16 @@ def difference(first, last, tid=None):
         raise ValueError("exec_pages extension is missing from one export")
     if old_exec is not None and new_exec is not None:
         result["exec_pages"] = increments(old_exec, new_exec, EXEC_COUNTERS, "exec_pages counters")
+    old_timing, new_timing = old.get("exec_timing"), new.get("exec_timing")
+    if (old_timing is None) != (new_timing is None):
+        raise ValueError("exec_timing extension is missing from one export")
+    if old_timing is not None and new_timing is not None:
+        timing = {
+            bucket: increments(old_timing[bucket], new_timing[bucket], EXEC_TIMING_COUNTERS, f"exec_timing {bucket} counters")
+            for bucket in EXEC_TIMING_BUCKETS
+        }
+        result["exec_timing"] = timing
+        result["exec_timing_ns"] = {bucket: timer_ns(counts, hz) for bucket, counts in timing.items()}
     if tid is not None:
         result["selected_thread"] = by_thread(old, new, tid, lifetime, hz)
     return result

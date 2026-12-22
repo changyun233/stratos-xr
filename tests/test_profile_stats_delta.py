@@ -18,6 +18,10 @@ CAUSE_KEYS = (
 )
 EXEC_KEYS = ("partial", "bounds", "link", "caller", "host_code", "page_alignment", "missing_page", "signal_ref",
              "private_buffer", "orphan_link", "untracked_previous", "link_retry")
+EXEC_TIMING_KEYS = (
+    "attempts", "blocks_validated", "blocks_classified", "links_validated", "links_delinked", "keys_erased",
+    "prepare_ticks", "lock_wait_ticks", "validate_erase_ticks", "clear_local_or_full_ticks", "unlock_ticks", "callret_ticks",
+)
 
 
 def page(slots, *, started=None, retired=0, dropped=0, peak=None, retired_values=0, wine=834, hz=19_200_000):
@@ -52,6 +56,12 @@ def with_causes(page_data, values, *, magic=b"STFXWHY1", version=1, size=144):
 def with_exec_pages(page_data, values):
     data = bytearray(page_data)
     struct.pack_into("<8sII12Q", data, 512, b"STFXEPX1", 1, 112, *values)
+    return bytes(data)
+
+
+def with_exec_timing(page_data, values, *, magic=b"STFXTMX1", version=1, size=208):
+    data = bytearray(page_data)
+    struct.pack_into("<8sII24Q", data, 640, magic, version, size, *values)
     return bytes(data)
 
 
@@ -186,6 +196,56 @@ class ProfileDeltaTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "exec_pages extension is missing from one export"):
                 self.compare(a, b)
 
+    def test_exec_timing_decode_and_header_validation(self):
+        causes = with_causes(page([]), [0] * 16)
+        base = with_exec_pages(causes, [0] * 12)
+        words = [*range(23), (1 << 64) - 1]
+        decoded = R["decode"](with_exec_timing(base, words))
+        self.assertEqual(decoded["exec_timing"], {
+            "retained": dict(zip(EXEC_TIMING_KEYS, words[:12], strict=True)),
+            "fallback": dict(zip(EXEC_TIMING_KEYS, words[12:], strict=True)),
+        })
+        self.assertNotIn("exec_timing", R["decode"](base))
+        for options in ({"magic": b"STFXTMX2"}, {"version": 2}, {"size": 216}):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "exec_timing extension"):
+                R["decode"](with_exec_timing(base, words, **options))
+        with self.assertRaisesRegex(ValueError, "exec_timing extension"):
+            R["decode"](with_exec_timing(causes, words))
+
+    def test_exec_timing_differences_and_units_per_bucket(self):
+        base = with_exec_pages(with_causes(page([(30, 5)]), [0] * 16), [0] * 12)
+        before = self.write("a", with_exec_timing(base, [100] * 24), 1000)
+        steady = self.write("b", with_exec_timing(base, [100] * 24), 2000)
+        zero = dict.fromkeys(EXEC_TIMING_KEYS, 0)
+        self.assertEqual(self.compare(before, steady)["exec_timing"], {"retained": zero, "fallback": zero})
+        retained = [2, 20, 19, 18, 17, 16, 192, 384, 576, 768, 960, 1152]
+        fallback = [1, 10, 9, 8, 7, 6, 384, 576, 768, 960, 1152, 1344]
+        after = self.write("c", with_exec_timing(base, [100 + value for value in retained + fallback]), 3000)
+        result = self.compare(steady, after, 30)
+        self.assertEqual(result["exec_timing"], {
+            "retained": dict(zip(EXEC_TIMING_KEYS, retained, strict=True)),
+            "fallback": dict(zip(EXEC_TIMING_KEYS, fallback, strict=True)),
+        })
+        self.assertEqual(result["exec_timing_ns"]["retained"], {
+            "prepare": 10000, "lock_wait": 20000, "validate_erase": 30000,
+            "clear_local_or_full": 40000, "unlock": 50000, "callret": 60000,
+        })
+        self.assertEqual(result["exec_timing_ns"]["fallback"]["prepare"], 20000)
+        self.assertNotIn("exec_timing", result["selected_thread"])
+
+    def test_exec_timing_requires_both_endpoints_and_monotonic_counters(self):
+        base = with_exec_pages(with_causes(page([]), [0] * 16), [0] * 12)
+        present = with_exec_timing(base, [1] * 24)
+        for first, last in ((base, present), (present, base)):
+            a = self.write("a", first, 1000)
+            b = self.write("b", last, 2000)
+            with self.assertRaisesRegex(ValueError, "exec_timing extension is missing from one export"):
+                self.compare(a, b)
+        a = self.write("a", present, 1000)
+        b = self.write("b", with_exec_timing(base, [2] * 23 + [0]), 2000)
+        with self.assertRaisesRegex(ValueError, "exec_timing fallback counters went backwards"):
+            self.compare(a, b)
+
     def test_bad_export_bytes_and_wine_id_are_rejected(self):
         for options in ({"sha256": "0" * 64}, {"wine_pid": 835}, {"clock": "wine-qpc"}):
             with self.subTest(options=options), self.assertRaises(ValueError):
@@ -216,6 +276,7 @@ class ProfileDeltaTest(unittest.TestCase):
         self.assertEqual(converted["deltas"][0]["totals"]["jit_attempt"], 10)
         self.assertEqual(converted["deltas"][0]["causes"], dict.fromkeys(CAUSE_KEYS, 1))
         self.assertNotIn("exec_pages", converted["deltas"][0])
+        self.assertNotIn("exec_timing", converted["deltas"][0])
 
 
 if __name__ == "__main__":

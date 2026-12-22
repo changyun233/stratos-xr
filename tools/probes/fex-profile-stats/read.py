@@ -27,6 +27,14 @@ EXEC_MAGIC = b"STFXEPX1"
 EXEC_COUNTERS = ("partial", "bounds", "link", "caller", "host_code",
                  "page_alignment", "missing_page", "signal_ref", "private_buffer",
                  "orphan_link", "untracked_previous", "link_retry")
+EXEC_TIMING_OFFSET = 640
+EXEC_TIMING_HEADER = struct.Struct("<8sII24Q")
+EXEC_TIMING_MAGIC = b"STFXTMX1"
+EXEC_TIMING_BUCKETS = ("retained", "fallback")
+EXEC_TIMING_COUNTERS = (
+    "attempts", "blocks_validated", "blocks_classified", "links_validated", "links_delinked", "keys_erased",
+    "prepare_ticks", "lock_wait_ticks", "validate_erase_ticks", "clear_local_or_full_ticks", "unlock_ticks", "callret_ticks",
+)
 CAUSES_COUNTERS = (
     "lookup", "skipped_exec", "skipped_watch", "debug_enter", "debug_leave", "debug_change",
     "private_alloc", "shared_alloc", "private_bytes", "full_flush", "ir_success",
@@ -93,6 +101,16 @@ def decode(data, expected_pid=None):
         if "causes" not in result or (magic, version, size) != (EXEC_MAGIC, 1, EXEC_HEADER.size):
             raise ValueError("Unrecognized private cache extension")
         result["exec_pages"] = dict(zip(EXEC_COUNTERS, values, strict=True))
+    timing = data[EXEC_TIMING_OFFSET:EXEC_TIMING_OFFSET + EXEC_TIMING_HEADER.size]
+    if any(timing):
+        magic, version, size, *values = EXEC_TIMING_HEADER.unpack(timing)
+        if "exec_pages" not in result or (magic, version, size) != (EXEC_TIMING_MAGIC, 1, EXEC_TIMING_HEADER.size):
+            raise ValueError("Unrecognized exec_timing extension")
+        width = len(EXEC_TIMING_COUNTERS)
+        result["exec_timing"] = {
+            bucket: dict(zip(EXEC_TIMING_COUNTERS, values[index * width:(index + 1) * width], strict=True))
+            for index, bucket in enumerate(EXEC_TIMING_BUCKETS)
+        }
     return result
 
 
