@@ -28,14 +28,17 @@ def symbols(dll):
     return size, names
 
 
-def samples(trace, tid):
+def samples(trace, tid, session=None):
+    if session is not None and (type(session) is not int or session < 0):
+        raise ValueError("Expected a non-negative Perfetto session id")
+    where = f" AND s.perf_session_id = {session}" if session is not None else ""
     sql = f"""
         SELECT m.start AS base, m.end - m.start AS bytes, f.rel_pc AS pc, count(*) AS n
         FROM perf_sample s JOIN thread t USING(utid)
         JOIN stack_profile_callsite c ON s.callsite_id = c.id
         JOIN stack_profile_frame f ON c.frame_id = f.id
         JOIN stack_profile_mapping m ON m.id = f.mapping
-        WHERE t.tid = {int(tid)}
+        WHERE t.tid = {int(tid)}{where}
         GROUP BY 1, 2, 3
     """
     data = subprocess.check_output(["trace_processor", "query", "--format", "csv", trace, sql], text=True)
@@ -69,12 +72,14 @@ if __name__ == "__main__":
     parser.add_argument("tid", type=int)
     parser.add_argument("base", type=lambda x: int(x, 0), help="Start of the executable mapping from /proc/PID/maps")
     parser.add_argument("trace", nargs="+", type=Path)
+    parser.add_argument("--session", type=int, help="isolate a single perf timebase in a multi-source capture")
     args = parser.parse_args()
     try:
         size, names = symbols(args.dll)
         for trace in args.trace:
-            total, hits = summarize(samples(trace, args.tid), args.base, size, names)
-            print(trace.name, f"{sum(hits.values())}/{total} mapped leaves in FEX")
+            total, hits = summarize(samples(trace, args.tid, args.session), args.base, size, names)
+            label = trace.name if args.session is None else f"{trace.name} session={args.session}"
+            print(label, f"{sum(hits.values())}/{total} mapped leaves in FEX")
             for name, count in hits.most_common(10):
                 print(f"  {count:5d}  {name}")
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:

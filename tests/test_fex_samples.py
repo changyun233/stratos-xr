@@ -1,9 +1,22 @@
 import unittest
+from unittest.mock import patch
 
-from scripts.fex_samples import summarize
+from scripts.fex_samples import samples, summarize
 
 
 class FexSamplesTest(unittest.TestCase):
+    @patch("scripts.fex_samples.subprocess.check_output", return_value="base,bytes,pc,n\n")
+    def test_restrict_to_one_hardware_timebase(self, query):
+        samples("trace", 4)
+        self.assertNotIn("s.perf_session_id", query.call_args.args[0][-1])
+        for sid in (0, 1):
+            samples("trace", 4, sid)
+            self.assertIn(f"t.tid = 4 AND s.perf_session_id = {sid}", query.call_args.args[0][-1])
+        for invalid in (True, -1, "0"):
+            with self.assertRaises(ValueError):
+                samples("trace", 4, invalid)
+        self.assertEqual(query.call_count, 3)
+
     def test_mapped_leaves_include_other_code_but_do_not_symbolize_it(self):
         rows = [
             dict(base="16", bytes="4096", pc="17", n="3"),
