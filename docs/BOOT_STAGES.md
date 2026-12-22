@@ -66,3 +66,12 @@ PY
 ```bash
 python3 -B -m unittest discover -s tests -p 'test_boot*.py'
 ```
+
+### 加载画面负载对照
+
+`--boot-30hz` 仅适用于 launch。它在该进程的临时环境指定 `VKD3D_FRAME_RATE=30`，由已有 vkd3d-proton 交换链限速。只用来验证加载界面和资源处理的争用，**直到本次游戏退出才解除**。不改永久快捷方式、内部渲染尺寸、抗锯齿或硬件解码器。该运行不能用于任何场景的帧率验收。要比较时关闭游戏，等 Steam 完成云同步并正常退出与关闭调试容器，再从命令中删去此选项重新启动。真实的提交间隔、视频输出与解码器状态应另行记录。
+
+```sh
+python3 -B scripts/window_1080.py install --core-lto --pace --wsi
+python3 -B scripts/window_1080.py launch --steam-tray --boot-30hz --core-lto --pace --wsi --gpu-color --conversion-meta
+```

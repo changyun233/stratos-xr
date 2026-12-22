@@ -111,6 +111,9 @@ class Window1080ConfigTest(unittest.TestCase):
     def test_fex_collect_needs_one_full_explicit_mode(self):
         for args, message in (
             (("launch", "--fex-collec", "exit"), "full option name once"),
+            (("probe", "--boot-30hz"), "once with launch"),
+            (("install", "--boot-30hz"), "once with launch"),
+            (("launch", "--boot-30hz", "--boot-30hz"), "once with launch"),
             (("probe", "--core-lto"), "with install or launch"),
             (("launch", "--core-lto", "--core-lto"), "full option name once"),
             (("launch", "--core-lto", "--fex-lifetime"), "not allowed"),
@@ -309,6 +312,19 @@ class Window1080ConfigTest(unittest.TestCase):
                         source.replace(b"DEBUG=info", b"DEBUG=warn"), source.replace(b"msfs-vkd3d", b"other")):
             with self.assertRaises(ValueError):
                 window.shortcut(invalid, memory_trace=True)
+
+    def test_boot_rate_is_launch_only_and_rejects_existing_limits(self):
+        base = window.shortcut(DESKTOP, wsi=True, pace=True)
+        trial = window.shortcut(DESKTOP, wsi=True, pace=True, boot_30hz=True)
+        self.assertEqual(trial.replace(b" VKD3D_FRAME_RATE=30", b""), base)
+        self.assertNotIn(b"FRAME_RATE", base)
+        for name in (b"VKD3D_FRAME_RATE", b"vkd3d_frame_rate"):
+            with self.assertRaisesRegex(ValueError, "FRAME_RATE"):
+                window.shortcut(DESKTOP.replace(b"envVars=", b"envVars=" + name + b"=45 "))
+        for kw in ({}, dict(wsi=True, pace=True), dict(wsi=True, pace=True, gpu_color=True,
+                                                        conversion_meta=True, four_images=True)):
+            with self.assertRaisesRegex(ValueError, "Boot rate"):
+                window.launch(boot_30hz=True, **kw)
 
     def test_blit_timing_only_uses_private_wsi_log(self):
         options = rb"VKD3D_CONFIG=no_upload_hvv VKD3D_DEBUG=info VKD3D_LOG_FILE=C:\stratos-xr\msfs-vkd3d.log "

@@ -91,6 +91,8 @@ def environment_keys(fields):
         if key in keys:
             raise ValueError("Duplicate environment setting")
         keys.add(key)
+    if b"VKD3D_FRAME_RATE" in keys:
+        raise ValueError("Existing VKD3D_FRAME_RATE override")
     if SWAPCHAIN_IMAGES in keys:
         raise ValueError("Existing VKD3D_SWAPCHAIN_IMAGES override")
     return keys
@@ -177,7 +179,7 @@ def require_gpu_queue(gpu_queue, wsi, pace, *, alloc_stats=False, blit_timing=Fa
 
 def shortcut(original, *, wsi=False, pace=False, alloc_stats=False, gpu_queue=False, memory_trace=False, four_images=False,
              blit_timing=False, profiled=False, prefer_sysmem=False, cache_stats=False, link_stats=False,
-             fex_collect=None, scratch_stats=False, cmdpool_trim=None, texture_shadow=False):
+             fex_collect=None, scratch_stats=False, cmdpool_trim=None, texture_shadow=False, boot_30hz=False):
     require_scratch_experiment(cmdpool_trim, texture_shadow, scratch_stats, fex_collect=fex_collect,
                                cache_stats=cache_stats, link_stats=link_stats, memory_trace=memory_trace)
     require_scratch_stats(scratch_stats, alloc_stats, wsi, pace, gpu_queue=gpu_queue, blit_timing=blit_timing,
@@ -212,6 +214,10 @@ def shortcut(original, *, wsi=False, pace=False, alloc_stats=False, gpu_queue=Fa
     trace = b" VKD3D_WINDOW_WSI=1" if wsi else b""
     if pace:
         trace += b" VKD3D_WINDOW_PACE=1"
+    if boot_30hz:
+        if not (wsi and pace):
+            raise ValueError("Boot rate experiment needs paced WSI")
+        trace += b" VKD3D_FRAME_RATE=30"
     if alloc_stats:
         trace += b" " + ALLOC_STATS_MARKER + b"=1"
     if cmdpool_trim is not None:
@@ -535,7 +541,7 @@ mv {path} "$dest/"
 
 def launch(*, wsi=False, pace=False, control=False, alloc_stats=False, scratch_stats=False,
            gpu_queue=False, sync_normal=False, conversion_trace=False,
-           conversion_meta=False, heap_sample=False, memory_trace=False, gpu_color=False, fex_lifetime=False, core_lto=False, steam_tray=False,
+           conversion_meta=False, heap_sample=False, memory_trace=False, gpu_color=False, fex_lifetime=False, core_lto=False, steam_tray=False, boot_30hz=False,
            helper_mib=None, four_images=False, blit_timing=False, profiled=False, cache_stats=False, link_stats=False,
            l1_layout=False, tray_clock=False, prefer_sysmem=False, pace_2816=False, pace_tail=False, fex_collect=None,
            cmdpool_trim=None, texture_shadow=False):
@@ -543,6 +549,8 @@ def launch(*, wsi=False, pace=False, control=False, alloc_stats=False, scratch_s
                                fex_collect=fex_collect, helper_mib=helper_mib, cache_stats=cache_stats,
                                link_stats=link_stats, l1_layout=l1_layout, memory_trace=memory_trace,
                                conversion_trace=conversion_trace, heap_sample=heap_sample, tray_clock=tray_clock)
+    if boot_30hz and (not (wsi and pace and conversion_meta and gpu_color) or four_images or sync_normal):
+        raise ValueError("Boot rate experiment requires --pace --wsi --conversion-meta --gpu-color and normal image count")
     if heap_sample and (not conversion_meta or not gpu_color or conversion_trace):
         raise ValueError("Heap samples require --conversion-meta and --gpu-color")
     require_scratch_stats(scratch_stats, alloc_stats, wsi, pace, control=control, gpu_queue=gpu_queue,
@@ -563,7 +571,7 @@ def launch(*, wsi=False, pace=False, control=False, alloc_stats=False, scratch_s
     original = private("cat " + DESKTOP + "StratosView.desktop")
     if base != shortcut(original):
         raise ValueError("Benchmark shortcut changed")
-    if any((alloc_stats, gpu_queue, four_images, blit_timing, profiled, prefer_sysmem, cache_stats, link_stats,
+    if any((boot_30hz, alloc_stats, gpu_queue, four_images, blit_timing, profiled, prefer_sysmem, cache_stats, link_stats,
             fex_collect is not None)):
         check_container_overrides(profiled=profiled, prefer_sysmem=prefer_sysmem, gpu_queue=gpu_queue)
     raw = private(f'cat "{CFG}"')
@@ -577,7 +585,7 @@ def launch(*, wsi=False, pace=False, control=False, alloc_stats=False, scratch_s
         target = f"{SYSTEM32}/{name}"
         private(LOCAL_PREFIX + f'test ! -L {target}; test "$(sha256sum {target} | cut -d" " -f1)" = {expected}')
     # Measurement flags live only in this launch's private hardware profile.
-    instance = shortcut(original, wsi=wsi, pace=pace, alloc_stats=alloc_stats, gpu_queue=gpu_queue, memory_trace=memory_trace,
+    instance = shortcut(original, wsi=wsi, pace=pace, boot_30hz=boot_30hz, alloc_stats=alloc_stats, gpu_queue=gpu_queue, memory_trace=memory_trace,
                         four_images=four_images, blit_timing=blit_timing, profiled=profiled, prefer_sysmem=prefer_sysmem,
                         cache_stats=cache_stats, link_stats=link_stats, fex_collect=fex_collect,
                         scratch_stats=scratch_stats, cmdpool_trim=cmdpool_trim, texture_shadow=texture_shadow)
@@ -668,6 +676,8 @@ if __name__ == "__main__":
                         help="extend the allocation diagnostic to 2816 MiB of billed requests")
     parser.add_argument("--gpu-queue", action="store_true",
                         help="use the pinned graphics queue diagnostic with install or launch --pace --wsi")
+    parser.add_argument("--boot-30hz", action="store_true",
+                        help="temporary 30 FPS limit for this entire boot diagnostic process, never use for FPS tests")
     fex_options = parser.add_mutually_exclusive_group()
     fex_options.add_argument("--helper-mib", type=int, choices=(32, 64),
                              help="require the helper FEX build and set the WebHelper JIT size target")
@@ -710,6 +720,8 @@ if __name__ == "__main__":
     parser.add_argument("--turnip-prefer-sysmem", action="store_true",
                         help="prefer system-memory rendering in Turnip autotune for this launch")
     args = parser.parse_args()
+    if args.boot_30hz and (sys.argv[1:].count("--boot-30hz") != 1 or args.action != "launch"):
+        parser.error("--boot-30hz requires its full option name once with launch")
     if args.core_lto and (sys.argv[1:].count("--core-lto") != 1 or args.action not in ("install", "launch")):
         parser.error("--core-lto requires its full option name once with install or launch")
     if args.cmdpool_trim is not None or args.texture_shadow:
@@ -788,7 +800,7 @@ if __name__ == "__main__":
                    sync_normal=args.sync_normal, pace_2816=args.pace_2816, pace_tail=args.pace_tail,
                    conversion_trace=args.conversion_trace, conversion_meta=args.conversion_meta, heap_sample=args.heap_sample,
                    memory_trace=args.memory_trace, gpu_color=args.gpu_color, fex_lifetime=args.fex_lifetime,
-                   steam_tray=args.steam_tray, helper_mib=args.helper_mib, four_images=args.four_images,
+                   steam_tray=args.steam_tray, boot_30hz=args.boot_30hz, helper_mib=args.helper_mib, four_images=args.four_images,
                    blit_timing=args.blit_timing, profiled=args.turnip_profiled, prefer_sysmem=args.turnip_prefer_sysmem, cache_stats=args.cache_stats,
                    link_stats=args.link_stats, l1_layout=args.l1_layout, tray_clock=args.tray_clock,
                    fex_collect=args.fex_collect, core_lto=args.core_lto, cmdpool_trim=args.cmdpool_trim, texture_shadow=args.texture_shadow)
