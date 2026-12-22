@@ -1,0 +1,187 @@
+--- /dev/null
++++ b/libs/vkd3d/window_headroom.h
+@@ -0,0 +1,62 @@
++#ifndef VKD3D_WINDOW_HEADROOM_H
++#define VKD3D_WINDOW_HEADROOM_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#define WINDOW_HEADROOM_BEGIN (1536ull << 20)
++#define WINDOW_HEADROOM_END (2816ull << 20)
++#define WINDOW_HEADROOM_MIN_BYTES (16ull << 20)
++#define WINDOW_HEADROOM_RESERVE (256ull << 20)
++#define WINDOW_HEADROOM_STEP_MS 100u
++#define WINDOW_HEADROOM_SHADOW_LIMIT_MS 3000u
++
++struct window_headroom
++{
++    uint64_t bytes;
++    uint32_t samples;
++};
++
++struct window_headroom_sample
++{
++    uint64_t before_bytes;
++    uint32_t index;
++};
++
++/* Caller serializes this alongside the original pacing reservation. The
++ * independent byte count continues past the pace limit and saturates safely. */
++static inline struct window_headroom_sample window_headroom_track(struct window_headroom *state, uint64_t size)
++{
++    struct window_headroom_sample sample = {0};
++    uint64_t before = state->bytes;
++
++    state->bytes += size < WINDOW_HEADROOM_END - before ? size : WINDOW_HEADROOM_END - before;
++    if (before < WINDOW_HEADROOM_END && state->bytes > WINDOW_HEADROOM_BEGIN && size >= WINDOW_HEADROOM_MIN_BYTES)
++    {
++        sample.before_bytes = before;
++        sample.index = ++state->samples;
++    }
++
++    return sample;
++}
++
++/* A zero or out-of-range budget indicates unavailable data. Heap usage at
++ * or above a valid budget is a real zero-headroom observation. */
++static inline bool window_headroom_remaining(uint32_t heaps, uint64_t heap_size, uint64_t budget,
++        uint64_t usage, uint64_t *remaining)
++{
++    *remaining = 0;
++    if (heaps != 1 || !budget || budget > heap_size)
++        return false;
++
++    if (budget > usage)
++        *remaining = budget - usage;
++    return true;
++}
++
++static inline bool window_headroom_would_wait(uint64_t remaining, uint64_t request)
++{
++    return remaining < request || remaining - request < WINDOW_HEADROOM_RESERVE;
++}
++
++#endif
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -4374,6 +4374,7 @@
+ };
+
+ #ifdef _WIN32
++#include "window_headroom.h"
+ #include "window_pace.h"
+ #endif
+
+@@ -4381,7 +4382,9 @@
+ {
+ #ifdef _WIN32
+     bool window_pace_enabled;
++    bool window_headroom_enabled;
+     struct window_pace window_pace;
++    struct window_headroom window_headroom;
+ #endif
+
+     /* Includes normal system memory, but also resizable BAR memory.
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -9777,9 +9777,12 @@
+         char enabled[16];
+
+         memset(&info->window_pace, 0, sizeof(info->window_pace));
++        memset(&info->window_headroom, 0, sizeof(info->window_headroom));
+         info->window_pace_enabled =
+                 vkd3d_get_env_var("VKD3D_WINDOW_PRESENT", enabled, sizeof(enabled)) && !strcmp(enabled, "1") &&
+                 vkd3d_get_env_var("VKD3D_WINDOW_PACE", enabled, sizeof(enabled)) && !strcmp(enabled, "1");
++        info->window_headroom_enabled = info->window_pace_enabled &&
++                vkd3d_get_env_var("VKD3D_WINDOW_HEADROOM", enabled, sizeof(enabled)) && !strcmp(enabled, "1");
+         if (info->window_pace_enabled)
+             INFO("Window allocation pacing enabled.\n");
+     }
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -1276,6 +1276,59 @@
+     return false;
+ }
+
++#ifdef _WIN32
++static uint32_t window_headroom_shadow_spent_ms;
++
++static uint32_t vkd3d_window_headroom_shadow_reserve(void)
++{
++    uint32_t old, observed;
++
++    old = vkd3d_atomic_uint32_load_explicit(&window_headroom_shadow_spent_ms, vkd3d_memory_order_relaxed);
++    while (old <= WINDOW_HEADROOM_SHADOW_LIMIT_MS - WINDOW_HEADROOM_STEP_MS)
++    {
++        observed = vkd3d_atomic_uint32_compare_exchange(&window_headroom_shadow_spent_ms, old,
++                old + WINDOW_HEADROOM_STEP_MS, vkd3d_memory_order_relaxed, vkd3d_memory_order_relaxed);
++        if (observed == old)
++            return WINDOW_HEADROOM_STEP_MS;
++        old = observed;
++    }
++
++    return 0;
++}
++
++static void vkd3d_window_headroom_report(struct d3d12_device *device,
++        struct window_headroom_sample sample, VkDeviceSize size)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {0};
++    VkPhysicalDeviceMemoryProperties2 props = {0};
++    bool known = false, would_wait = false;
++    uint32_t would_request_ms = 0;
++    uint64_t remaining = 0;
++
++    if (device->vk_info.EXT_memory_budget && vk_procs->vkGetPhysicalDeviceMemoryProperties2 &&
++            device->memory_properties.memoryHeapCount == 1)
++    {
++        budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
++        props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
++        props.pNext = &budget;
++        VK_CALL(vkGetPhysicalDeviceMemoryProperties2(device->vk_physical_device, &props));
++        known = window_headroom_remaining(props.memoryProperties.memoryHeapCount, props.memoryProperties.memoryHeaps[0].size,
++                budget.heapBudget[0], budget.heapUsage[0], &remaining);
++    }
++
++    /* DXGI's resize path can hold its buffer lock across this allocation.
++     * Record a hypothetical first wait without delaying that caller. */
++    if (known && (would_wait = window_headroom_would_wait(remaining, size)))
++        would_request_ms = vkd3d_window_headroom_shadow_reserve();
++
++    INFO("Window allocation headroom: sample=%u before_bytes=%"PRIu64" size_bytes=%"PRIu64" budget_known=%u "
++            "headroom_bytes=%"PRIu64" would_wait=%u would_request_ms=%u wait_ms=0.\n",
++            sample.index, sample.before_bytes, size, (unsigned int)known, remaining,
++            (unsigned int)would_wait, would_request_ms);
++}
++#endif
++
+ static bool d3d12_device_aligns_bda_64k(struct d3d12_device *device)
+ {
+     /* Only seems to affect Turnip for now at least.
+@@ -1490,18 +1543,24 @@
+         if (device->memory_info.window_pace_enabled)
+         {
+             struct vkd3d_memory_info *memory = &device->memory_info;
++            const bool observe = memory->window_headroom_enabled && !vkd3d_is_imported_allocation(info);
++            struct window_headroom_sample sample = {0};
+             uint32_t wait_ms, spent_ms;
+
+             pthread_mutex_lock(&memory->budget_lock);
+             wait_ms = window_pace_reserve(&memory->window_pace,
+                     vkd3d_get_current_time_ns(), memory_requirements.size);
+             spent_ms = memory->window_pace.spent_ms;
++            if (observe)
++                sample = window_headroom_track(&memory->window_headroom, memory_requirements.size);
+             pthread_mutex_unlock(&memory->budget_lock);
+             if (wait_ms)
+             {
+                 INFO("Window allocation wait %u ms, cumulative %u ms.\n", wait_ms, spent_ms);
+                 Sleep(wait_ms);
+             }
++            if (sample.index)
++                vkd3d_window_headroom_report(device, sample, memory_requirements.size);
+         }
+ #endif
+         hr = vkd3d_allocate_device_memory(device, memory_requirements.size, type_flags,
