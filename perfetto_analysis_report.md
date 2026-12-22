@@ -1645,3 +1645,107 @@ awk 'NR>1 && $1>=47416.45 && $1<=47424.74 {
     last=$1; di=$11-i; do_=$12-o
 } END {if (n) print first,last,lo,di,do_}' build/full/hw44-pressure.log
 ```
+
+## hw45 私有执行页失效与第四组挂载
+
+本节止于第四组挂载结束及其后第一份统计快照 `s019`。Android PID 25569、启动 tick 4806540、Wine PID 1428、Wine TID 1432，Steam 构建 27379955。本地开源 FEX 候选 `build/private-exec-current/fexbuild/Bin/libarm64ecfex.dll` 的 SHA-256 为 `03159f369a4e87c7c4ee9b6da5aaf7f229dadebdf086aac582731a98b343b63a`，匹配采集器 `private-exec` 模式的候选校验值。`s001–s019` 的文件摘要和进程身份通过校验，并均解码出 `exec_pages` 扩展。
+
+第三组挂载报告 9.5814 秒，年龄约 113 秒首次观测到完成。第四组报告 **155.8349 秒**，10:46:00 首次观测到完成，年龄约 266 秒。计入轮询边界误差，第四组完成在年龄 258.99–268.01 秒。按首次观测第三组完成到首次观测第四组完成计算 Android 进程首线程 `schedstat` 的差分。表中余量为取整后的进程年龄差减去运行和就绪等待，包含采样误差及其他未细分时段。Android 首线程的计数不与 Wine TID 直接等同。
+
+| 轮次 | 第三至第四组首次观测年龄（秒） | 第四组报告用时（秒） | Android 首线程运行 / 就绪等待 / 余量（秒） |
+| --- | --- | ---: | --- |
+| hw28，lifetime 与延长节流 | 101–221 | 121.3344 | 81.003 / 23.351 / 15.646 |
+| hw39，core-lto 与普通节流 | 107–354 | 247.6050 | 152.143 / 54.864 / 39.993 |
+| hw44，ProfileStats causes 对照 | 111–455 | 342.7157 | 218.146 / 73.409 / 52.445 |
+| hw45，私有执行页失效 | 113–266 | 155.8349 | 70.175 / 42.145 / 40.680 |
+
+hw45 的第四组报告耗时较 hw44 少 186.8808 秒，较 hw39 少 91.7701 秒，较 hw28 多 34.5005 秒。hw45 的两条挂载完成观测均为 `/top-app`，第四组结束观测的系统可用内存 933 MiB、`SwapFree` 11797 MiB、游戏 `VmSwap` 1899 MiB。压力记录在 BOOTTIME 48186.82–48193.86 秒有 7.04 秒间隙。温度记录曾短暂停顿，只用现有离散采样。10:43:18 热等级仍为 2，10:43:33 观测为 3，不能由此给出主线程的实际频率或连续温度轨迹。
+
+选取年龄近似且都完整处于各自第四组内的区间。两段的线程注册和退役计数均无增量，因而可对各自独立确认的 Wine 主线程做同轮差分。`exec_pages` 及刷新计数是进程级，`CompileBlock` 计时包含等待。
+
+| 轮次与快照 | 进程年龄覆盖（秒） | Wine 主线程 JIT 尝试 / `CompileBlock`（秒） | 局部失效 / 非容量全清 / 私有容量换代 | 累计发出译码字节 |
+| --- | --- | --- | --- | ---: |
+| hw44 `s006→s013` | 118.410–257.270 | 1565027 / 69.446 | 无扩展 / 216 / 12 | 805657008 |
+| hw45 `s008→s018` | 118.740–256.240 | 19466 / 6.219 | 167 / 0 / 0 | 7537472 |
+
+hw45 上述内段记录 167 次状态变更，与 167 次局部失效一致，扩展中的其他计数均无增量。到 `s019`（年龄 269.680–269.960 秒），有 182 次局部失效、1 次非容量全清与 1 次私有容量换代，累计 72898 次 JIT 尝试，最后快照无丢槽。非容量全清与首个已激活事件同段出现。`s018→s019` 跨越第四组完成边界，期间新增一次线程注册和一次退役，长区间的 TID 归属仍按复用防护标记为未验证。内段计数可确认局部失效路径确实执行，并显示本轮翻译工作量大幅下降。前台状态、换页、挂载负载等条件随轮次变化，186.8808 秒的挂载用时差无法单独归给该改动。这些数据不用于完整启动验收。
+
+```bash
+sha256sum build/private-exec-current/fexbuild/Bin/libarm64ecfex.dll
+d=build/full/hw45-stats
+python3 -B scripts/profile_stats_delta.py "$d"/s{001..019}.bin --wine-tid 1432
+python3 -B scripts/profile_stats_delta.py "$d/s008.bin" "$d/s018.bin" --wine-tid 1432
+python3 -B scripts/profile_stats_delta.py build/full/hw44-stats/s{006,013}.bin --wine-tid 1500
+# 未见菜单时，分段工具仍输出挂载边界，并以状态 2 返回未验证
+python3 -B scripts/boot_stages.py build/full/hw45.json --watch build/pages/hw45.log
+```
+
+### 历史 hw39 启动早期 Perfetto 对照
+
+同一台机器的 `hw39-init.pftrace` 用 Perfetto v59.1-1e9c61e98 复算。Android 主线程 `utid` 唯一，共一场 perf 会话和 488 个不同时间戳，两个 BOOTTIME 快照均为零偏移，解析器无正值非 info 统计。进程年龄 16.742–21.711 秒内，有 480 个匿名用户态叶帧和 8 个内核叶帧，488 个均带 `unwind_error`，没有可确认为 FEX 或 Wine 库的映射标签。CPU 0–5 的样本数分别为 47、43、70、71、147、110。487 对相邻记录中 364 对位于不同 CPU，约 74.7%。约 10 毫秒间隔的采样能够观察相邻采样点换核，不能重建迁移次数、代价或确认匿名用户态代码的归属。
+
+早期轮询中，hw39 和 hw44 的 2–54 秒分别运行 49.601 / 49.756 秒、就绪等待 0.980 / 0.762 秒。hw45 的近似区间为 3–55 秒，运行 49.800 秒、就绪等待 0.830 秒，游戏 `VmSwap` 期初期末均为零。hw45 `s001→s003` 覆盖年龄约 23–51 秒，新增 JIT 尝试为零。三轮的早期首线程都已接近用满一核，现有证据不支持把前约 50 秒主要归因于调度排队或新翻译。温度记录里的 CPU0 频率不能代表这些采样覆盖的所有核，且无主线程 IPC 数据。
+
+原查询只输出映射类别和计数，未导出路径、地址、指令或调用栈。以下离线复算不需要设备。进程年龄以该轮创建 tick 的 BOOTTIME 下界计算，误差不足 10 毫秒。
+
+```bash
+trace_processor --version
+trace_processor query --no-agent --format csv build/window/hw39-init.pftrace -f /dev/stdin <<'SQL'
+WITH target AS (
+  SELECT s.ts, s.cpu, s.cpu_mode, s.unwind_error,
+    CASE WHEN s.cpu_mode GLOB '*kernel*' THEN 'kernel'
+         WHEN m.id IS NULL THEN 'no_mapping'
+         WHEN m.name GLOB '*FEXMemJIT*' THEN 'FEXMemJIT'
+         WHEN lower(m.name) GLOB '*libarm64ecfex*' OR lower(m.name) GLOB '*fex*.dll*'
+           OR lower(m.name) GLOB '*fex*.so*' THEN 'FEX_library'
+         WHEN lower(m.name) GLOB '*ntdll.dll*' OR lower(m.name) GLOB '*ntdll.so*'
+           OR lower(m.name) GLOB '*kernelbase.dll*' OR lower(m.name) GLOB '*kernel32.dll*'
+           OR lower(m.name) GLOB '*libwine.so*' THEN 'Wine_libraries'
+         WHEN lower(m.name) GLOB '*/libc.so' OR lower(m.name) GLOB '*/libm.so'
+           OR lower(m.name) GLOB '*/libdl.so' OR lower(m.name) GLOB '*/linker64' THEN 'bionic'
+         WHEN m.name GLOB '[[]anon:*' OR m.name='' THEN 'anonymous'
+         ELSE 'other' END AS category
+  FROM perf_sample s JOIN thread t USING(utid)
+  LEFT JOIN stack_profile_callsite c ON c.id=s.callsite_id
+  LEFT JOIN stack_profile_frame f ON f.id=c.frame_id
+  LEFT JOIN stack_profile_mapping m ON m.id=f.mapping
+  WHERE t.tid=16243
+)
+SELECT category, cpu_mode, count(*) AS samples, count(DISTINCT cpu) AS cpus, count(unwind_error) AS unwind_errors,
+  round((min(ts)-43781000000000)/1e9,6) AS first_age, round((max(ts)-43781000000000)/1e9,6) AS last_age
+FROM target GROUP BY category,cpu_mode ORDER BY samples DESC;
+SELECT count(*) AS clocks, max(abs(ts-clock_value)) AS max_error_ns FROM clock_snapshot WHERE clock_name='BOOTTIME';
+SELECT count(*) AS errors FROM stats WHERE severity<>'info' AND value>0;
+WITH m AS (
+  SELECT s.cpu, lag(s.cpu) OVER(ORDER BY s.ts) AS prev_cpu,
+    s.ts-lag(s.ts) OVER(ORDER BY s.ts) AS interval_ns
+  FROM perf_sample s JOIN thread t USING(utid) WHERE t.tid=16243
+)
+SELECT cpu,count(*) AS n,sum(cpu!=prev_cpu) AS changed_from_previous_sample,
+  round(max(interval_ns)/1e6,3) AS max_interval_ms FROM m GROUP BY cpu ORDER BY cpu;
+SELECT count(DISTINCT utid) AS threads,count(DISTINCT s.ts) AS sample_times,
+  count(DISTINCT s.perf_session_id) AS sessions,count(*) AS samples
+FROM perf_sample s JOIN thread t USING(utid) WHERE tid=16243;
+SQL
+```
+
+## hw45 挂载后视频路径、内存与启动结果
+
+窗口与覆盖。10:41:35 左右创建游戏。前台 AceApp 1920×1080。约第 77 秒核实 Qualcomm c2.qti.avc.decoder 输出至少 70 帧。另观察到 Adreno 3840×2160 NV12→BGRA。第 103 秒左右 2% 注册包。约第 274 秒 27% 加载模拟对象 140/1229，消息泵探针超时。约第 323 秒 50% 加载模拟对象 1229/1229。屏幕内容不随报告导出。约第 462 秒未见 Start 或可用主菜单。10:49:16.804 Android lmkd 记录应用 LOW_MEMORY，原因是低水位与 46% thrashing。末段 GfxTotal 峰值 3757964 KiB。未完成，不能把退出时间计作加载成绩。没有运行 VR、地图或飞行测帧。
+
+在进程 /proc/25569/task/*/stat 去掉 PID 与括号内的 comm 后，余下字段的第 8 项为 minflt，第 10 项为 majflt。两次约 6.1 秒间隔的抽样中，有 133 个匹配 TID，合计增长 890262 次轻缺页。27034 的 wine_threadpool 增长 879502 次，重缺页增量为零。此后 10:47:45–52 独立采样同一 TID 时，minflt 从 32037768 增长到 32898926，majflt 保持 18341，syscr/syscw 保持 5/6，read_bytes/write_bytes 保持 79704064/0，CPU 增量约 1.38 秒。范围相邻，不把三段数据当作同步测量。轻缺页数不能直接换算成物理内存或外存流量。进程级 stat 与单独 task/25569/stat 分开记录。两者读 schedstat 都是初始线程。
+
+```sh
+awk '$1==1 && NF==5 {m[$2]=$3} $1==2 && $2 in m {n++; f+=$3-m[$2]; if ($2==27034) w=$3-m[$2]} END {print n,f,w}' build/full/hw45-world-faults.tsv
+adb shell getprop security.perf_harden
+python3 -B scripts/record_boot_profile.py build/full/hw45.json build/window/hw45-worldpmu.pftrace --sched --memory
+adb shell getprop security.perf_harden
+python3 -B scripts/boot_profile.py --trace-processor "$SKILL_ROOT/bin/trace_processor" build/full/hw45.json build/pages/hw45.log build/window/hw45-worldpmu.pftrace
+trace_processor query --no-agent --format csv build/window/hw45-worldpmu.pftrace "SELECT s.perf_session_id AS session,CASE WHEN m.name GLOB '*/libc.so' THEN coalesce(f.name,'libc') WHEN m.name GLOB '*libarm64ecfex*' THEN 'FEX' WHEN m.name GLOB '*ntdll*' THEN 'ntdll' WHEN m.name GLOB '*/libvulkan*' THEN 'vulkan' WHEN m.name GLOB '*kernel*' THEN 'kernel' WHEN coalesce(m.name,'')='' THEN 'anonymous' ELSE 'other' END AS region,count(*) AS n,count(s.unwind_error) AS errors FROM perf_sample s JOIN thread t USING(utid) LEFT JOIN stack_profile_callsite c ON c.id=s.callsite_id LEFT JOIN stack_profile_frame f ON f.id=c.frame_id LEFT JOIN stack_profile_mapping m ON m.id=f.mapping WHERE t.tid=27034 GROUP BY 1,2 ORDER BY 3 DESC LIMIT 15"
+trace_processor query --no-agent --format csv build/window/hw45-worldpmu.pftrace "WITH RECURSIVE a(cs,dep) AS (SELECT s.callsite_id,0 FROM perf_sample s JOIN thread t USING(utid) WHERE t.tid=27034 UNION ALL SELECT x.parent_id,dep+1 FROM a JOIN stack_profile_callsite x ON x.id=a.cs WHERE dep<7 AND x.parent_id IS NOT NULL) SELECT dep,CASE WHEN m.name GLOB '*/libc.so' THEN coalesce(f.name,'libc') WHEN m.name GLOB '*libarm64ecfex*' THEN 'FEX' WHEN m.name GLOB '*ntdll*' THEN 'ntdll' WHEN m.name GLOB '*vkd3d*' OR m.name GLOB '*d3d12core*' THEN 'vkd3d' WHEN m.name GLOB '*libvulkan*' THEN 'vulkan' WHEN m.name GLOB '*wine*so' THEN 'Wine' WHEN m.name GLOB '*kernel*' THEN 'kernel' WHEN coalesce(m.name,'')='' THEN 'anonymous' ELSE 'other' END AS region,count(*) AS n FROM a JOIN stack_profile_callsite c ON c.id=a.cs JOIN stack_profile_frame f ON f.id=c.frame_id JOIN stack_profile_mapping m ON m.id=f.mapping GROUP BY 1,2 ORDER BY 1,3 DESC"
+trace_processor query --no-agent --format csv build/window/hw45-worldpmu.pftrace "SELECT CASE WHEN m.name GLOB '*/winegstreamer.so' THEN 'winegstreamer.so' WHEN m.name GLOB '*/winevulkan.so' THEN 'winevulkan.so' WHEN m.name GLOB '*/ntdll.so' THEN 'ntdll.so' WHEN m.name GLOB '*/libwine*' THEN 'libwine' ELSE 'other' END AS library, CASE WHEN m.name GLOB '*/winegstreamer.so' OR m.name GLOB '*/winevulkan.so' OR m.name GLOB '*/ntdll.so' THEN coalesce(nullif(f.name,''),printf('0x%x', f.rel_pc)) ELSE '-' END AS site,count(*) FROM perf_sample s JOIN thread t USING(utid) JOIN stack_profile_callsite b ON b.id=s.callsite_id JOIN stack_profile_callsite c ON c.id=b.parent_id JOIN stack_profile_frame f ON f.id=c.frame_id JOIN stack_profile_mapping m ON m.id=f.mapping WHERE t.tid=27034 GROUP BY 1,2"
+sha256sum build/mf/gst/lib/wine/aarch64-unix/winegstreamer.so
+llvm-objdump -d --start-address=0x2aaec --stop-address=0x2ab10 build/mf/gst/lib/wine/aarch64-unix/winegstreamer.so
+```
+
+Perfetto v59.1，进程年龄 387.082–392.068 秒，双 BOOTTIME 偏移为 0，3262 个全局性能样本，399825 条调度记录，错误或丢失统计为 0。采集前后 perf_harden 均为 1。按 TID 27034，两个独立采样流的叶子各有 41/42 与 54/54 个样本在 libc 的 __memmove_aarch64_nt，无展开错误。直接调用者均为 winegstreamer.so 的相对位置 0x2aafc。此处只是对热点位置的交叉核实，两个流不可合并计算 IPC 或墙钟占比。独立容器 Proton 模块和本地 ELF 的 SHA-256 均为 `1f16aa3cbabedc84ed312190566132ed84fac85a3fcb2aa3bdf7a8b4ecee29fb`。该位置是开源 wg_parser_stream_copy_buffer 内的 memcpy，不能单凭这个样本确定 PE 调用者或断言它引发 LMKD。下一步单独评估视频帧目标缓冲的分配和复用。
