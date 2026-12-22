@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Capture two independent Android PMU sample streams for one verified game run."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+if __package__:
+    from . import boot_compare, pico_boot
+else:
+    import boot_compare
+    import pico_boot
+
+
+def config(pid, sched):
+    if type(pid) is not int or not 0 < pid < 2**31:
+        raise ValueError("Invalid target PID")
+    text = "duration_ms: 5000\nbuffers { size_kb: 2048 fill_policy: DISCARD }\n"
+    # Independent leaders work on PICO where follower events produced an empty trace.
+    for counter in ("HW_CPU_CYCLES", "HW_INSTRUCTIONS"):
+        text += f"""data_sources {{ config {{
+  name: "linux.perf"
+  target_buffer: 0
+  perf_event_config {{
+    timebase {{ frequency: 47 counter: {counter} }}
+    callstack_sampling {{ scope {{ target_pid: {pid} }} }}
+  }}
+}} }}
+"""
+    if sched:
+        text += """buffers { size_kb: 8192 fill_policy: RING_BUFFER }
+data_sources { config {
+  name: "linux.ftrace"
+  target_buffer: 1
+  ftrace_config {
+    ftrace_events: "sched/sched_switch"
+    ftrace_events: "sched/sched_waking"
+    ftrace_events: "power/cpu_frequency"
+    compact_sched { enabled: true }
+  }
+} }
+"""
+    return text
+
+
+def verify(adb, run):
+    identity = pico_boot.read_identity(adb, run["pid"])
+    status = pico_boot.observe(identity, pico_boot.read_clock(adb))
+    expected = pico_boot.boot_record(status, run["cache_state"])
+    for key in ("pid", "start_ticks", "build_id", "clock", "process_created"):
+        if run.get(key) != expected[key]:
+            raise ValueError(f"Game run changed or boot record mismatch ({key})")
+    if pico_boot.shell(adb, "getprop security.perf_harden").strip() != b"1":
+        raise ValueError("Expected original PICO profiling policy")
+    return status["observed"]
+
+
+def record(adb, run, output, sched):
+    boot_compare.read_run(run, boot_compare.PICO)
+    if type(run.get("start_ticks")) is not int or output.suffix != ".pftrace":
+        raise ValueError("Provide a complete process identity and new .pftrace output")
+    pbtxt = config(run.get("pid"), sched)
+    if any(output.with_suffix(ext).exists() for ext in (".pbtxt", ".pftrace", ".capture.json")):
+        raise FileExistsError("Choose a fresh trace name")
+    before = verify(adb, run)
+    with output.with_suffix(".pbtxt").open("x") as f:
+        f.write(pbtxt)
+    proc = subprocess.run(adb + ["shell", "-T", "perfetto --txt -c - -o -"],
+                          input=pbtxt.encode(), capture_output=True, timeout=25, check=True)
+    after = verify(adb, run)
+    if after["earliest_ns"] <= before["latest_ns"] or len(proc.stdout) < 4096:
+        raise ValueError("No substantial Perfetto output or inconsistent device clock")
+    with output.open("xb") as f:
+        f.write(proc.stdout)
+    meta = {key: run[key] for key in ("pid", "start_ticks", "build_id", "clock")}
+    meta.update(before=before, after=after, bytes=len(proc.stdout), sched=sched)
+    with output.with_suffix(".capture.json").open("x") as f:
+        json.dump(meta, f, indent=2)
+        f.write("\n")
+    return meta
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("boot", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--serial", default=os.environ.get("ANDROID_SERIAL"))
+    parser.add_argument("--sched", action="store_true", help="include device scheduling in a separate buffer")
+    args = parser.parse_args()
+    if not args.serial:
+        parser.error("Select a device using ANDROID_SERIAL or --serial")
+    os.umask(0o077)
+    try:
+        meta = record(["adb", "-s", args.serial], boot_compare.load_json(args.boot), args.output, args.sched)
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
+        sys.exit(f"boot profile: {exc}")
+    print(json.dumps(meta))
+    print("Captured. Verify per-event coverage before using the trace.", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

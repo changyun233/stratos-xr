@@ -1380,3 +1380,62 @@ python3 -B scripts/turnip_draw.py series build/turnip-pressure-review/draw
 ```
 
 在 low 负载的四次配对中，每次先取 8 轮 GPU 均值的中位数，默认都较低。以 192 帧的算术平均值复算，第一次 prefer_gmem 用 0.2810 毫秒，快于默认的 0.2919 毫秒。其余三组以及同组 bandwidth 均慢于默认。high 负载默认四次平均 2.1872 毫秒，bandwidth 和 prefer_gmem 分别为 2.4556、2.3377 毫秒。所有数据都不含实际游戏和窗口呈现。
+
+## hw38 完整启动及 100 秒目标
+
+08:57:37，PID 9661，起始 tick 4182852，Wine PID 1328。使用 lifetime、三图、基础分配节流、WSI、纹理分配观测和硬件 AVC / Adreno 转色。08:59:27 已确认 c2.qti.avc.decoder 输出至少 552 帧。第三组 8.2779 秒，第四组 294.1908 秒，首次观察完成时进程年龄 113、404 秒。区间内主线程累计运行 178.132 秒、就绪等待 64.866 秒，余 48.002 秒。按两个挂载**首见**时刻计算，hw28 这三项是 81.003、23.351、15.646 秒。不同运行的负载和前台状态有差别。
+
+```sh
+python3 -B scripts/window_1080.py install --fex-lifetime --texture-shadow --scratch-stats --alloc-stats --pace --wsi
+python3 -B scripts/window_1080.py launch --steam-tray --fex-lifetime --texture-shadow --scratch-stats --alloc-stats --pace --wsi --gpu-color --conversion-meta
+python3 -B scripts/window_landmarks.py build/full/hw38-pressure.log --boot-record build/full/hw38.json --vfs4-min-boottime 42225.52
+python3 -B scripts/boot_stages.py build/full/hw38-complete.json --watch build/pages/hw38.log --host build/full/host2.json
+```
+
+240 对纹理与暂存池样本中目标线性纹理提交路径计数为零。1180 条分配行记录的峰值 2370550400 字节，没有最终销毁行。GfxTotal 约 2800 MiB 时仍有约 506 MiB 可用，之前 15 秒的换入约 4985 页/秒。该轮成功，说明过去成功组与失败组的可用内存范围不能视作固定阈值。进程年龄约 598 秒附近压力记录有约 22.45 秒缺口。09:08:40 已经看到 Start，09:09:15 确认地球背景、按钮和前台响应，窗口响应 17 毫秒。完整启动为 **683.77–697.87 秒**，含等待，未达到 100 秒。独立主机 2 倍目标缺主机完整菜单证据。[分段和验收](docs/BOOT_STAGES.md)
+
+变更优先级前已各测 120 秒，验收文件为本地 build/full/hw38suite.json。菜单 1374 个间隔，平均 11.441 FPS，最慢 344 个共 34.4878367 秒，9.975 FPS。Cessna 172 Skyhawk G1000 Cargo 全局自由飞行地图 1522 个间隔，平均 12.673 FPS，最慢 381 个共 38.1671847 秒，9.982 FPS。两组均未达标。窗口在前台，停下操作一段时间后呈现转为约 10 Hz。无模拟输入或合成帧。09:19:38 游戏正常退出，09:19:41 云同步成功。后续优先测试加载，不进入飞行或 VR。
+
+## 启动前段的 FEX 采样
+
+按每轮 PBtxt 中明确的目标进程编号筛选主线程，以 [window_init_samples.sql](tools/xr/window_init_samples.sql) 分组，不读取指令或游戏数据。Perfetto trace_processor v59.1，99 Hz、5 秒。匿名区间长度仅作分类，不能由此判断具体代码功能。
+
+```sh
+for x in hw9-init view-init hw15-init hw20-init hw39-init;do
+    p=$(grep -oE 'target_pid: [0-9]+' build/window/$x.pbtxt|cut -d' ' -f2)
+    echo "$x $p"
+    trace_processor query --format csv "build/window/$x.pftrace" "$(sed -e '/^--/d' -e s/TIDHERE/$p/ tools/xr/window_init_samples.sql)" 2>/dev/null
+done
+```
+
+hw9-init、view-init、hw15-init、hw39-init 的主线程分别有 491、481、489、488 个样本，均落在 16380 KiB 匿名映射。hw20-init 卡住的短片段里 445 个样本中 412 个在 ntdll，28 个在 libc，其余 5 个分散在更小的匿名映射。正常轮早期不能用卡住轮次的 ntdll 热点解释。合并优化版的独立[算术与工作线程探针](docs/WINDOW_TRANSLATION_MEMORY.md#独立验证及游戏启动对照)不能代替完整的游戏启动计时。
+
+## hw39 合并优化版及 Android 性能工具验证
+
+09:30:10，进程 16243，创建 tick 4378100，Wine 进程 1380。使用 [core-lto](docs/WINDOW_TRANSLATION_MEMORY.md#独立验证及游戏启动对照)、原三图及节流，未启用纹理观测。游戏 1920×1080，认证 22/22 时约 88 秒。09:31:45 c2.qti.avc.decoder 至少 512 帧，四秒后 Adreno 转换至少 600 帧 3840×2160 NV12 至 BGRA。第三组 7.5377 秒，第四组 247.6050 秒，轮询首见年龄分别为 107、354 秒。主线程累计运行差 152.143 秒，就绪等待差 54.864 秒。09:36:15 看到 SimObjects 622/1229。首见 Start 在 549.15–551.68 秒，点击和前后观察全部计入，最后看到地球背景和按钮，前台 25 毫秒响应。完整启动 **569.92–579.15 秒**。相邻两轮有诊断选项与换页状态差异，不能把下降全部归于合并优化。09:44:33 游戏退出码 0，09:44:37 云同步完成。
+
+```sh
+python3 -B scripts/boot_stages.py build/full/hw39-complete.json --watch build/pages/hw39.log --marks build/full/hw39-marks.json --host build/full/host2.json
+for x in init middle later world; do
+    python3 build/xr/record_android_trace -u -n -c build/window/hw39-$x.pbtxt -o build/window/hw39-$x.pftrace
+done
+python3 build/xr/record_android_trace -u -n -c configs/vr-perfetto.pbtxt -o build/window/hw39-mount.pftrace
+trace_processor query --format csv build/window/hw39-mount.pftrace -f tools/xr/pressure.sql
+python3 -B scripts/fex_samples.py build/core-lto-current/fexbuild/Bin/libarm64ecfex.dll 16243 0x6ffc411000 build/window/hw39-{middle,later,world}.pftrace
+```
+
+采集命令分开执行，每个阶段只取一次，重测需要新的文件名和当轮 PID。确认本机构建 FEX 执行映射长 0x22d000。挂载期 5.42 秒调度观测中，主线程运行 4.075 秒，就绪 0.824 秒，渲染线程运行 4.150 秒。独立的两次 99 Hz 采样中，主线程 FEX 叶帧 200/359、200/320，其中寄存器分配 37、23 个。挂载后采样仅 9/174 在 FEX 本体，主要为返回入口。不能把匿名映射中执行已翻译代码的耗时算在编译器里。
+
+### 采样器在本机的边界
+
+设备 API 36，调试 APK 可分析。参考 [Simpleperf Android 16 手册](https://android.googlesource.com/platform/system/extras/%2Bshow/android16-release/simpleperf/doc/executable_commands_reference.md)，尝试主线程 3 秒用户态 stat。输出了计数，另出现 8 条 workload.cpp 的子命令错误。Android 16 的 [cmd_stat.cpp](https://android.googlesource.com/platform/system/extras/+/refs/heads/android16-release/simpleperf/cmd_stat.cpp) 在关闭事件后调用 CheckHardwareCounterMultiplexing，逐核另建短命令。应用 UID 不允许创建该命令。原计数没有用于比较。期间发现设备 security.perf_harden 从原来的 1 变为 0，已恢复并复核为 1。没有对更改发生时刻的连续监测。后续采用不更改该值的 Perfetto。PICO CLI 1.0.0 本机提供 [perf live 和 perf trace](https://developer.picoxr.com/document/pico-cli/profiler/)，包级数据不作游戏线程或转译耗时。
+
+[Perfetto 硬件计数采样](https://perfetto.dev/docs/quickstart/callstack-sampling)的同组 followers 在两次试验只得到 730 和 727 字节元数据。单独用硬件周期和指令作 timebase 各有有效样本。改为两个独立 linux.perf 实例，每个 47 Hz，总长 5 秒，使用同一 PID。恢复原保护后复测 hw39-paired 两流各得 1092、1120 条按 CPU 的计数记录。两流的计数不专属于主线程，禁止直接相除估算线程 IPC。最后一次 hw39-combined 同时记录调度，得 1099、1123 条计数及 4.969 秒调度范围。此时已进菜单，仅验证工具，不参与启动计时或帧率验收。
+
+```sh
+python3 -B scripts/record_boot_profile.py build/full/hw39.json build/window/hw39-combined.pftrace --sched
+trace_processor query --format csv build/window/hw39-combined.pftrace 'SELECT name,count(distinct cpu) AS cpus,count(*) AS n FROM perf_counter_track p JOIN counter c ON c.track_id=p.id GROUP BY 1'
+trace_processor query --format csv build/window/hw39-combined.pftrace 'SELECT count(*) AS switches, round((max(ts)-min(ts))/1e9,3) AS seconds FROM sched'
+```
+
+脚本使用 adb shell -T 将配置传给设备 perfetto --txt -c - -o -，两次核对调试前缀、进程、构建与安全属性。原始文件保留在本机私有构建目录。联合采样另开调度缓冲区。读表时以每个数据源实际有效跨度为准。
