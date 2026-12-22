@@ -5,17 +5,18 @@ export PATH="$PWD/build/fibers/toolchain/bin:$PATH"
 
 out=build/window-alloc-stats
 scratch=0
-cmdpool=0
+scratch_variant=
 case "$#:${1-}" in
     0:) ;;
     1:--scratch-stats) out=build/window-scratch-stats; scratch=1 ;;
-    1:--cmdpool-trim) out=build/window-cmdpool-trim; scratch=1; cmdpool=1 ;;
-    *) printf 'Usage: %s [--scratch-stats|--cmdpool-trim]\n' "$0" >&2; exit 2 ;;
+    1:--cmdpool-trim) out=build/window-cmdpool-trim; scratch=1; scratch_variant=cmdpool-trim ;;
+    1:--texture-shadow) out=build/window-texture-shadow; scratch=1; scratch_variant=texture-shadow ;;
+    *) printf 'Usage: %s [--scratch-stats|--cmdpool-trim|--texture-shadow]\n' "$0" >&2; exit 2 ;;
 esac
 src=$out/src
 upstream=external/Proton/vkd3d-proton
 revision=b5cecb26d2854208bb63d221357095168710c516
-if (( cmdpool )); then
+if [[ -n $scratch_variant ]]; then
     upstream=build/window-scratch-stats/src
     if [[ -L build/window-scratch-stats || -L $upstream || ! -f $upstream/libs/vkd3d/window_scratch_stats.h ]]; then
         printf 'Prepare the pinned scratch build first with %s --scratch-stats.\n' "$0" >&2
@@ -29,7 +30,7 @@ from scripts.window_1080 import SCRATCH_STATS_SHA256, sha
 
 base = Path("build/window-scratch-stats/d3d12core.dll")
 if not base.is_file() or base.is_symlink() or sha(base.read_bytes()) != SCRATCH_STATS_SHA256:
-    sys.exit("Expected the pinned scratch build before preparing the command pool comparison")
+    sys.exit("Expected the pinned scratch build before preparing the diagnostic variant")
 PY
 elif [[ ! -e $upstream/.git || $(git -C "$upstream" rev-parse HEAD) != "$revision" ||
       ! -f $upstream/subprojects/dxil-spirv/subprojects/dxbc-spirv/meson.build ]]; then
@@ -44,8 +45,8 @@ for path in build "$out" "$src" "$out/obj" "$out/arm64ec.txt"; do
 done
 mkdir -p "$src"
 rsync -a --checksum --delete --exclude=.git --exclude=.wraplock "$upstream/" "$src/"
-if (( cmdpool )); then
-    patch -d "$src" --batch --forward --fuzz=0 -p1 < patches/vkd3d-proton/window-cmdpool-trim.patch
+if [[ -n $scratch_variant ]]; then
+    patch -d "$src" --batch --forward --fuzz=0 -p1 < "patches/vkd3d-proton/window-$scratch_variant.patch"
 else
     for name in turnip-rov window-present window-pace window-wsi; do
         patch -d "$src" --batch --forward --fuzz=0 -p1 < "patches/vkd3d-proton/$name.patch"
@@ -73,24 +74,26 @@ ninja -C "$out/obj" -j"${JOBS:-10}" libs/d3d12core/d3d12core.dll
 staged=$(mktemp "$out/d3d12core.dll.XXXXXXXX")
 trap 'rm -f -- "$staged"' EXIT
 cp "$out/obj/libs/d3d12core/d3d12core.dll" "$staged"
-python3 -B - "$staged" "$scratch" "$cmdpool" <<'PY'
+python3 -B - "$staged" "$scratch" "$scratch_variant" <<'PY'
 from pathlib import Path
 import sys
 
 from scripts.window_1080 import (
     ALLOC_STATS_MARKER, ALLOC_STATS_SHA256, CMDPOOL_TRIM_ENV, CMDPOOL_TRIM_SHA256,
-    SCRATCH_STATS_MARKER, SCRATCH_STATS_SHA256, sha,
+    SCRATCH_STATS_MARKER, SCRATCH_STATS_SHA256, TEXTURE_SHADOW_ENV, TEXTURE_SHADOW_SHA256, sha,
 )
 
 data = Path(sys.argv[1]).read_bytes()
 scratch = sys.argv[2] == "1"
-cmdpool = sys.argv[3] == "1"
+variant = sys.argv[3]
 markers = (b"VKD3D_WINDOW_PRESENT", b"VKD3D_WINDOW_PACE", b"VKD3D_WINDOW_WSI", ALLOC_STATS_MARKER)
 if (not data.startswith(b"MZ") or any(marker + b"\0" not in data for marker in markers)
         or (SCRATCH_STATS_MARKER in data) != scratch
-        or (CMDPOOL_TRIM_ENV + b"\0" in data) != cmdpool):
+        or (CMDPOOL_TRIM_ENV + b"\0" in data) != (variant == "cmdpool-trim")
+        or (TEXTURE_SHADOW_ENV + b"\0" in data) != (variant == "texture-shadow")):
     sys.exit("Expected the paced WSI allocation diagnostic DLL")
-expected = CMDPOOL_TRIM_SHA256 if cmdpool else SCRATCH_STATS_SHA256 if scratch else ALLOC_STATS_SHA256
+expected = {"cmdpool-trim": CMDPOOL_TRIM_SHA256, "texture-shadow": TEXTURE_SHADOW_SHA256}.get(
+    variant, SCRATCH_STATS_SHA256 if scratch else ALLOC_STATS_SHA256)
 if sha(data) != expected:
     sys.exit(f"The allocation diagnostic build does not match the pinned hash: {sha(data)}")
 PY

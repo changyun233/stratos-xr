@@ -126,6 +126,34 @@ python3 -B scripts/window_1080.py launch --cmdpool-trim trim --scratch-stats --a
 
 宿主模型的 96 句柄对照中，control 保留 96 个，trim 保留 16 个且归还 80 个。恢复原突发规模时，有效 trim 的模型需重建 80 个。句柄数量不能换算为实机内存字节。应结合相同阶段的驻留、SwapPss、帧尾及突发恢复延迟判断实际收益。
 
+### CPU 可访问的纹理副本
+
+[纹理副本观测补丁](../patches/vkd3d-proton/window-texture-shadow.patch) 使用普通 scratch 诊断及 lifetime FEX 基线。先准备上节的普通 scratch 构建，再生成 `build/window-texture-shadow/d3d12core.dll`。构建和启动前均校验 SHA-256 `df2e4658f0ce0dcb2cec85bb4539c0867006338f6a03f167c6e533d5a13da5ca`。已有图像布局、Vulkan 同步、渲染和缓存键保持原样。
+
+```sh
+bash scripts/build-window-alloc-stats.sh --texture-shadow
+bash tests/window-texture-shadow/test.sh
+CC=clang SANITIZE=1 bash tests/window-texture-shadow/test.sh
+python3 -B tests/window-texture-shadow/check-layout.py
+python3 -B scripts/window_1080.py install --texture-shadow --scratch-stats --alloc-stats --pace --wsi --fex-lifetime
+python3 -B scripts/window_1080.py launch --texture-shadow --scratch-stats --alloc-stats --pace --wsi --fex-lifetime
+```
+
+安装和启动要求上述完整开关。与命令池回收、其他 FEX 候选及其他改变图形条件的试验互斥。可继续使用原有托盘、硬解、GPU 色彩和转换元数据选项。仅在当次临时快捷方式添加 `VKD3D_WINDOW_TEXTURE_SHADOW=1`，并沿用 `VKD3D_WINDOW_ALLOC_STATS=1`。预先存在的环境覆盖会被拒绝。恢复时执行 `install --scratch-stats --alloc-stats --pace --wsi --fex-lifetime`，或运行原有 `restore` 恢复初始库及画质。
+
+使用相同后缀的 `window-texture-shadow-*.csv` 与 `window-alloc-*.csv` 配对。输出在第一次成功 Present 时写入，后续最多每五秒写一次，忙时可跳过。正常设备清理再写 `final=1`。缺少 CSV 不能表明未命中。
+
+| 字段 | 口径 |
+| --- | --- |
+| `timestamp_ns`, `alloc_sample`, `final` | 该快照时间、本设备父 alloc 行序号、正常清理标记 |
+| `live`, `peak_live`, `created`, `retired` | 实际以 committed 路线成功建立 image 和 shadow 的唯一对象数、同时存活峰值、累计创建和累计销毁数。正常清理后 `live=0` |
+| `image_B`, `shadow_B`, `both_B` | 两部分当前请求或子分配尺寸，`both_B = image_B + shadow_B`。同一对象的接口查询与重复拷贝不增加对象数 |
+| `dedicated_B` | 上述对象的独立 `VkDeviceMemory` 声明字节。共享 chunk 的完整容量不会反复归给各切片 |
+| `peak_image_B`, `peak_shadow_B`, `peak_both_B`, `peak_dedicated_B` | 分别保留对应数值的历史峰值，两项独立峰值不一定同刻发生 |
+| `recorded_regions`, `recorded_known_B`, `recorded_unknown_regions`, `recorded_B_saturated` | 合并后真正录制的 GPU→shadow 区域累计数、由最终 mip 或 plane 块尺寸算出的有效载荷累计字节、无法精确计算的区域数、字节计数饱和标记 |
+
+录制量可能因命令丢弃或重复提交而异于执行量。拷贝字节不包含 pitch、对齐和驱动内部流量。纹理存活量不等于物理驻留。相同阶段的 `peak_shadow_B` 若显著低于期望节省量，应先排除这一方向。宿主测试从真实录制函数观察到 5 个目标区域、已知 1012 B、未知 2 个区域，未测设备上的命中率。
+
 ### 离线分配和压力对照
 
 `window_budget.py` 继续按文件偏移分析旧版逐笔预算日志。新 [window_alloc_report.py](../scripts/window_alloc_report.py) 使用分配诊断 CSV、同轮系统压力日志和 PICO 启动记录。它复用现有 CSV 校验器。保留分配 CSV 原始文件名，按一个 D3D12 设备流单独分析。首轮或运行中的本地快照都可读取，尾部未结束的行会标记并忽略。

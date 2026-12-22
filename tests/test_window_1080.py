@@ -199,6 +199,27 @@ class Window1080ConfigTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn(message, result.stderr)
 
+    def test_texture_shadow_requires_full_lifetime_scratch_profile(self):
+        base = ("--scratch-stats", "--alloc-stats", "--pace", "--wsi")
+        cases = (
+            (("launch", *base, "--texture-shadow"), "requires --fex-lifetime"),
+            (("launch", *base[1:], "--fex-lifetime", "--texture-shadow"), "requires --scratch-stats"),
+            (("install", *base[:-1], "--fex-lifetime", "--texture-shadow"), "requires --alloc-stats --pace --wsi"),
+            (("launch", *base, "--fex-lifetime", "--texture-sh"), "unrecognized arguments"),
+            (("restore", *base, "--fex-lifetime", "--texture-shadow"), "with install or launch"),
+            (("launch", *base, "--fex-lifetime", "--texture-shadow", "--texture-shadow"), "full option name once"),
+            (("launch", *base, "--fex-collect=exit", "--texture-shadow"), "conflicts with --fex-collect"),
+            (("launch", *base, "--fex-lifetime", "--cmdpool-trim=control", "--texture-shadow"), "conflicts with --cmdpool-trim"),
+            (("launch", *base, "--fex-lifetime", "--gpu-queue", "--texture-shadow"), "conflicts with --gpu-queue"),
+            (("launch", *base, "--fex-lifetime", "--heap-sample", "--texture-shadow"), "conflicts with --heap-sample"),
+        )
+        for arguments, message in cases:
+            with self.subTest(arguments=arguments):
+                result = subprocess.run([sys.executable, "-B", window.__file__, *arguments], capture_output=True,
+                                        text=True, check=False)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(message, result.stderr)
+
     def test_gpu_queue_cli_requires_opt_in_and_rejects_conflicts(self):
         for args, expected in (
                 (("install",), "--gpu-queue requires --pace --wsi"),
@@ -538,6 +559,54 @@ class Window1080InstallTest(unittest.TestCase):
             self.assert_dlls(self.stocks)
             self.assertEqual(self.window_config.read_bytes(), ORIGINAL)
             self.assertEqual(start.call_count, 2)
+
+    def test_texture_shadow_has_pinned_dll_temporary_environment_and_scratch_rollback(self):
+        name = "d3d12core.dll"
+        flags = dict(wsi=True, pace=True, alloc_stats=True, scratch_stats=True, fex_lifetime=True)
+        markers = (b"VKD3D_WINDOW_WSI", b"VKD3D_WINDOW_PACE", window.ALLOC_STATS_MARKER, window.SCRATCH_STATS_MARKER)
+        _, scratch = self.graphics_fixture("window-scratch-stats", markers)
+        path, candidate = self.graphics_fixture("window-texture-shadow", markers + (window.TEXTURE_SHADOW_ENV,))
+        container = self.root / window.HOME / ".container"
+        clean = b'{"id":4,"envVars":""}'
+        container.write_bytes(clean)
+        with patch.multiple(window, SCRATCH_STATS_SHA256=fex.sha(scratch), TEXTURE_SHADOW_SHA256=fex.sha(candidate)), \
+                patch("scripts.window_hwvideo.prepare", return_value=("temp", "probe")) as prepare, \
+                patch.object(window, "start_shortcut") as start:
+            window.install(**flags)
+            with self.assertRaises(subprocess.CalledProcessError):
+                window.launch(**flags, texture_shadow=True)
+            window.install(**flags, texture_shadow=True)
+            self.assert_dlls(self.alternates | {name: candidate})
+            window.launch(**flags, texture_shadow=True, gpu_color=True, conversion_meta=True)
+            self.check_build.assert_called_with("lifetime")
+            ordinary = window.shortcut(DESKTOP, wsi=True, pace=True, alloc_stats=True)
+            self.assertEqual(prepare.call_args.args[0], ordinary.replace(
+                window.ALLOC_STATS_MARKER + b"=1", window.ALLOC_STATS_MARKER + b"=1 " + window.TEXTURE_SHADOW_ENV + b"=1"))
+            self.assertEqual(self.entry.read_bytes(), NATIVE_DESKTOP)
+            self.assertEqual(self.view_desktop.read_bytes(), DESKTOP)
+            self.assertEqual(container.read_bytes(), clean)
+            for env in (window.TEXTURE_SHADOW_ENV + b"=0", window.TEXTURE_SHADOW_ENV.lower() + b"=1"):
+                container.write_bytes(b'{"id":4,"envVars":"' + env + b'"}')
+                with self.assertRaisesRegex(ValueError, "Existing container diagnostic override"):
+                    window.launch(**flags, texture_shadow=True)
+                with self.assertRaisesRegex(ValueError, "Unexpected benchmark environment"):
+                    window.shortcut(DESKTOP.replace(b"envVars=", b"envVars=" + env + b" "),
+                                    wsi=True, pace=True, alloc_stats=True, scratch_stats=True, texture_shadow=True)
+            container.write_bytes(clean)
+            path.write_bytes(scratch)
+            with self.assertRaisesRegex(ValueError, "Unrecognized diagnostic"):
+                window.install(**flags, texture_shadow=True)
+            with patch.object(window, "TEXTURE_SHADOW_SHA256", fex.sha(scratch)):
+                with self.assertRaisesRegex(ValueError, "Unrecognized diagnostic"):
+                    window.install(**flags, texture_shadow=True)
+            path.unlink()
+            window.install(**flags)
+            self.assert_dlls(self.alternates | {name: scratch})
+            self.targets[name].write_bytes(candidate)
+            window.restore()
+            self.assert_dlls(self.stocks)
+            self.assertEqual(self.window_config.read_bytes(), ORIGINAL)
+            start.assert_called_once()
 
     def test_gpu_queue_programmatic_conflicts_fail_before_accessing_container(self):
         with patch.object(window, "private") as private:

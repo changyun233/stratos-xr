@@ -1,0 +1,398 @@
+--- /dev/null
++++ b/libs/vkd3d/window_texture_shadow.h
+@@ -0,0 +1,110 @@
++#ifndef VKD3D_WINDOW_TEXTURE_SHADOW_H
++#define VKD3D_WINDOW_TEXTURE_SHADOW_H
++
++#include <assert.h>
++#include <inttypes.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++
++#define WINDOW_TEXTURE_SHADOW_INTERVAL_MS 5000u
++
++struct window_texture_copy_counters
++{
++    uint64_t recorded_regions, known_bytes, unknown_regions;
++    bool bytes_saturated;
++};
++
++struct window_texture_shadow_counters
++{
++    uint64_t live, peak_live, created, retired;
++    uint64_t image_bytes, shadow_bytes, both_bytes, dedicated_bytes;
++    uint64_t peak_image_bytes, peak_shadow_bytes, peak_both_bytes, peak_dedicated_bytes;
++    struct window_texture_copy_counters copy;
++};
++
++static inline void window_texture_shadow_add(struct window_texture_shadow_counters *stats,
++        uint64_t image_bytes, uint64_t shadow_bytes, uint64_t dedicated_bytes)
++{
++    ++stats->live;
++    ++stats->created;
++    stats->image_bytes += image_bytes;
++    stats->shadow_bytes += shadow_bytes;
++    stats->both_bytes += image_bytes + shadow_bytes;
++    stats->dedicated_bytes += dedicated_bytes;
++    if (stats->live > stats->peak_live)
++        stats->peak_live = stats->live;
++    if (stats->image_bytes > stats->peak_image_bytes)
++        stats->peak_image_bytes = stats->image_bytes;
++    if (stats->shadow_bytes > stats->peak_shadow_bytes)
++        stats->peak_shadow_bytes = stats->shadow_bytes;
++    if (stats->both_bytes > stats->peak_both_bytes)
++        stats->peak_both_bytes = stats->both_bytes;
++    if (stats->dedicated_bytes > stats->peak_dedicated_bytes)
++        stats->peak_dedicated_bytes = stats->dedicated_bytes;
++}
++
++static inline void window_texture_shadow_remove(struct window_texture_shadow_counters *stats,
++        uint64_t image_bytes, uint64_t shadow_bytes, uint64_t dedicated_bytes)
++{
++    assert(stats->live && stats->image_bytes >= image_bytes && stats->shadow_bytes >= shadow_bytes &&
++            stats->both_bytes >= image_bytes + shadow_bytes && stats->dedicated_bytes >= dedicated_bytes);
++    --stats->live;
++    ++stats->retired;
++    stats->image_bytes -= image_bytes;
++    stats->shadow_bytes -= shadow_bytes;
++    stats->both_bytes -= image_bytes + shadow_bytes;
++    stats->dedicated_bytes -= dedicated_bytes;
++}
++
++/* Extents are already in the copied plane's coordinates. No pitch or alignment padding contributes. */
++static inline bool window_texture_copy_payload(uint32_t width, uint32_t height, uint32_t depth, uint32_t layers,
++        uint32_t block_width, uint32_t block_height, uint32_t bytes_per_block, uint64_t *bytes)
++{
++    uint64_t blocks, slices;
++
++    if (!width || !height || !depth || !layers || !block_width || !block_height || !bytes_per_block)
++        return false;
++
++    blocks = ((width - 1u) / block_width + 1ull) * ((height - 1u) / block_height + 1ull);
++    slices = (uint64_t)depth * layers;
++    if (blocks > UINT64_MAX / bytes_per_block / slices)
++        return false;
++    *bytes = blocks * bytes_per_block * slices;
++    return true;
++}
++
++static inline void window_texture_copy_merge(struct window_texture_copy_counters *dst,
++        const struct window_texture_copy_counters *src)
++{
++    dst->recorded_regions += src->recorded_regions;
++    dst->unknown_regions += src->unknown_regions;
++    if (dst->known_bytes > UINT64_MAX - src->known_bytes || src->bytes_saturated)
++    {
++        dst->known_bytes = UINT64_MAX;
++        dst->bytes_saturated = true;
++    }
++    else
++        dst->known_bytes += src->known_bytes;
++}
++
++static const char window_texture_shadow_header[] = "timestamp_ns,alloc_sample,final,live,peak_live,created,retired,"
++        "image_B,shadow_B,both_B,dedicated_B,peak_image_B,peak_shadow_B,peak_both_B,peak_dedicated_B,"
++        "recorded_regions,recorded_known_B,recorded_unknown_regions,recorded_B_saturated\n";
++
++static inline size_t window_texture_shadow_row(char *out, size_t capacity,
++        const struct window_texture_shadow_counters *stats, uint64_t stamp_ns, uint64_t sample, bool final)
++{
++#define U64 "%"PRIu64","
++    int len = snprintf(out, capacity, U64 U64 "%u," U64 U64 U64 U64 U64 U64 U64 U64 U64 U64 U64 U64 U64 U64 U64 "%u\n",
++            stamp_ns, sample, (unsigned int)final,
++            stats->live, stats->peak_live, stats->created, stats->retired,
++            stats->image_bytes, stats->shadow_bytes, stats->both_bytes, stats->dedicated_bytes,
++            stats->peak_image_bytes, stats->peak_shadow_bytes, stats->peak_both_bytes, stats->peak_dedicated_bytes,
++            stats->copy.recorded_regions, stats->copy.known_bytes, stats->copy.unknown_regions,
++            (unsigned int)stats->copy.bytes_saturated);
++#undef U64
++    return len >= 0 && (size_t)len < capacity ? (size_t)len : 0;
++}
++
++#endif
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -1132,6 +1132,9 @@
+     LONG refcount;
+     LONG internal_refcount;
+     LONG weak_count;
++#ifdef _WIN32
++    bool window_texture_shadow_tracked;
++#endif
+
+     D3D12_RESOURCE_DESC1 desc;
+     D3D12_HEAP_PROPERTIES heap_properties;
+@@ -1170,6 +1173,14 @@
+     struct vkd3d_private_store private_store;
+     struct d3d_destruction_notifier destruction_notifier;
+ };
++
++#ifdef _WIN32
++static inline uint64_t vkd3d_window_texture_dedicated_bytes(const struct d3d12_resource *resource)
++{
++    return (resource->private_mem.chunk ? 0 : resource->private_mem.device_allocation.size) +
++            (resource->mem.chunk ? 0 : resource->mem.device_allocation.size);
++}
++#endif
+
+ static inline bool d3d12_resource_is_buffer(const struct d3d12_resource *resource)
+ {
+@@ -1267,6 +1278,10 @@
+         const struct vkd3d_device_memory_allocation *allocation);
+ #ifdef _WIN32
+ struct window_alloc_trace;
++struct window_texture_copy_counters;
++void vkd3d_window_texture_created(struct d3d12_resource *resource);
++void vkd3d_window_texture_retired(const struct d3d12_resource *resource, uint64_t dedicated_bytes);
++void vkd3d_window_texture_copied(struct d3d12_device *device, const struct window_texture_copy_counters *copy);
+ void vkd3d_window_scratch_put(struct window_alloc_trace *trace, unsigned int kind, uint64_t bytes);
+ void vkd3d_window_scratch_take(struct window_alloc_trace *trace, unsigned int kind, uint64_t bytes);
+ void vkd3d_window_scratch_created(struct window_alloc_trace *trace, unsigned int kind);
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -3821,6 +3821,11 @@
+ static void d3d12_resource_destroy(struct d3d12_resource *resource, struct d3d12_device *device)
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++#ifdef _WIN32
++    uint64_t texture_dedicated_bytes = 0;
++    if (resource->window_texture_shadow_tracked)
++        texture_dedicated_bytes = vkd3d_window_texture_dedicated_bytes(resource);
++#endif
+
+     if (resource->flags & VKD3D_RESOURCE_RESERVED)
+         d3d12_resource_wait_for_sparse_init(resource);
+@@ -3861,6 +3866,11 @@
+
+         vkd3d_free(resource->subresource_layouts);
+     }
++
++#ifdef _WIN32
++    if (resource->window_texture_shadow_tracked)
++        vkd3d_window_texture_retired(resource, texture_dedicated_bytes);
++#endif
+
+     if (resource->vrs_view)
+         VK_CALL(vkDestroyImageView(device->vk_device, resource->vrs_view, NULL));
+@@ -4389,6 +4399,11 @@
+
+     vkd3d_queue_timeline_trace_register_instantaneous(&device->queue_timeline_trace,
+             VKD3D_QUEUE_TIMELINE_TRACE_STATE_TYPE_COMMITTED_RESOURCE_ALLOCATION, object->res.cookie.index);
++
++#ifdef _WIN32
++    if (device->window_alloc_trace && (object->flags & VKD3D_RESOURCE_LINEAR_STAGING_COPY))
++        vkd3d_window_texture_created(object);
++#endif
+
+     *resource = object;
+     return S_OK;
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -20,6 +20,9 @@
+ #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
+
+ #include "vkd3d_private.h"
++#ifdef _WIN32
++#include "window_texture_shadow.h"
++#endif
+ #include "vkd3d_d3dkmt.h"
+ #include "vkd3d_swapchain_factory.h"
+ #include "vkd3d_descriptor_debug.h"
+@@ -4667,8 +4670,47 @@
+     }
+ }
+
++#ifdef _WIN32
++static void d3d12_window_texture_record_copy(struct window_texture_copy_counters *batch,
++        const struct d3d12_resource *resource, const VkBufferImageCopy2 *region)
++{
++    const VkImageAspectFlags valid_aspects = VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT |
++            VK_IMAGE_ASPECT_STENCIL_BIT | VK_IMAGE_ASPECT_PLANE_0_BIT |
++            VK_IMAGE_ASPECT_PLANE_1_BIT | VK_IMAGE_ASPECT_PLANE_2_BIT;
++    VkImageAspectFlags aspect = region->imageSubresource.aspectMask;
++    const struct vkd3d_format *format = resource->format;
++    struct window_texture_copy_counters copy = {.recorded_regions = 1};
++    struct vkd3d_format_footprint footprint;
++    unsigned int plane;
++
++    if (format && resource->desc.SampleDesc.Count == 1 && region->imageSubresource.layerCount != VK_REMAINING_ARRAY_LAYERS &&
++            (aspect & valid_aspects) &&
++            !(aspect & (aspect - 1)) && (aspect & format->vk_aspect_mask))
++    {
++        plane = d3d12_plane_index_from_vk_aspect(aspect);
++        if (plane < format->plane_count && (format->plane_footprints || format->plane_count == 1))
++        {
++            footprint = vkd3d_format_footprint_for_plane(format, plane);
++            if (window_texture_copy_payload(region->imageExtent.width, region->imageExtent.height,
++                    region->imageExtent.depth, region->imageSubresource.layerCount,
++                    footprint.block_width, footprint.block_height, footprint.block_byte_count, &copy.known_bytes))
++            {
++                window_texture_copy_merge(batch, &copy);
++                return;
++            }
++        }
++    }
++
++    copy.unknown_regions = 1;
++    window_texture_copy_merge(batch, &copy);
++}
++#endif
++
+ static void d3d12_command_list_flush_subresource_updates(struct d3d12_command_list *list)
+ {
++#ifdef _WIN32
++    struct window_texture_copy_counters shadow_copy = {0};
++#endif
+     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+     VkCopyImageToBufferInfo2 copy_info;
+     VkBufferImageCopy2 copy_region;
+@@ -4717,7 +4759,16 @@
+         copy_info.pRegions = &copy_region;
+
+         VK_CALL(vkCmdCopyImageToBuffer2(list->cmd.vk_command_buffer, &copy_info));
+-    }
++#ifdef _WIN32
++        if (entry->resource->window_texture_shadow_tracked)
++            d3d12_window_texture_record_copy(&shadow_copy, entry->resource, &copy_region);
++#endif
++    }
++
++#ifdef _WIN32
++    if (shadow_copy.recorded_regions)
++        vkd3d_window_texture_copied(list->device, &shadow_copy);
++#endif
+
+     list->subresource_tracking_count = 0;
+
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -24,6 +24,7 @@
+ #ifdef _WIN32
+ #include "window_alloc_stats.h"
+ #include "window_scratch_stats.h"
++#include "window_texture_shadow.h"
+
+ _Static_assert(VKD3D_SCRATCH_POOL_KIND_DEVICE_STORAGE == 0 && VKD3D_SCRATCH_POOL_KIND_INDIRECT_PREPROCESS == 1 &&
+         VKD3D_SCRATCH_POOL_KIND_UNIFORM_UPLOAD == 2 && VKD3D_SCRATCH_POOL_KIND_COUNT == WINDOW_SCRATCH_KINDS,
+@@ -40,6 +41,11 @@
+     uint64_t scratch_created[WINDOW_SCRATCH_KINDS];
+     uint64_t last_output_ms, samples;
+     bool pace_exhaustion_reported; /* Protected by memory_info.budget_lock. */
++    bool texture_shadow_enabled;
++    SRWLOCK texture_shadow_lock;
++    struct window_texture_shadow_counters texture_shadow;
++    HANDLE texture_shadow_file;
++    uint64_t last_texture_shadow_ms;
+ };
+
+ void vkd3d_window_alloc_init(struct d3d12_device *device)
+@@ -54,8 +60,91 @@
+     {
+         InitializeSRWLock(&trace->counters_lock);
+         InitializeSRWLock(&trace->output_lock);
++        trace->texture_shadow_enabled = vkd3d_get_env_var("VKD3D_WINDOW_TEXTURE_SHADOW", enabled, sizeof(enabled)) &&
++                !strcmp(enabled, "1");
++        if (trace->texture_shadow_enabled)
++            InitializeSRWLock(&trace->texture_shadow_lock);
+         device->window_alloc_trace = trace;
+     }
++}
++
++void vkd3d_window_texture_created(struct d3d12_resource *resource)
++{
++    struct window_alloc_trace *trace = resource->device->window_alloc_trace;
++
++    if (!trace->texture_shadow_enabled)
++        return;
++
++    AcquireSRWLockExclusive(&trace->texture_shadow_lock);
++    window_texture_shadow_add(&trace->texture_shadow, resource->private_mem.resource.size,
++            resource->mem.resource.size, vkd3d_window_texture_dedicated_bytes(resource));
++    ReleaseSRWLockExclusive(&trace->texture_shadow_lock);
++    resource->window_texture_shadow_tracked = true;
++}
++
++void vkd3d_window_texture_retired(const struct d3d12_resource *resource, uint64_t dedicated_bytes)
++{
++    struct window_alloc_trace *trace = resource->device->window_alloc_trace;
++
++    AcquireSRWLockExclusive(&trace->texture_shadow_lock);
++    window_texture_shadow_remove(&trace->texture_shadow, resource->private_mem.resource.size,
++            resource->mem.resource.size, dedicated_bytes);
++    ReleaseSRWLockExclusive(&trace->texture_shadow_lock);
++}
++
++void vkd3d_window_texture_copied(struct d3d12_device *device, const struct window_texture_copy_counters *copy)
++{
++    struct window_alloc_trace *trace = device->window_alloc_trace;
++
++    AcquireSRWLockExclusive(&trace->texture_shadow_lock);
++    window_texture_copy_merge(&trace->texture_shadow.copy, copy);
++    ReleaseSRWLockExclusive(&trace->texture_shadow_lock);
++}
++
++static void vkd3d_window_texture_shadow_emit(struct window_alloc_trace *trace, uint64_t ticks_ms, bool final)
++{
++    struct window_texture_shadow_counters snapshot;
++    char path[MAX_PATH], row[512];
++    uint64_t stamp_ns;
++    DWORD written;
++    size_t length;
++    int len;
++
++    if (!trace->texture_shadow_enabled || trace->texture_shadow_file == INVALID_HANDLE_VALUE ||
++            (!final && trace->texture_shadow_file && ticks_ms - trace->last_texture_shadow_ms < WINDOW_TEXTURE_SHADOW_INTERVAL_MS))
++        return;
++    if (final)
++        AcquireSRWLockShared(&trace->texture_shadow_lock);
++    else if (!TryAcquireSRWLockShared(&trace->texture_shadow_lock))
++        return;
++    snapshot = trace->texture_shadow;
++    stamp_ns = vkd3d_get_current_time_ns();
++    ReleaseSRWLockShared(&trace->texture_shadow_lock);
++
++    if (!trace->texture_shadow_file)
++    {
++        len = snprintf(path, sizeof(path), "C:\\stratos-xr\\window-texture-shadow-%lu-%ld-%"PRIu64".csv",
++                GetCurrentProcessId(), trace->stream_id, trace->opened_ms);
++        if (len < 0 || (size_t)len >= sizeof(path))
++            goto fail;
++        trace->texture_shadow_file = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
++        if (trace->texture_shadow_file == INVALID_HANDLE_VALUE ||
++                !WriteFile(trace->texture_shadow_file, window_texture_shadow_header,
++                        sizeof(window_texture_shadow_header) - 1, &written, NULL) ||
++                written != sizeof(window_texture_shadow_header) - 1)
++            goto fail;
++    }
++    length = window_texture_shadow_row(row, sizeof(row), &snapshot, stamp_ns, trace->samples, final);
++    if (!length || !WriteFile(trace->texture_shadow_file, row, (DWORD)length, &written, NULL) || written != length)
++        goto fail;
++    trace->last_texture_shadow_ms = ticks_ms;
++    return;
++
++fail:
++    WARN("Window texture shadow statistics output failed.\n");
++    if (trace->texture_shadow_file && trace->texture_shadow_file != INVALID_HANDLE_VALUE)
++        CloseHandle(trace->texture_shadow_file);
++    trace->texture_shadow_file = INVALID_HANDLE_VALUE;
+ }
+
+ /* Get/return already hold the device mutex. Creation succeeds outside that lock. */
+@@ -182,6 +271,7 @@
+     trace->last_output_ms = ticks_ms;
+     ++trace->samples;
+     vkd3d_window_scratch_emit(device, trace, ticks_ms, final);
++    vkd3d_window_texture_shadow_emit(trace, ticks_ms, final);
+     return;
+
+ fail:
+@@ -214,6 +304,8 @@
+         CloseHandle(trace->file);
+     if (trace->scratch_file && trace->scratch_file != INVALID_HANDLE_VALUE)
+         CloseHandle(trace->scratch_file);
++    if (trace->texture_shadow_file && trace->texture_shadow_file != INVALID_HANDLE_VALUE)
++        CloseHandle(trace->texture_shadow_file);
+     device->window_alloc_trace = NULL;
+     vkd3d_free(trace);
+ }
