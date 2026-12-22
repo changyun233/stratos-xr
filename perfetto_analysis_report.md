@@ -1338,3 +1338,45 @@ awk 'NR>1 && $1>=39995 && $1<40081.00 {if(!m){m=$2;a=$11;b=$12}if($2<m)m=$2;if($
 [源码与验证方法](docs/WINDOW_TRANSLATION_MEMORY.md#实机线程退出探针)。08:32:00，lifetime 版通过 48 个工作线程，计时 32.5887 毫秒。08:34 早期候选 c73ff0b 在关闭回收的独立探针下没有输出，未用于游戏。其 swprintf 调用传入缓冲区长度与格式串，Wine 的 ntdll.spec 在该导出位置约定第二参数为格式串。已回退，在独立补丁中用固定大小 UTF-16 数字组装代替格式化函数。
 
 修复版 e1cb7d6a 两次构建一致。08:37:52 control 为 31.3243 毫秒，08:38:14 exit 为 30.6598 毫秒。各自有 48 个计算结果与 Python 独立计算一致、48 个可统计的正常线程退出。两次的跨线程待处理块、尝试释放、成功释放和失败字节均为零。仅为单次正确性验证，不能由这两个耗时宣布加速。分配器单独跑合成用例时有 201314304 字节成功归还，不能套用到游戏。
+
+### hw37 正常退出线程上的 FEX 回收
+
+12 月 22 日 08:39:46 启动游戏，PID 24367，Wine PID 1388，创建 tick 4075700。托盘、普通三图、原有节流和 WSI，无暂存、堆和窗口附加采样。硬解插件和注册表通过，08:43 核验已见 c2.qti.avc.decoder 4318 帧，Adreno 3840×2160 NV12 至 BGRA 已有 3360 帧。第四组耗时 270.3354 秒，首次观测完成约在年龄 374 秒。08:46:07 SimObjects 27%。32 个可统计的线程退出均无跨线程待收集块，尝试、成功、失败字节均为零。未再重复同轮关闭对照。08:49:15 已恢复 lifetime。
+
+```sh
+python3 -B scripts/window_fex.py install-collect
+python3 -B scripts/window_1080.py install --fex-collect exit --pace --wsi
+python3 -B scripts/window_1080.py launch --steam-tray --fex-collect exit --pace --wsi --gpu-color --conversion-meta
+python3 -B scripts/window_landmarks.py build/full/hw37-pressure.log --boot-record build/full/hw37.json --vfs4-min-boottime 41125.00
+awk 'NR>1 && $1>=41125 && $1<41299.00 {if(!m){m=$2;a=$11;b=$12}if($2<m)m=$2;if($6>g)g=$6;i=$11;o=$12}
+ END{print (i-a),(o-b),m/1024,g/1024}' build/full/hw37-pressure.log
+```
+
+2400 / 2800 MiB 图形地标年龄约为 498.16 / 518.65 秒。上述区间系统换入 / 换出 761532 / 1772566 页，压力样本的可用内存最低 384.3 MiB，图形最高 3878 MiB。另一条进程监控在年龄 538 秒采到可用 345 MiB。08:48:44 前台从 Dock 或桌面恢复至 top-app，08:48:48.941 lowmemorykiller 报告 adj 0 和 critical pressure，08:48:49.070 Android 将此应用的退出记为 LOW_MEMORY。未到主菜单，不能作为启动成功或帧率验收。08:49:54 空闲系统报告持久进程 PSS 3153276 KiB，缓存应用 PSS 0 KiB，ZRAM 1366700 KiB 存放 3153940 KiB 换出数据。
+
+### Turnip V37 命令池独立验证
+
+08:50 至 08:52。退出游戏及 Steam 后，使用 [D3D12 探针](tools/probes/cmdpool-probe.md) 和[同一份命令池 DLL](docs/WINDOW_BUDGET.md)。仅在调试前缀内运行，不创建交换链。每轮独立进程，PID 对应的输出、设备驱动日志和逐批结果匹配。模式 0 为默认 8 批，1 为重复突发 41 批，2 为额外独立小提交共 16 批。所有配对逐字校验并通过独立 word_sum 计算，对应单侧 56623104、308281344、56655872 字节。
+
+```sh
+d=build/cmdpool-review
+for pair in 0-1 1-1 1-2 1-3 1-4 2-1; do
+    s=${pair%-*}
+    n=${pair#*-}
+    python3 -B scripts/cmdpool_probe.py "$d/s$s-m0-run$n"/{report.csv,info.log} --compare "$d/s$s-m1-run$n"/{report.csv,info.log}
+done
+awk '/cmd cs:/{print $3,$(NF-3),$(NF-1)}' "$d/bo1.txt" | uniq -c
+```
+
+仅模式 2 开启 TU_DEBUG=noconform,bos。对照进程 4995 在首批小提交后保留 101 个 cmd cs BO、1648 KiB。启用进程 5045 第三次低需求重置后，紧跟的小提交及之后六笔记录是 21 个、368 KiB，下一次突发回到 101 个、1648 KiB。该负载减少 1280 KiB 命令流分配，不能据此推断物理内存释放或游戏收益。非 BO 诊断的四组重复突发交替顺序为 BA、AB、BA、AB，A 关闭，B 开启。各侧共 40 次触发位置的 Reset 中位耗时由 0.0168 升至 5.90365 毫秒，恢复突发录制中位耗时由 3.6996 升至 9.10255 毫秒。额外开销明显，未将回收开启用于游戏。已在 08:52 恢复普通图形库。
+
+### V37 绘制策略实机对照
+
+08:53:08、17、32 用独立进程和 TU_DEBUG=noconform,startup 核实默认 TU_AUTOTUNE_ALGO=3 (prefer_sysmem)、显式 0 (bandwidth)、显式 4 (prefer_gmem)。还原 noconform 后按默认、bandwidth、prefer_gmem 正反各两遍，共 12 个新进程。每次开始前系统热等级为 1。离屏 1080p，每帧同一 D3D12 通道发出 12 次 draw。每轮只在最后一帧读回核对全图，共 192 张。两个变体均未显示稳定优势，保留默认。详见[测量方法和分轮结果](tools/probes/turnip-draw/README.md)。
+
+```sh
+bash tests/turnip-draw/test.sh
+python3 -B scripts/turnip_draw.py series build/turnip-pressure-review/draw
+```
+
+在 low 负载的四次配对中，每次先取 8 轮 GPU 均值的中位数，默认都较低。以 192 帧的算术平均值复算，第一次 prefer_gmem 用 0.2810 毫秒，快于默认的 0.2919 毫秒。其余三组以及同组 bandwidth 均慢于默认。high 负载默认四次平均 2.1872 毫秒，bandwidth 和 prefer_gmem 分别为 2.4556、2.3377 毫秒。所有数据都不含实际游戏和窗口呈现。
