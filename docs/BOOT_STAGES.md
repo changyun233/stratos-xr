@@ -1,0 +1,68 @@
+# PICO 完整启动的 100 秒计量
+
+现有已确认最短启动是 hw23 的 **466.60–479.60 秒**。最近有完整菜单证据的 hw38 为 **683.77–697.87 秒**，距 100 秒目标还需减少约 **583.77–597.87 秒**。两轮均超过绝对目标。历史 Linux 主机记录缺少可交互菜单证据，2 倍对照仍为 `unverified`。
+
+## 验收口径
+
+起点使用本次游戏进程的创建边界。终点使用同一进程的完整主菜单，有地球背景、菜单控件且窗口响应。以同次 PICO `CLOCK_BOOTTIME` 记录为准。全程计入人工等待。`manual_waits` 若已单独确认可保留用于诊断，扣除后的值不进入两项验收。
+
+- `absolute_100s` 的耗时上界 ≤100 秒为 `pass`，下界 >100 秒为 `fail`。区间跨线、缺进程创建或缺完整菜单均为 `unverified`。失败结束和只看到 Start 的运行也按缺少菜单处理。
+- `host_2x` 按 `boot_compare.py` 的匹配规则单独判断。两端需要相同 Steam 构建和可核实的相同缓存状态，各自使用本机 `CLOCK_BOOTTIME` 先计算用时，随后比较区间。上界相对下界能确认 PICO ≤主机 2 倍才通过。主机缺失、时钟无效、构建或缓存不匹配都不改变 100 秒判定。
+- 退出码表示 `absolute_100s`，`0` 通过、`1` 超限、`2` 未验证或 PICO 输入错误。自动化读取 `host_2x.verdict` 得到独立的主机结论。
+
+## 预先固定的分段
+
+| 起止点 | 数据来源 | hw38 用时区间（秒） |
+|---|---|---:|
+| 进程创建至第三组挂载完成 | 创建记录、轮询首次读到 3 | 104.99–115.01 |
+| 第三至第四组挂载完成 | 轮询计数分别跨至 3、4 | 280.99–301.01 |
+| 第四组挂载完成至目视确认 Start | 轮询首见 4、`ao4 begin/end` | 253.99–267.36 |
+| 目视确认 Start 至点击 | `ao4` 与第一次 `click` 的操作包络 | 19.50–23.73 |
+| 点击至可交互菜单 | 第一次 `click` 至 `menu_ready`，由 `ao6`/`ao7` 支撑 | 0.05–15.01 |
+| 第四组挂载完成至可交互菜单 | 粗轮询和已有菜单证据的汇总区间 | 277.77–301.87 |
+
+hw38 首次看到第 3 组和第 4 组的轮询年龄分别是 113 和 404 秒，明确的在前样本分别是 107 和 398 秒。工具给粗轮询边界两侧各放宽 2 秒，然后用已验证进程创建的时钟范围转换。遇到缺失值不把它视为零，没观察到目标计数或没有其之前的明确更低计数时保留空值。轮询日志没有进程身份，须由操作者配对同轮；其计数和日志中的单组时长只用于分段。hw38 游戏日志报告第四组本身 294.1908 秒。表中的 280.99–301.01 秒是两个完成点之间的经过时间。独立区间共享相邻端点，不能把各段上界或下界相加替代总启动。此前 Linux 主机约 40.163 秒也是单组挂载用时，不能用作主机完整用时。
+
+Start 的目视确认时刻晚于或等于实际首次出现时刻。确认至点击的间隔只描述两次观察，未证明整个间隔只在等待输入。hw38 的已有 `manual_waits` 仍为 `null`。100 秒复测优先同口径记录初始化到挂载末、挂载末到 Start 两段。hw38 两段各自都超过整项预算，单独缩短点击等待不能达标。
+
+## 复算
+
+```bash
+python3 -B scripts/boot_stages.py build/full/hw38-complete.json \
+  --watch build/pages/hw38.log --host build/full/host2.json
+```
+
+可选 `--marks` 文件采用版本 1，含 `clock`、`pid`、`start_ticks`、`build_id` 和 `milestones`。仅接受 `start_confirmed` 与 `start_clicked`，各自使用 `earliest_ns`、`latest_ns`。记录标记时，用操作前后 `pico_boot.py` 的同轮时钟采样包住各事件。`menu_ready` 由已核对窗口的完整启动记录给出。用下例复算上表，进程替换只传递现有 hw38 数值。
+
+```bash
+python3 -B scripts/boot_stages.py build/full/hw38-complete.json \
+  --watch build/pages/hw38.log --host build/full/host2.json \
+  --marks <(python3 -B - <<'PY'
+import json
+from pathlib import Path
+
+record = json.loads(Path('build/full/hw38-complete.json').read_text())
+marks = {key: record[key] for key in ('schema_version', 'clock', 'pid', 'start_ticks', 'build_id')}
+marks['milestones'] = {
+    'start_confirmed': {'earliest_ns': 42488520000000, 'latest_ns': 42491879999999},
+    'start_clicked': {'earliest_ns': 42511380000000, 'latest_ns': 42512249999999},
+}
+print(json.dumps(marks))
+PY
+)
+```
+
+| 历史轮次 | 已确认的完整用时下界至上界（秒） | 100 秒判定 |
+|---|---:|---|
+| hw3 | 493.91–500.31 | `fail` |
+| hw11 | 781.52–792.27 | `fail` |
+| hw14 | 572.43–584.81 | `fail` |
+| hw17 | 489.03–502.34 | `fail` |
+| hw23 | 466.60–479.60 | `fail` |
+| hw25 | 569.64–582.11 | `fail` |
+| hw38 | 683.77–697.87 | `fail` |
+| hw37 | 缺少可交互菜单 | `unverified` |
+
+```bash
+python3 -B -m unittest discover -s tests -p 'test_boot*.py'
+```
