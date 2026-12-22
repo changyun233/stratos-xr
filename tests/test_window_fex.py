@@ -315,6 +315,28 @@ class WindowFexTest(unittest.TestCase):
             fex.runtime("restore")
             self.assertEqual(self.target.read_bytes(), b"test")
 
+    def test_private_exec_requires_both_profile_and_exec_markers(self):
+        _, lifetime = self.setup_lifetime()
+        target = self.root / "build" / fex.EXEC_BUILD / fex.BINARY
+        target.parent.mkdir(parents=True)
+        for marker in (fex.PROFILE_ENV, fex.EXEC_ENV):
+            bad = lifetime + marker + b"\0"
+            target.write_bytes(bad)
+            with patch.object(fex, "EXEC_SHA256", fex.sha(bad)), self.assertRaises(ValueError):
+                fex.lifetime_binary("private-exec")
+        candidate = lifetime + fex.PROFILE_ENV + b"\0" + fex.EXEC_ENV + b"\0"
+        target.write_bytes(candidate)
+        with patch.object(fex, "EXEC_SHA256", fex.sha(candidate)):
+            fex.runtime("install-view")
+            with self.assertRaises(subprocess.CalledProcessError):
+                fex.runtime("install-private-exec")
+            fex.runtime("install-lifetime")
+            fex.runtime("install-private-exec")
+            fex.check_build("private-exec")
+            target.unlink()
+            fex.runtime("install-lifetime")
+            fex.check_build("lifetime")
+
     def test_causes_install_and_restore_requires_pinned_variant(self):
         _, lifetime = self.setup_lifetime()
         target = self.root / "build" / fex.CAUSES_BUILD / fex.BINARY

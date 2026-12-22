@@ -1,0 +1,323 @@
+--- a/FEXCore/include/FEXCore/Utils/WindowProfileCauses.h
++++ b/FEXCore/include/FEXCore/Utils/WindowProfileCauses.h
+@@ -47,8 +47,30 @@
+ static_assert(std::atomic<uint64_t>::is_always_lock_free && std::atomic<Layout*>::is_always_lock_free);
+ static_assert(sizeof(Layout) == Bytes && offsetof(Layout, Counts) == 16 && Offset % alignof(Layout) == 0);
+
+ inline constinit std::atomic<Layout*> Destination {};
++inline constinit std::atomic<bool> PrivateExecPages {};
++struct ExecStats {
++  std::atomic<uint64_t> Ready {};
++  uint32_t FormatVersion {1};
++  uint32_t Size {112};
++  std::array<std::atomic<uint64_t>, 12> Outcomes {};
++};
++static_assert(sizeof(ExecStats) == 112 && Offset + Bytes <= 512 && 512 + sizeof(ExecStats) <= 4096);
++inline constinit std::atomic<ExecStats*> Decisions {};
++inline void EnableExecPages() {
++  if (auto* Base = Destination.load(std::memory_order_acquire)) {
++    auto* Stats = ::new (reinterpret_cast<std::byte*>(Base) + (512 - Offset)) ExecStats {};
++    Stats->Ready.store(0x3158504558465453ULL, std::memory_order_release); // STFXEPX1
++    Decisions.store(Stats, std::memory_order_release);
++    PrivateExecPages.store(true, std::memory_order_release);
++  }
++}
++inline void Decision(size_t Index) {
++  if (auto* Stats = Decisions.load(std::memory_order_acquire); Stats && Index < Stats->Outcomes.size()) {
++    Stats->Outcomes[Index].fetch_add(1, std::memory_order_relaxed);
++  }
++}
+
+ // Called once from the owned profile mapping, which remains mapped until
+ // the process exits. Do not attach the counters to an ordinary SHMStats view.
+ inline void Attach(void* View) {
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -913,8 +913,12 @@
+   FEX_CONFIG_OPT(StartupSleepProcName, STARTUPSLEEPPROCNAME);
+
+   if (IsWine && Profile::Requested(AppConfigName, std::getenv("STRATOS_FEX_PROFILE_STATS"))) {
+     OpenPrivateProfileStats();
++    if (const char* Flag = std::getenv("STRATOS_FEX_EXEC_PAGES");
++        PrivateProfileStats && Flag && std::string_view {Flag} == "1") {
++      FEXCore::WindowProfileCauses::EnableExecPages();
++    }
+   } else if (IsWine && ProfileStats()) {
+     StatAllocHandler = fextl::make_unique<FEX::Windows::StatAlloc>(FEXCore::SHMStats::AppType::WIN_ARM64EC);
+   }
+
+--- a/FEXCore/Source/Interface/Core/CPUBackend.h
++++ b/FEXCore/Source/Interface/Core/CPUBackend.h
+@@ -139,8 +139,19 @@
+     fextl::shared_ptr<CodeBuffer> CheckCodeBufferUpdate();
+
+     // From the next ClearCache on, this thread compiles into code buffers of its own instead of the shared ones
+     // (its code carries its debug breakpoints). Never leaves them again.
++    bool PrivateMapBounds(const GuestToHostMap* Map, uintptr_t& Start, uintptr_t& End) const {
++      if (!PrivateCodeBuffer || !CurrentCodeBuffer || !Map || CurrentCodeBuffer->LookupCache.get() != Map ||
++          !SignalHandlerCodeBuffers.empty()) {
++        return false;
++      }
++      Start = reinterpret_cast<uintptr_t>(CurrentCodeBuffer->GetBufferBase());
++      const auto Used = CurrentCodeBuffer->AllocatedSpaceUsed();
++      End = Start + Used;
++      return Start && End > Start && Used <= CurrentCodeBuffer->UsableSize();
++    }
++
+     void SetPrivateCodeBuffer(bool Private) {
+       PrivateCodeBuffer = Private;
+     }
+
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -84,14 +84,27 @@
+
+   struct BlockEntry {
+     uint64_t HostCode;
+     fextl::vector<uint64_t> CodePages;
++    bool Superseded {};
++
++    bool Covers(uint64_t Address) const {
++      bool Found {};
++      for (const uint64_t Page : CodePages) {
++        if (Page & 4095) return false;
++        Found |= (Page >> 12) == (Address >> 12);
++      }
++      return Found;
++    }
+   };
+
+   fextl::robin_map<uint64_t, BlockEntry> BlockList;
+
+   fextl::map<uint64_t, fextl::vector<uint64_t>> CodePages;
+
++  // Missing historical coverage or an orphan link taints this map until a full reset.
++  bool UntrackedEntry {};
++  bool OrphanLink {};
+   GuestToHostMap();
+
+   // Adds to Guest -> Host code mapping
+   const BlockEntry& AddBlockMapping(uint64_t Address, std::span<const uint64_t> CodePages, void* HostCode, const LookupCacheWriteLockToken&) {
+@@ -99,11 +112,18 @@
+     // NOTE: Generally no previous entry should exist, however there is one exception:
+     //       If the backend updates the active thread's CodeBuffer, the new associated LookupCache
+     //       may already contain the block address. Since is comparatively rare, we'll just leak
+     //       one of the two blocks in this case.
+-    return BlockList
+-      .insert_or_assign(Address, BlockEntry {(uintptr_t)HostCode, fextl::vector<uint64_t>(CodePages.begin(), CodePages.end())})
+-      .first->second;
++    BlockEntry Incoming {(uintptr_t)HostCode, fextl::vector<uint64_t>(CodePages.begin(), CodePages.end())};
++    const auto [It, Inserted] = BlockList.try_emplace(Address, std::move(Incoming));
++    if (!Inserted) {
++      // An edge may still target an older publication. Never retain any
++      // version of this key across a change, even on an unrelated page.
++      UntrackedEntry |= !It->second.Covers(Address);
++      Incoming.Superseded = true;
++      It->second = std::move(Incoming);
++    }
++    return It->second;
+   }
+
+   const BlockEntry* FindBlock(uint64_t Address, const LookupCacheReadLockToken&) {
+     auto HostCode = BlockList.find(Address);
+@@ -124,8 +144,73 @@
+     // Remove from BlockList
+     return BlockList.erase(Address) != 0;
+   }
+
++  // Only the owner of a stopped, private thread can call this. The
++  // arguments contain the union of *all* previous and new execution
++  // breakpoint pages. The per-entry list covers the full compilation unit,
++  // including its other entrypoints. Do not consume the SMC reverse index.
++  bool InvalidateExecPages(std::span<const uint64_t> Pages, const LookupCacheWriteLockToken& Lock, uintptr_t Start, uintptr_t End, size_t* Result = nullptr) {
++    const auto Reject = [&](size_t Index) {
++      if (Result) *Result = Index;
++      return false;
++    };
++    if (Result) *Result = 0;
++    if (OrphanLink) return Reject(9);
++    if (UntrackedEntry) return Reject(10);
++    if (Pages.empty() || !Start || End <= Start || End - Start < 4) {
++      return Reject(1);
++    }
++    // Verify provenance before touching a link. A reference to an older
++    // generation must only ever take the original full-clear path.
++    for (const auto& Link : *BlockLinks) {
++      const auto* Record = Link.first.HostLink;
++      const uintptr_t At = reinterpret_cast<uintptr_t>(Record);
++      if (!Record || !Link.second || At < Start || At - Start < 0x10 || At >= End || End - At < sizeof(*Record) || (At & 3) ||
++          BlockList.find(Link.first.GuestDestination) == BlockList.end() || Record->GuestRIP != Link.first.GuestDestination) {
++        return Reject(2);
++      }
++      const auto Thunk = At - 0x10;
++      // Signed displacement. No wrap can land in this same bounded region.
++      const uintptr_t Caller = Thunk + static_cast<uintptr_t>(Record->CallerOffset);
++      if (Caller < Start || Caller > End - 4 || (Caller & 3)) {
++        return Reject(3);
++      }
++    }
++    for (const auto& Item : BlockList) {
++      if (Item.second.HostCode < Start || Item.second.HostCode > End - 4 || (Item.second.HostCode & 3)) {
++        return Reject(4);
++      }
++      bool CoversEntry = false;
++      for (const uint64_t Page : Item.second.CodePages) {
++        if (Page & 4095) {
++          return Reject(5);
++        }
++        CoversEntry |= (Page >> 12) == (Item.first >> 12);
++      }
++      if (!CoversEntry) {
++        return Reject(6);
++      }
++    }
++    // The pinned unordered_dense container fills each erased slot from the
++    // tail. Descending order visits every original key exactly once without
++    // allocating scratch storage in a context callback. Copy before Erase.
++    for (size_t N = BlockList.size(); N; --N) {
++      const auto& Item = BlockList.values()[N - 1];
++      const auto Address = Item.first;
++      bool Affected = Item.second.Superseded;
++      for (const auto Page : Item.second.CodePages) {
++        for (const auto Change : Pages) {
++          Affected |= Page == Change;
++        }
++      }
++      if (Affected) {
++        Erase(Address, Lock);
++      }
++    }
++    return true;
++  }
++
+   void InvalidateRange(uint64_t Start, uint64_t Length) {
+     auto lk = AcquireWriteLock();
+
+     auto lower = CodePages.lower_bound(Start >> 12);
+@@ -140,8 +225,11 @@
+   }
+
+   void AddBlockLink(uint64_t GuestDestination, FEXCore::Context::ExitFunctionLinkData* HostLink,
+                     const FEXCore::Context::BlockDelinkerFunc& delinker, const LookupCacheWriteLockToken&) {
++    if (BlockList.find(GuestDestination) == BlockList.end()) {
++      OrphanLink = true;
++    }
+     BlockLinks->insert({{GuestDestination, HostLink}, delinker});
+   }
+
+   bool AddBlockExecutableRange(const std::ranges::input_range auto& Addresses, uint64_t Start, uint64_t Length, const LookupCacheWriteLockToken&) {
+@@ -362,8 +450,9 @@
+
+   void ClearCache(const LookupCacheWriteLockToken&);
+   void ClearL2Cache(const LookupCacheBaseLockToken&);
+   void ClearThreadLocalCaches(const LookupCacheWriteLockToken&);
++  void ClearExecLocalCaches(const LookupCacheWriteLockToken&);
+
+   uintptr_t GetL1Pointer() const {
+     return L1Pointer;
+   }
+--- a/FEXCore/Source/Interface/Core/LookupCache.cpp
++++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
+@@ -85,8 +85,14 @@
+                                       ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + CODE_SIZE, false);
+   AllocateOffset = 0;
+ }
+
++void LookupCache::ClearExecLocalCaches(const LookupCacheWriteLockToken&) {
++  // Retained direct calls bypass FindBlock. Keep the conservative reverse
++  // index so later SMC still resets the guest return stack on such a page.
++  FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer), TotalCacheSize, false);
++}
++
+ void LookupCache::ClearThreadLocalCaches(const LookupCacheWriteLockToken&) {
+   // TODO: Preserve code cache entries?
+   // Clear L1 and L2 by clearing the full cache.
+   FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer), TotalCacheSize, false);
+@@ -105,7 +111,9 @@
+   // Allocate a new pointer from the BlockLinks pma again.
+   BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
+   // All code is gone, clear the block list
+   BlockList.clear();
++  UntrackedEntry = false;
++  OrphanLink = false;
+ }
+
+ } // namespace FEXCore
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -280,9 +280,11 @@
+   const auto Breakpoints = X86State::DebugBreakpoints::FromRegisters(State.dr, DR7);
+   if (Breakpoints == Thread->DebugBreakpoints) {
+     return;
+   }
+-  const bool WasActive = Thread->DebugBreakpoints.Active();
++  uintptr_t ExecStart {}, ExecEnd {};
++  const auto Previous = Thread->DebugBreakpoints;
++  const bool WasActive = Previous.Active();
+   Thread->DebugBreakpoints = Breakpoints;
+   Thread->CurrentFrame->DebugWatchHit = 0;
+   WindowProfileCauses::DebugChanged(WasActive, Breakpoints.Active());
+
+@@ -292,9 +294,38 @@
+   // generation and flush every thread's cache).
+   if (Breakpoints.Active() && !WasActive) {
+     Thread->CPUBackend->SetPrivateCodeBuffer(true);
+     ClearCodeCache(Thread, true);
++  } else if (WindowProfileCauses::PrivateExecPages.load(std::memory_order_acquire) &&
++             Previous.NumExec && Breakpoints.NumExec && !Previous.NumWatch && !Breakpoints.NumWatch &&
++             !Thread->CurrentFrame->SignalHandlerRefCounter && Thread->CPUBackend->PrivateMapBounds(Thread->LookupCache->Shared, ExecStart, ExecEnd)) {
++    // SetDebugRegisters runs with this guest stopped. Keep the original
++    // register updates, all local cache resets and all return resets.
++    // Include unchanged pages to cover reordered/aliased DR slots.
++    uint64_t Pages[8] {};
++    size_t Count {};
++    for (const auto* Set : {&Previous, &Breakpoints}) {
++      for (uint8_t i = 0; i < Set->NumExec; ++i) {
++        Pages[Count++] = Set->Execs[i].Address & FEXCore::Utils::FEX_PAGE_MASK;
++      }
++    }
++    {
++      const auto lk = Thread->LookupCache->AcquireWriteLock();
++      auto* Map = Thread->LookupCache->Shared;
++      size_t Result {};
++      if (!Map->InvalidateExecPages({Pages, Count}, lk, ExecStart, ExecEnd, &Result)) {
++        WindowProfileCauses::Add(WindowProfileCauses::Field::OtherFlush);
++        Thread->LookupCache->ClearCache(lk);
++      } else {
++        Thread->LookupCache->ClearExecLocalCaches(lk);
++      }
++      WindowProfileCauses::Decision(Result);
++    }
++    Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+   } else {
++    if (Previous.NumExec && Breakpoints.NumExec && !Previous.NumWatch && !Breakpoints.NumWatch) {
++      WindowProfileCauses::Decision(Thread->CurrentFrame->SignalHandlerRefCounter ? 7 : 8);
++    }
+     ClearCodeCache(Thread, false);
+   }
+ }
+
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -626,8 +626,21 @@
+   auto lk_inval = GuardSignalDeferringSection<std::shared_lock>(static_cast<Context::ContextImpl*>(Thread->CTX)->CodeInvalidationMutex, Thread);
+
+   // Lock here is necessary to prevent simultaneous linking and delinking
+   auto lk = Thread->LookupCache->AcquireWriteLock();
++
++  if (WindowProfileCauses::PrivateExecPages.load(std::memory_order_acquire) &&
++      static_cast<Arm64JITCore*>(Thread->CPUBackend.get())->PrivateCodeBuffer) {
++    // Lookup and link publication are separate critical sections. If SMC
++    // evicted the translation in between, do not publish a stale branch.
++    const auto& Blocks = Thread->LookupCache->Shared->BlockList;
++    const auto It = Blocks.find(GuestRip);
++    if (It == Blocks.end() || It->second.HostCode != HostCode) {
++      WindowProfileCauses::Decision(11);
++      Frame->State.rip = GuestRip;
++      return Frame->Pointers.DispatcherLoopTop;
++    }
++  }
+
+   // For non-calls, this would extend into the block's code, however that's fine as an out-of-range adr would never
+   // be generated avoiding any false positives.
+   uintptr_t KnownCallMarkerAddr = CallerAddress - 0x8;

@@ -29,13 +29,14 @@ test "$(stat -c %u "$f")" = "$(id -u)" || exit 1
 """
 # Protect slot membership with an epoch on the device. Individual counters
 # from the same live thread can still advance between reads.
-MODES = ("profile-stats", "profile-causes")
+MODES = ("profile-stats", "profile-causes", "private-exec")
 
 
 def snapshot_command(mode):
     if mode not in MODES:
         raise ValueError("Expected a private counter build")
-    expected = fex.CAUSES_SHA256 if mode == "profile-causes" else fex.PROFILE_SHA256
+    expected = {"profile-stats": fex.PROFILE_SHA256, "profile-causes": fex.CAUSES_SHA256,
+                "private-exec": fex.EXEC_SHA256}[mode]
     return fex.CHECK + f"""
 test "$(readlink files/imagefs/home/xuser)" = ./xuser-4
 test ! -L {fex.TARGET} && test "$(sha256sum {fex.TARGET} | cut -c1-64)" = {expected} || exit 1
@@ -51,8 +52,10 @@ test "$(stat -c '%d:%i' "$f")" = "$stamp"
 
 def decode(raw, wine_pid, mode):
     parsed = reader.decode(raw, wine_pid)
-    if mode not in MODES or ("causes" in parsed) != (mode == "profile-causes"):
+    if mode not in MODES or ("causes" in parsed) != (mode in ("profile-causes", "private-exec")):
         raise ValueError("Profile extension does not match selected DLL")
+    if ("exec_pages" in parsed) != (mode == "private-exec"):
+        raise ValueError("Private cache extension does not match selected DLL")
     return parsed
 
 
@@ -122,6 +125,8 @@ def capture(adb, boot, wine_pid, output, mode="profile-stats"):
     result = {k: decoded[k] for k in ("pid", "counter_hz", "started", "retired", "live", "dropped", "totals")}
     if "causes" in decoded:
         result["causes"] = decoded["causes"]
+    if "exec_pages" in decoded:
+        result["exec_pages"] = decoded["exec_pages"]
     return result
 
 

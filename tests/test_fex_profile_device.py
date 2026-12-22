@@ -39,9 +39,25 @@ def packet(payload, *, before=None, after=None):
 
 
 class SnapshotTest(unittest.TestCase):
+    def test_private_decision_header(self):
+        raw = bytearray(page())
+        R.EXEC_HEADER.pack_into(raw, R.EXEC_OFFSET, R.EXEC_MAGIC, 1, R.EXEC_HEADER.size, *range(12))
+        with self.assertRaises(ValueError):
+            device.decode(raw, WINE_PID, "private-exec")
+        R.CAUSES_HEADER.pack_into(raw, R.CAUSES_OFFSET, R.CAUSES_MAGIC, 1, R.CAUSES_HEADER.size, *range(16))
+        result = device.decode(raw, WINE_PID, "private-exec")["exec_pages"]
+        self.assertEqual((result["partial"], result["untracked_previous"]), (0, 10))
+        raw[R.EXEC_OFFSET] ^= 1
+        with self.assertRaises(ValueError):
+            device.decode(raw, WINE_PID, "private-exec")
+
     def test_extended_profile_requires_matching_abi_and_dll(self):
         raw = bytearray(page())
         R.CAUSES_HEADER.pack_into(raw, R.CAUSES_OFFSET, R.CAUSES_MAGIC, 1, R.CAUSES_HEADER.size, *range(16))
+        self.assertIn(device.fex.EXEC_SHA256, device.snapshot_command("private-exec"))
+        self.assertNotIn(device.fex.CAUSES_SHA256, device.snapshot_command("private-exec"))
+        with self.assertRaises(ValueError):
+            device.decode(raw, WINE_PID, "private-exec")
         self.assertIn(device.fex.CAUSES_SHA256, device.snapshot_command("profile-causes"))
         self.assertNotIn(device.fex.PROFILE_SHA256, device.snapshot_command("profile-causes"))
         self.assertEqual(device.decode(raw, WINE_PID, "profile-causes")["causes"]["other_flush"], 15)

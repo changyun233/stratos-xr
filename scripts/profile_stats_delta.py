@@ -20,6 +20,7 @@ else:
 READER = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/probes/fex-profile-stats/read.py"))
 COUNTERS = READER["COUNTERS"]
 CAUSES_COUNTERS = READER["CAUSES_COUNTERS"]
+EXEC_COUNTERS = READER["EXEC_COUNTERS"]
 FILE_BYTES = READER["FILE_BYTES"]
 LIFETIME = ("started", "retired", "dropped", "peak_live", "epoch")
 CLOCK = "CLOCK_BOOTTIME"
@@ -148,6 +149,11 @@ def difference(first, last, tid=None):
     }
     if "causes" in old and "causes" in new:
         result["causes"] = increments(old["causes"], new["causes"], CAUSES_COUNTERS, "profile causes counters")
+    old_exec, new_exec = old.get("exec_pages"), new.get("exec_pages")
+    if (old_exec is None) != (new_exec is None):
+        raise ValueError("exec_pages extension is missing from one export")
+    if old_exec is not None and new_exec is not None:
+        result["exec_pages"] = increments(old_exec, new_exec, EXEC_COUNTERS, "exec_pages counters")
     if tid is not None:
         result["selected_thread"] = by_thread(old, new, tid, lifetime, hz)
     return result

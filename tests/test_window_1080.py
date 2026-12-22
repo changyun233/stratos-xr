@@ -114,6 +114,9 @@ class Window1080ConfigTest(unittest.TestCase):
             (("probe", "--boot-30hz"), "once with launch"),
             (("install", "--boot-30hz"), "once with launch"),
             (("launch", "--boot-30hz", "--boot-30hz"), "once with launch"),
+            (("probe", "--fex-private-exec"), "with install or launch"),
+            (("launch", "--fex-private-exec", "--fex-private-exec"), "full option name once"),
+            (("install", "--fex-profile-causes", "--fex-private-exec"), "not allowed"),
             (("probe", "--fex-profile-causes"), "with install or launch"),
             (("launch", "--fex-profile-causes", "--fex-profile-causes"), "full option name once"),
             (("install", "--fex-profile-stats", "--fex-profile-causes"), "not allowed"),
@@ -1013,6 +1016,24 @@ class Window1080InstallTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 window.launch(steam_tray=True)
             self.assertEqual(prepare.call_count, 2)
+
+    def test_window_private_exec_opt_in(self):
+        (self.root / window.HOME / ".container").write_bytes(b'{"id":4,"envVars":""}')
+        window.install(private_exec=True)
+        self.check_build.assert_called_once_with("private-exec")
+        with self.assertRaisesRegex(ValueError, "FEX profile"):
+            window.environment_keys([b"stratos_fex_exec_pages=0"])
+        with patch("scripts.window_hwvideo.prepare", return_value=("temp", "probe")) as prepare, \
+                patch.object(window, "start_shortcut"), patch.object(window, "require_new_profile") as check:
+            window.launch(private_exec=True)
+            check.assert_called_once_with()
+            self.check_build.assert_called_with("private-exec")
+            for marker in (b"STRATOS_FEX_PROFILE_STATS=1", b"STRATOS_FEX_EXEC_PAGES=1"):
+                self.assertEqual(prepare.call_args.args[0].count(marker), 1)
+            with self.assertRaisesRegex(ValueError, "Select one FEX build"):
+                window.launch(profile_causes=True, private_exec=True)
+            self.assertEqual(prepare.call_count, 1)
+        self.assertEqual(self.entry.read_bytes(), NATIVE_DESKTOP)
 
     def test_fex_profile_causes_pinned_variant(self):
         (self.root / window.HOME / ".container").write_bytes(b'{"id":4,"envVars":""}')

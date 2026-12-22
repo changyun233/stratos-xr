@@ -21,6 +21,12 @@ MAGIC = b"STFXPRF1"
 CAUSES_OFFSET = 256
 CAUSES_HEADER = struct.Struct("<8sII16Q")
 CAUSES_MAGIC = b"STFXWHY1"
+EXEC_OFFSET = 512
+EXEC_HEADER = struct.Struct("<8sII12Q")
+EXEC_MAGIC = b"STFXEPX1"
+EXEC_COUNTERS = ("partial", "bounds", "link", "caller", "host_code",
+                 "page_alignment", "missing_page", "signal_ref", "private_buffer",
+                 "orphan_link", "untracked_previous", "link_retry")
 CAUSES_COUNTERS = (
     "lookup", "skipped_exec", "skipped_watch", "debug_enter", "debug_leave", "debug_change",
     "private_alloc", "shared_alloc", "private_bytes", "full_flush", "ir_success",
@@ -81,6 +87,12 @@ def decode(data, expected_pid=None):
             raise ValueError("Unrecognized profile causes extension")
         # Each counter is cumulative, but the fields are sampled independently.
         result["causes"] = dict(zip(CAUSES_COUNTERS, values, strict=True))
+    decisions = data[EXEC_OFFSET:EXEC_OFFSET + EXEC_HEADER.size]
+    if any(decisions):
+        magic, version, size, *values = EXEC_HEADER.unpack(decisions)
+        if "causes" not in result or (magic, version, size) != (EXEC_MAGIC, 1, EXEC_HEADER.size):
+            raise ValueError("Unrecognized private cache extension")
+        result["exec_pages"] = dict(zip(EXEC_COUNTERS, values, strict=True))
     return result
 
 

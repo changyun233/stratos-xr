@@ -35,6 +35,9 @@ FEX_COLLECT_BUILD = "fex-collect-current"
 FEX_COLLECT_SHA256 = "e1cb7d6ad50394690e01339420d4be0b33308ed7a27b61931971055efd6e2d8f"
 FEX_COLLECT_ENV = b"FEX_RPMALLOC_EXIT_COLLECT"
 FEX_COLLECT_MARKER = FEX_COLLECT_ENV + b"\0"
+EXEC_BUILD = "private-exec-current"
+EXEC_SHA256 = "03159f369a4e87c7c4ee9b6da5aaf7f229dadebdf086aac582731a98b343b63a"
+EXEC_ENV = b"STRATOS_FEX_EXEC_PAGES"
 CAUSES_BUILD = "profile-causes-current"
 CAUSES_SHA256 = "d59019586f7b653c289a4ff32905037a79f1ff99bcf29d9e18d35197b9ac810b"
 PROFILE_BUILD = "profile-stats-current"
@@ -76,13 +79,15 @@ def lifetime_binary(mode):
         "core-lto": (CORE_LTO_BUILD, CORE_LTO_SHA256),
         "profile-stats": (PROFILE_BUILD, PROFILE_SHA256),
         "profile-causes": (CAUSES_BUILD, CAUSES_SHA256),
+        "private-exec": (EXEC_BUILD, EXEC_SHA256),
     }[mode]
     data = (ROOT / "build" / name / BINARY).read_bytes()
     if (sha(data) != expected or not data.startswith(b"MZ")
             or data[64:81] != b"Wine builtin DLL\0" or b"SetSnapshotMapper" not in data
             or (mode in ("cache-stats", "link-stats") and CACHE_STATS_MARKER not in data)
             or (mode == "link-stats" and LINK_STATS_MARKER not in data)
-            or (mode in ("profile-stats", "profile-causes") and PROFILE_ENV + b"\0" not in data)
+            or (mode in ("profile-stats", "profile-causes", "private-exec") and PROFILE_ENV + b"\0" not in data)
+            or (mode == "private-exec" and EXEC_ENV + b"\0" not in data)
             or (mode == "collect" and FEX_COLLECT_MARKER not in data)):
         raise ValueError(f"Unexpected {mode} emulator for the lifetime comparison")
     return data
@@ -93,13 +98,13 @@ def switch_lifetime(guard, mode):
     # remains possible using the pinned digest if the candidate file disappears.
     view = lifetime_binary("view")
     new = lifetime_binary(mode) if mode != "view" else view
-    if mode in ("helper", "cache-stats", "link-stats", "l1-layout", "collect", "core-lto", "profile-stats", "profile-causes"):
+    if mode in ("helper", "cache-stats", "link-stats", "l1-layout", "collect", "core-lto", "profile-stats", "profile-causes", "private-exec"):
         lifetime_binary("lifetime")
-    if mode in ("core-lto", "profile-stats", "profile-causes"):
+    if mode in ("core-lto", "profile-stats", "profile-causes", "private-exec"):
         accepted = "|".join((LIFETIME_SHA256, sha(new)))
     else:
         accepted = "|".join((VIEW_SHA256, LIFETIME_SHA256, HELPER_SHA256, CACHE_STATS_SHA256, LINK_STATS_SHA256,
-                             L1_LAYOUT_SHA256, FEX_COLLECT_SHA256, CORE_LTO_SHA256, PROFILE_SHA256, CAUSES_SHA256))
+                             L1_LAYOUT_SHA256, FEX_COLLECT_SHA256, CORE_LTO_SHA256, PROFILE_SHA256, CAUSES_SHA256, EXEC_SHA256))
     original = sha((ROOT / "build/fibers/current" / BINARY).read_bytes())
     expected = sha(new)
     private(f"""
@@ -156,7 +161,8 @@ mv -f "$tmp" "$t"
     compare = {"install-lifetime": "lifetime", "restore-view": "view", "install-helper": "helper",
                "install-cache-stats": "cache-stats", "install-link-stats": "link-stats",
                "install-l1-layout": "l1-layout", "install-collect": "collect", "install-core-lto": "core-lto",
-               "install-profile-stats": "profile-stats", "install-profile-causes": "profile-causes"}
+               "install-profile-stats": "profile-stats", "install-profile-causes": "profile-causes",
+               "install-private-exec": "private-exec"}
     if action in compare:
         switch_lifetime(guard, compare[action])
         return
@@ -243,11 +249,11 @@ def helper_profile(instance, mib):
 
 
 def check_build(mode):
-    if mode in ("lifetime", "helper", "cache-stats", "link-stats", "l1-layout", "collect", "core-lto", "profile-stats", "profile-causes"):
+    if mode in ("lifetime", "helper", "cache-stats", "link-stats", "l1-layout", "collect", "core-lto", "profile-stats", "profile-causes", "private-exec"):
         digest = sha(lifetime_binary(mode))
     else:
         digest = sha((ROOT / "build/fibers" / BUILDS[mode] / BINARY).read_bytes())
-    guard = f"test -f {TARGET} && test ! -L {TARGET} || exit 1\n" if mode in ("collect", "core-lto", "profile-stats", "profile-causes") else ""
+    guard = f"test -f {TARGET} && test ! -L {TARGET} || exit 1\n" if mode in ("collect", "core-lto", "profile-stats", "profile-causes", "private-exec") else ""
     private(guard + f"""test "$(sha256sum {TARGET} | cut -d' ' -f1)" = {digest}""")
 
 
@@ -375,6 +381,7 @@ if __name__ == "__main__":
     parser.add_argument("action", choices=["install", "install-view", "install-tuned", "install-lifetime",
                                           "install-helper", "install-cache-stats", "install-link-stats",
                                           "install-l1-layout", "install-collect", "install-core-lto", "install-profile-stats", "install-profile-causes",
+                                          "install-private-exec",
                                           "restore-view", "restore", *BUILDS,
                                           "probe-on", "probe-off", "probe-view", "probe-limit"])
     args = parser.parse_args()

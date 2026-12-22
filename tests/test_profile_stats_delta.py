@@ -16,6 +16,8 @@ CAUSE_KEYS = (
     "private_alloc", "shared_alloc", "private_bytes", "full_flush", "ir_success",
     "guest_instructions", "one_instruction", "code_bytes", "private_full", "other_flush",
 )
+EXEC_KEYS = ("partial", "bounds", "link", "caller", "host_code", "page_alignment", "missing_page", "signal_ref",
+             "private_buffer", "orphan_link", "untracked_previous", "link_retry")
 
 
 def page(slots, *, started=None, retired=0, dropped=0, peak=None, retired_values=0, wine=834, hz=19_200_000):
@@ -44,6 +46,12 @@ def bounds(first, last):
 def with_causes(page_data, values, *, magic=b"STFXWHY1", version=1, size=144):
     data = bytearray(page_data)
     struct.pack_into("<8sII16Q", data, 256, magic, version, size, *values)
+    return bytes(data)
+
+
+def with_exec_pages(page_data, values):
+    data = bytearray(page_data)
+    struct.pack_into("<8sII12Q", data, 512, b"STFXEPX1", 1, 112, *values)
     return bytes(data)
 
 
@@ -152,6 +160,32 @@ class ProfileDeltaTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "profile causes counters went backwards"):
             self.compare(a, b)
 
+    def test_exec_pages_is_a_process_wide_delta(self):
+        base = with_causes(page([(30, 5)]), [0] * 16)
+        before = self.write("a", with_exec_pages(base, [0] * 12), 1000)
+        unchanged = self.write("b", with_exec_pages(base, [0] * 12), 2000)
+        after = self.write("c", with_exec_pages(base, range(12)), 3000)
+        self.assertEqual(self.compare(before, unchanged)["exec_pages"], dict.fromkeys(EXEC_KEYS, 0))
+        result = self.compare(unchanged, after, 30)
+        self.assertEqual(result["exec_pages"], dict(zip(EXEC_KEYS, range(12), strict=True)))
+        self.assertNotIn("exec_pages", result["selected_thread"])
+
+    def test_exec_pages_regression_is_rejected(self):
+        base = with_causes(page([(30, 5)]), [0] * 16)
+        a = self.write("a", with_exec_pages(base, [1] * 12), 1000)
+        b = self.write("b", with_exec_pages(base, [2] * 11 + [0]), 2000)
+        with self.assertRaisesRegex(ValueError, "exec_pages counters went backwards"):
+            self.compare(a, b)
+
+    def test_exec_pages_missing_at_either_endpoint_is_rejected(self):
+        base = with_causes(page([(30, 5)]), [0] * 16)
+        present = with_exec_pages(base, [0] * 12)
+        for first, last in ((base, present), (present, base)):
+            a = self.write("a", first, 1000)
+            b = self.write("b", last, 2000)
+            with self.assertRaisesRegex(ValueError, "exec_pages extension is missing from one export"):
+                self.compare(a, b)
+
     def test_bad_export_bytes_and_wine_id_are_rejected(self):
         for options in ({"sha256": "0" * 64}, {"wine_pid": 835}, {"clock": "wine-qpc"}):
             with self.subTest(options=options), self.assertRaises(ValueError):
@@ -181,6 +215,7 @@ class ProfileDeltaTest(unittest.TestCase):
         self.assertNotIn("selected_thread", converted["deltas"][0])
         self.assertEqual(converted["deltas"][0]["totals"]["jit_attempt"], 10)
         self.assertEqual(converted["deltas"][0]["causes"], dict.fromkeys(CAUSE_KEYS, 1))
+        self.assertNotIn("exec_pages", converted["deltas"][0])
 
 
 if __name__ == "__main__":
