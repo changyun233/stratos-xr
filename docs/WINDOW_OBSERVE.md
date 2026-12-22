@@ -33,3 +33,15 @@ python3 -B scripts/window_rebind.py --serial "$ANDROID_SERIAL" --shim-sha256 "$s
 ```
 
 [重绑工具](../scripts/window_rebind.py)检查 xuser-4 的 StratosUITest、StratosView 和 Stratos1080 持久入口。仅修正已知 LD_PRELOAD 列表中合并库的包目录，保留原文件的其他字节。首次及每轮修改前的备份在容器私有 .window-rebind 下。启动时重新生成一次性硬解入口。事务期间保持应用关闭。若中途应用重新启动而无法安全回退，保留事务锁和备份，先对照实际文件再恢复。
+
+### 处理单次会话
+
+用当前应用 PID 和新建的 XServer 会话限定日志来源。会话重建后另存 CSV。不要把 PID 复用或不同来源的计数拼接在一起。
+
+```sh
+adb shell -T logcat -b main -v raw --pid="$APP_PID" -s WxrPresentStats:I | grep -E '^1,[0-9,]+$' >"$CSV"
+python3 -B scripts/window_observe.py "$CSV"
+python3 -B scripts/window_observe.py "$CSV" --start-ns "$START_NS" --end-ns "$END_NS"
+```
+
+时间使用 Android System.nanoTime。只统计完全落入区间的快照差，超过 3 秒的报告空档单列。首个累计值及跨界差不折算为区间内速率。版本 1 无会话标识，工具无法代为确认来源。

@@ -1247,3 +1247,24 @@ awk 'NR>1 && $1>=37186.7 && $1<=37363.94 {if(!m){m=$2; a=$11; b=$12}
     if($2<m)m=$2; if($6>g)g=$6; i=$11; o=$12}
     END{print i-a-skipi, o-b-skipo, m/1024, g/1024}' build/full/hw32-pressure.log
 ```
+
+### hw33 普通窗口交付统计及后段分配降速
+
+在容器空闲、已备份原 APK、私有入口和图形日志的情况下，07:45:21 同签名覆盖安装观测版，07:45:56 修复并复查受管快捷方式中的合并库路径。只对本轮启用 [Present 观测标记](docs/WINDOW_OBSERVE.md)。同时试用 1536–2816 MiB 段限速，无法单独归因。PID 29062，创建 tick 3764146，Wine PID 1388。07:49:20 认证 22/22，07:49:25 验证 c2.qti.avc.decoder 已输出 472 帧，07:53:02 至少 8621 帧，Adreno 的 4K NV12 到 BGRA 转换在 07:51:58 至少 6120 帧。呈现为 1920×1080 三图。第三、四组挂载 7.6845 / 283.8754 秒，首见完成的进程年龄约 107 / 387 秒。07:54:27 加载 SimObjects 28%，07:55:46 世界数据 68%。07:57:18 回到 top-app，07:57:20.359 系统报告 critical pressure，以 oom_score_adj 0 回收应用。进程寿命约 570 秒，无主菜单。最后读到分配样本 470，累计完成 106 次等待共 25582 毫秒，采样峰值 2188687488 字节。未观测到正常销毁，不外推最终分配量。下列窗口内去除监视中断后换入 / 换出 439626 / 1352269 页，最低可用约 252 MiB，图形占用峰约 3768 MiB。
+
+```sh
+python3 -B scripts/window_1080.py install --fex-lifetime --alloc-stats --tail-pace --pace --wsi
+python3 -B scripts/window_1080.py launch --steam-tray --tray-clock --fex-lifetime --alloc-stats --tail-pace --pace --wsi --gpu-color --conversion-meta
+adb shell -T logcat -b main -v raw --pid=12158 -s WxrPresentStats:I | grep -E '^1,[0-9,]+$' >build/full/hw33-observe.csv
+python3 -B scripts/window_observe.py build/full/hw33-observe.csv >build/full/hw33-observe.json
+python3 -B scripts/window_alloc_clock.py build/full/hw33.json build/full/hw33-pairs.log capture window-alloc-1388-1-37706129.csv --samples 22 --interval 30
+out=build/full/hw33-snapshot-final
+python3 -B scripts/window_alloc_clock.py build/full/hw33.json build/full/hw33-pairs.log export build/full/hw33-pressure.log "$out"
+python3 -B scripts/window_alloc_report.py "$out"/window-alloc-*.csv "$out/pressure.log" build/full/hw33.json --clock-anchors "$out/anchors.json" --max-offset-width 0.8
+awk 'NR>1 && $1>=38028.46 && $1<=38209.9 {if(!m){m=$2;a=$11;b=$12}
+    if(prev&&$1-prev>2.5){skipi+=$11-i;skipo+=$12-o}prev=$1
+    if($2<m)m=$2; if($6>g)g=$6; i=$11;o=$12}
+    END{print i-a-skipi,o-b-skipo,m/1024,g/1024}' build/full/hw33-pressure.log
+```
+
+应用进程 12158 的单次会话共 313 个累计快照，311 段连续差分计入 17102 次 FLIP，另有 4.003 秒的报告间隙包含 155 次。全部为零 COPY，两个 stride 都是 1920 像素。连续段仅 4 次 CPU 上传。fence 全为 None，检查平均 10.25 微秒。含目标 draw 的 Java GL 回调平均约 0.659 毫秒，不含 GPU 执行、EGL 交换和系统合成。计数可以包含其他同尺寸窗口，不能用作游戏成功呈现 FPS。07:58:23 移走观测标记，07:58:28 已切回普通节流和三图 WSI 计时版，保留原包和日志。
