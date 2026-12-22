@@ -1307,3 +1307,34 @@ python3 -B scripts/window_landmarks.py build/full/hw34-pressure.log --boot-recor
 08:07:12–19 挂载到 08:14:03–10 世界数据之间，游戏 Scudo 两类显式标记区合计 PSS 372976 → 234804 KiB，SwapPss 142628 → 274068 KiB。未带这些已识别标签的匿名 rw-p 组 PSS 1992000 → 1958656 KiB，SwapPss 997140 → 1884032 KiB。线程栈和 TLS 标记区 PSS 都低于 1 MiB。Steam 网页辅助进程由七个变为六个。进程快照依次获得，不能按匿名段外形直接推定具体模块。
 
 用首条连续三次超过指定 GfxTotal 的样本，限定于第四组挂载后。下界为创建时钟加上第四组前一条进程观测的保守年龄下界。2400 MiB 地标年龄约 554.77 秒，当时 MemAvailable 730.3 MiB、SwapFree 10247.4 MiB，前 15 秒换入约 5367 页/秒，后 30 秒可用内存最低 338.7 MiB。2800 MiB 地标年龄约 583.57 秒，当时可用 338.7 MiB，前 15 秒换入约 5561 页/秒，后 30 秒缺测。此前 hw23、hw25 的同一 2400 MiB 地标 SwapFree 均超过 11200 MiB，随后 30 秒可用内存低点均在 490 MiB 以上。按相同观测点复查后，hw34 仍落在较高换页压力组。这不是系统的回收阈值。
+
+### hw35 至 hw36 暂存池与堆快照
+
+08:16:17 在空闲调试容器部署两个独立诊断，08:16:51 云上传完成。游戏 PID 30466、tick 3941350 于 08:18:19 以 −1073741819 退出，未取得呈现链或池统计。08:18:21 Steam 报告已同步，08:18:34 从同一客户端和硬解配置重发一次 -FastLaunch。第二进程 31319、创建 tick 3948877、Wine PID 1476，三图 1920×1080。08:19:58 截图为黑屏，08:20:08 认证 22/22，08:20:15 恢复 top-app，两次硬解检查确认专用工厂和 c2.qti.avc.decoder，08:20:34 已记录至少 960 帧 Adreno 4K NV12 至 BGRA。第三、四组挂载用时 9.4705 和 249.6242 秒，首见年龄约 111 / 359 秒。08:24:44 SimObjects 27%，08:25:56 世界数据 59%。08:27:52 恢复一次 top-app，随后又回到 foreground，08:28:09 的前台请求仍为 foreground。08:28:31.159 系统报告交换空间不足且 thrashing 48%，回收 oom_score_adj 102 的调试应用，未进菜单。LMKD 报告的有效剩余 830800 KiB 和门槛 838860 KiB 与 /proc/meminfo 的 SwapFree 口径不同。08:29 撤回图形观测库，保留原数据和诊断副本。
+
+```sh
+bash tests/test-window-heap-sample.sh
+bash scripts/build-window-alloc-stats.sh --scratch-stats
+bash tests/window-scratch/test.sh
+python3 -B scripts/window_1080.py install --fex-lifetime --alloc-stats --scratch-stats --pace --wsi
+python3 -B scripts/window_1080.py launch --steam-tray --tray-clock --fex-lifetime --alloc-stats --scratch-stats --pace --wsi --gpu-color --conversion-meta --heap-sample
+python3 -B scripts/window_landmarks.py build/full/hw36-pressure.log --boot-record build/full/hw36.json --vfs4-min-boottime 39840.77
+s=1476-1-39553237
+python3 -B scripts/window_alloc_clock.py build/full/hw36.json build/full/hw36-pairs.log capture window-alloc-$s.csv --samples 22 --interval 30
+out=build/full/hw36-snapshot-final
+python3 -B scripts/window_alloc_clock.py build/full/hw36.json build/full/hw36-pairs.log export build/full/hw36-pressure.log "$out"
+python3 -B scripts/window_alloc_report.py "$out"/window-alloc-*.csv "$out/pressure.log" build/full/hw36.json --clock-anchors "$out/anchors.json" --max-offset-width 0.8
+p=build/full/hw36-pool-final
+python3 -B scripts/window_scratch_report.py "$p/window-scratch-$s.csv" "$p/window-alloc-$s.csv" --last-seconds 60
+awk '$9>m{m=$9}$5>n{n=$5} END {print NR,m,n}' "$p/heap.txt"
+awk 'NR>1 && $1>=39995 && $1<40081.00 {if(!m){m=$2;a=$11;b=$12}if($2<m)m=$2;if($6>g)g=$6;i=$11;o=$12}
+ END{print (i-a),(o-b),m/1024,g/1024}' build/full/hw36-pressure.log
+```
+
+时钟配对 17 次后随进程退出而中断。495 条分配、101 条暂存池快照核对了同一后缀、采样序号和 QPC 时间顺序。显式峰值 2370288256 字节，与成功进入菜单的 hw25 相同。到最后一条暂存池样本，三个池均无创建或归还记录。未观察到销毁，不能推断更晚的状态。视频帧数随解码器重建重置。31 条 Bionic 样本的 fordblks 最大值 5886288 字节，查询最长 2700 微秒。未部署强制 purge。08:25:28–38 的系统汇总显示 9378528 KiB 换出数据使用 3222552 KiB 实际 ZRAM。2400 / 2800 MiB 两个图形地标约为年龄 507.55 / 536.35 秒，前 15 秒换入约 3168 / 6320 页每秒，后 30 秒可用内存低点约 225 / 175 MiB。BOOTTIME 39995–40081 秒换入 / 换出 1691217 / 2897222 页，图形峰约 3956 MiB。该轮只诊断启动，未用来验收帧率。
+
+### 头显 FEX 线程退出探针
+
+[源码与验证方法](docs/WINDOW_TRANSLATION_MEMORY.md#实机线程退出探针)。08:32:00，lifetime 版通过 48 个工作线程，计时 32.5887 毫秒。08:34 早期候选 c73ff0b 在关闭回收的独立探针下没有输出，未用于游戏。其 swprintf 调用传入缓冲区长度与格式串，Wine 的 ntdll.spec 在该导出位置约定第二参数为格式串。已回退，在独立补丁中用固定大小 UTF-16 数字组装代替格式化函数。
+
+修复版 e1cb7d6a 两次构建一致。08:37:52 control 为 31.3243 毫秒，08:38:14 exit 为 30.6598 毫秒。各自有 48 个计算结果与 Python 独立计算一致、48 个可统计的正常线程退出。两次的跨线程待处理块、尝试释放、成功释放和失败字节均为零。仅为单次正确性验证，不能由这两个耗时宣布加速。分配器单独跑合成用例时有 201314304 字节成功归还，不能套用到游戏。

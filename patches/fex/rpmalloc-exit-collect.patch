@@ -1,0 +1,366 @@
+--- a/External/rpmalloc/rpmalloc/rpmalloc.h
++++ b/External/rpmalloc/rpmalloc/rpmalloc.h
+@@ -225,6 +225,18 @@
+ RPMALLOC_EXPORT void
+ rpmalloc_thread_collect(void);
+
++//! Per-call totals from explicitly collecting the current thread's own heap.
++//! Custom memory callbacks expose no result, so only their attempts are counted.
++typedef struct rpmalloc_collect_stats_t {
++	size_t blocks;
++	size_t attempted_bytes;
++	size_t succeeded_bytes;
++	size_t failed_bytes;
++} rpmalloc_collect_stats_t;
++
++void
++rpmalloc_thread_collect_stats(rpmalloc_collect_stats_t* stats);
++
+ //! Query if allocator is initialized for calling thread
+ RPMALLOC_EXPORT int
+ rpmalloc_is_thread_initialized(void);
+--- a/External/rpmalloc/rpmalloc/rpmalloc.c
++++ b/External/rpmalloc/rpmalloc/rpmalloc.c
+@@ -456,6 +456,8 @@
+ 	uint32_t page_free_commit_count[3];
+ 	//! Multithreaded free list
+ 	atomic_uintptr_t thread_free[3];
++	//! Owner-only accounting during an explicit measured collection.
++	rpmalloc_collect_stats_t* collect_stats;
+ 	//! Available partially initialized spans for each page type
+ 	span_t* span_partial[3];
+ 	//! Spans in full use for each page type
+@@ -908,14 +910,16 @@
+ 	(void)sizeof(size);
+ }
+
+-static void
+-os_mdecommit(void* address, size_t size) {
++static int
++os_mdecommit_result(void* address, size_t size) {
+ #if ENABLE_DECOMMIT
+ 	if (global_config.disable_decommit)
+-		return;
++		return 0;
++	int success = 1;
+ #if PLATFORM_WINDOWS
+ 	if (!VirtualFree(address, size, MEM_DECOMMIT)) {
+ 		rpmalloc_assert(0, "Failed to decommit virtual memory block");
++		success = 0;
+ 	}
+ #else
+ 		/*
+@@ -938,6 +942,7 @@
+ 	if (posix_madvise(address, size, POSIX_MADV_DONTNEED)) {
+ #endif
+ 		rpmalloc_assert(0, "Failed to decommit virtual memory block");
++		success = 0;
+ 	}
+ #endif
+ #if ENABLE_STATISTICS
+@@ -948,10 +953,17 @@
+ 	rpmalloc_assert(page_active_current >= page_count, "Decommit counter out of sync");
+ 	(void)sizeof(page_active_current);
+ #endif
++	return success;
+ #else
+ 	(void)sizeof(address);
+ 	(void)sizeof(size);
+-#endif
++	return 0;
++#endif
++}
++
++static void
++os_mdecommit(void* address, size_t size) {
++	(void)os_mdecommit_result(address, size);
+ }
+
+ static void
+@@ -1053,14 +1065,29 @@
+ 	return block;
+ }
+
+-static inline void
++static inline int
+ page_decommit_memory_pages(page_t* page) {
+ 	if (page->is_decommitted)
+-		return;
++		return 1;
+ 	void* extra_page = pointer_offset(page, global_config.page_size);
+ 	size_t extra_page_size = page_get_size(page) - global_config.page_size;
+-	global_memory_interface->memory_decommit(extra_page, extra_page_size);
++	rpmalloc_collect_stats_t* stats = page->heap->collect_stats;
++	if (stats && !global_config.disable_decommit) {
++		stats->attempted_bytes += extra_page_size;
++		if (global_memory_interface->memory_decommit == os_mdecommit) {
++			if (!os_mdecommit_result(extra_page, extra_page_size)) {
++				stats->failed_bytes += extra_page_size;
++				return 0;
++			}
++			stats->succeeded_bytes += extra_page_size;
++		} else {
++			global_memory_interface->memory_decommit(extra_page, extra_page_size);
++		}
++	} else {
++		global_memory_interface->memory_decommit(extra_page, extra_page_size);
++	}
+ 	page->is_decommitted = 1;
++	return 1;
+ }
+
+ static inline void
+@@ -1509,7 +1536,8 @@
+ 		--page_retain_count;
+ 	}
+ 	while (page && (page->is_decommitted == 0)) {
+-		page_decommit_memory_pages(page);
++		if (!page_decommit_memory_pages(page))
++			break;
+ 		--heap->page_free_commit_count[page_type];
+ 		page = page->next;
+ 	}
+@@ -2270,6 +2298,35 @@
+ 	}
+ }
+
++static void
++heap_collect_owned(heap_t* heap) {
++	// Process only the current owner's deferred frees of formerly full pages.
++	// Each exchange takes one snapshot; concurrent producers can enqueue again.
++	for (uint32_t page_type = PAGE_SMALL; page_type <= PAGE_LARGE; ++page_type) {
++		block_t* block = (void*)atomic_exchange_explicit(&heap->thread_free[page_type], 0, memory_order_acquire);
++		while (block) {
++			block_t* next_block = block->next;
++			block_deallocate(block);
++			++heap->collect_stats->blocks;
++			block = next_block;
++		}
++	}
++}
++
++void
++rpmalloc_thread_collect_stats(rpmalloc_collect_stats_t* stats) {
++	if (!stats)
++		return;
++	memset(stats, 0, sizeof(*stats));
++	heap_t* heap = get_thread_heap();
++	if ((heap == global_heap_default) || (heap->owner_thread != get_thread_id()) || heap->collect_stats)
++		return;
++
++	heap->collect_stats = stats;
++	heap_collect_owned(heap);
++	heap->collect_stats = 0;
++}
++
+ extern void
+ rpmalloc_thread_collect(void) {
+ }
+--- /dev/null
++++ b/Source/Windows/ARM64EC/RPMallocCollect.h
+@@ -0,0 +1,88 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <string_view>
++
++namespace FEX::Windows::RPMallocCollect {
++
++enum class Mode : uint32_t { Disabled, Control, Exit };
++
++inline constexpr size_t SectionBytes = 4096;
++inline constexpr uint64_t Magic = 0x3130544958455846; // FXEXIT01
++
++inline bool Matches(std::string_view basename, std::string_view target) {
++  if (basename.size() != target.size()) {
++    return false;
++  }
++  for (size_t i = 0; i < target.size(); ++i) {
++    const char c = basename[i];
++    if ((c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c) != target[i]) {
++      return false;
++    }
++  }
++  return true;
++}
++
++inline Mode Requested(std::string_view basename, const char* value) {
++  if (!value || (*value != '0' && *value != '1') || value[1] != '\0') {
++    return Mode::Disabled;
++  }
++  if (!Matches(basename, "flightsimulator2024.exe") && !Matches(basename, "stratosfexcollectprobe.exe")) {
++    return Mode::Disabled;
++  }
++  return *value == '1' ? Mode::Exit : Mode::Control;
++}
++
++// Use fixed bounds and no CRT formatting in the emulator's early startup.
++using Path = std::array<wchar_t, 80>;
++
++inline Path BuildPath(uint32_t pid, uint64_t stamp) {
++  constexpr std::wstring_view prefix = L"\\??\\C:\\stratos-xr\\window-fex-collect-";
++  constexpr std::wstring_view suffix = L".bin";
++  static_assert(prefix.size() + 10 + 1 + 20 + suffix.size() + 1 <= std::tuple_size_v<Path>);
++  Path path {};
++  auto* next = path.data();
++  for (const wchar_t c : prefix) {
++    *next++ = c;
++  }
++  const auto decimal = [&next](uint64_t value) {
++    wchar_t digits[20];
++    size_t i = std::size(digits);
++    do {
++      digits[--i] = L'0' + value % 10;
++      value /= 10;
++    } while (value != 0);
++    while (i < std::size(digits)) {
++      *next++ = digits[i++];
++    }
++  };
++  decimal(pid);
++  *next++ = L'-';
++  decimal(stamp);
++  for (const wchar_t c : suffix) {
++    *next++ = c;
++  }
++  return path;
++}
++
++using Counter = std::atomic<uint64_t>;
++static_assert(Counter::is_always_lock_free && sizeof(Counter) == 8);
++
++struct Layout {
++  Counter Ready {};
++  uint32_t Version {1};
++  Mode RunMode;
++  Counter EligibleExits {};
++  Counter NonemptyCollections {};
++  Counter DeferredBlocks {};
++  Counter AttemptedBytes {};
++  Counter DecommittedBytes {};
++  Counter FailedBytes {};
++};
++static_assert(sizeof(Layout) == 64 && offsetof(Layout, EligibleExits) == 16);
++
++} // namespace FEX::Windows::RPMallocCollect
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -49,9 +49,12 @@
+ #include "Common/Handle.h"
+ #include "DummyHandlers.h"
+ #include "BTInterface.h"
++#include "RPMallocCollect.h"
+ #include "Windows/Common/SHMStats.h"
+
++#include <rpmalloc/rpmalloc.h>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstdio>
+ #include <type_traits>
+ #include <mutex>
+@@ -768,6 +771,76 @@
+   Exception::LoadStateFromECContext(Thread, *Context);
+ }
+
++namespace {
++namespace Collect = FEX::Windows::RPMallocCollect;
++constinit std::atomic<Collect::Layout*> CollectStats {};
++static_assert(std::atomic<Collect::Layout*>::is_always_lock_free);
++
++void OpenCollectStats(Collect::Mode mode) {
++  if (mode == Collect::Mode::Disabled) {
++    return;
++  }
++
++  LARGE_INTEGER stamp {};
++  if (!NT_SUCCESS(NtQuerySystemTime(&stamp)) || stamp.QuadPart <= 0) {
++    return;
++  }
++  // The prefix is private. FILE_CREATE refuses to overwrite an existing file.
++  const auto filename = Collect::BuildPath(GetCurrentProcessId(), static_cast<uint64_t>(stamp.QuadPart));
++  UNICODE_STRING path;
++  RtlInitUnicodeString(&path, filename.data());
++  OBJECT_ATTRIBUTES attributes;
++  InitializeObjectAttributes(&attributes, &path, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
++  IO_STATUS_BLOCK io {};
++  HANDLE file {};
++  if (!NT_SUCCESS(NtCreateFile(&file, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, &attributes, &io, nullptr,
++                               FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_CREATE,
++                               FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT, nullptr, 0))) {
++    return;
++  }
++  LARGE_INTEGER length {};
++  length.QuadPart = Collect::SectionBytes;
++  HANDLE section {};
++  auto status = NtCreateSection(&section, SECTION_MAP_READ | SECTION_MAP_WRITE, nullptr, &length, PAGE_READWRITE, SEC_COMMIT, file);
++  NtClose(file);
++  if (!NT_SUCCESS(status)) {
++    return;
++  }
++  void* view {};
++  SIZE_T bytes = Collect::SectionBytes;
++  status = NtMapViewOfSection(section, NtCurrentProcess(), &view, 0, 0, nullptr, &bytes, ViewUnmap, 0, PAGE_READWRITE);
++  NtClose(section);
++  if (!NT_SUCCESS(status)) {
++    return;
++  }
++  if (bytes < Collect::SectionBytes) {
++    NtUnmapViewOfSection(NtCurrentProcess(), view);
++    return;
++  }
++  auto* stats = ::new (view) Collect::Layout { .RunMode = mode };
++  stats->Ready.store(Collect::Magic, std::memory_order_release);
++  CollectStats.store(stats, std::memory_order_release);
++}
++
++void CollectOwnedHeapAtExit(Collect::Layout& stats) {
++  if (stats.RunMode == Collect::Mode::Exit) {
++    rpmalloc_collect_stats_t result {};
++    auto& lastError = reinterpret_cast<__TEB*>(NtCurrentTeb())->LastErrorValue;
++    const ULONG previousLastError = lastError;
++    rpmalloc_thread_collect_stats(&result);
++    lastError = previousLastError;
++    if (result.blocks) {
++      stats.NonemptyCollections.fetch_add(1, std::memory_order_relaxed);
++      stats.DeferredBlocks.fetch_add(result.blocks, std::memory_order_relaxed);
++      stats.AttemptedBytes.fetch_add(result.attempted_bytes, std::memory_order_relaxed);
++      stats.DecommittedBytes.fetch_add(result.succeeded_bytes, std::memory_order_relaxed);
++      stats.FailedBytes.fetch_add(result.failed_bytes, std::memory_order_relaxed);
++    }
++  }
++  stats.EligibleExits.fetch_add(1, std::memory_order_release);
++}
++} // namespace
++
+ NTSTATUS ProcessInit() {
+   if (!InitSyscalls()) {
+     return STATUS_NOT_SUPPORTED;
+@@ -793,6 +866,9 @@
+   const auto NtDll = GetModuleHandleW(L"ntdll.dll");
+   const bool IsWine = !!GetProcAddress(NtDll, "wine_get_version");
+   OvercommitTracker.emplace(IsWine);
++  if (IsWine) {
++    OpenCollectStats(Collect::Requested(AppConfigName, std::getenv("FEX_RPMALLOC_EXIT_COLLECT")));
++  }
+
+   FEX::Windows::SetupEnvironmentVariableValues(NtDll);
+
+@@ -1298,6 +1374,14 @@
+   }
+   auto ThreadState = CPUArea.ThreadState();
+
++  // Wine holds its syscall callback guard during normal self-termination.
++  // The thread-table lock is released and the emulator state is still live.
++  if (Self && CPUArea.Area->InSyscallCallback) {
++    if (auto* stats = CollectStats.load(std::memory_order_acquire)) {
++      CollectOwnedHeapAtExit(*stats);
++    }
++  }
++
+   delete GetFrontendThreadData(ThreadState);
+
+   // GDT and LDT are mirrored, only free one.

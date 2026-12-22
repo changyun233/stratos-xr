@@ -31,6 +31,10 @@ L1_LAYOUT_SHA256 = "ea735adbcee88780f06ec05ef1e2b84ac5a88d95ebc405a363c21984dc9c
 LINK_STATS_BUILD = "link-stats-current"
 LINK_STATS_SHA256 = "fb16e4ac8169a996e2f42a26bf446c62f2b839e7de7155fd8e222040223cce54"
 LINK_STATS_MARKER = b"STRATOS_FEX_LINK_STATS\0"
+FEX_COLLECT_BUILD = "fex-collect-current"
+FEX_COLLECT_SHA256 = "e1cb7d6ad50394690e01339420d4be0b33308ed7a27b61931971055efd6e2d8f"
+FEX_COLLECT_ENV = b"FEX_RPMALLOC_EXIT_COLLECT"
+FEX_COLLECT_MARKER = FEX_COLLECT_ENV + b"\0"
 HELPER_SHA256 = "c99c3bb132b763db92eb79fdf3d04f3789cfe6de5e7f9b5a753e89d4a06e381b"
 VIEW_SHA256 = "1934e9f98b319cdd1d3dc0d3bb51009a3f716fc7256b6f62e37fe9640e47327e"
 LIFETIME_SHA256 = "14e3312c088d987b50e6686fb50ffa4335ee827ec7be39c1c4602175cbca22c5"
@@ -60,12 +64,14 @@ def lifetime_binary(mode):
         "cache-stats": (CACHE_STATS_BUILD, CACHE_STATS_SHA256),
         "l1-layout": (L1_LAYOUT_BUILD, L1_LAYOUT_SHA256),
         "link-stats": (LINK_STATS_BUILD, LINK_STATS_SHA256),
+        "collect": (FEX_COLLECT_BUILD, FEX_COLLECT_SHA256),
     }[mode]
     data = (ROOT / "build" / name / BINARY).read_bytes()
     if (sha(data) != expected or not data.startswith(b"MZ")
             or data[64:81] != b"Wine builtin DLL\0" or b"SetSnapshotMapper" not in data
             or (mode in ("cache-stats", "link-stats") and CACHE_STATS_MARKER not in data)
-            or (mode == "link-stats" and LINK_STATS_MARKER not in data)):
+            or (mode == "link-stats" and LINK_STATS_MARKER not in data)
+            or (mode == "collect" and FEX_COLLECT_MARKER not in data)):
         raise ValueError(f"Unexpected {mode} emulator for the lifetime comparison")
     return data
 
@@ -75,9 +81,10 @@ def switch_lifetime(guard, mode):
     # remains possible using the pinned digest if the candidate file disappears.
     view = lifetime_binary("view")
     new = lifetime_binary(mode) if mode != "view" else view
-    if mode in ("helper", "cache-stats", "link-stats", "l1-layout"):
+    if mode in ("helper", "cache-stats", "link-stats", "l1-layout", "collect"):
         lifetime_binary("lifetime")
-    accepted = "|".join((VIEW_SHA256, LIFETIME_SHA256, HELPER_SHA256, CACHE_STATS_SHA256, LINK_STATS_SHA256, L1_LAYOUT_SHA256))
+    accepted = "|".join((VIEW_SHA256, LIFETIME_SHA256, HELPER_SHA256, CACHE_STATS_SHA256, LINK_STATS_SHA256,
+                         L1_LAYOUT_SHA256, FEX_COLLECT_SHA256))
     original = sha((ROOT / "build/fibers/current" / BINARY).read_bytes())
     expected = sha(new)
     private(f"""
@@ -133,7 +140,7 @@ mv -f "$tmp" "$t"
         return
     compare = {"install-lifetime": "lifetime", "restore-view": "view", "install-helper": "helper",
                "install-cache-stats": "cache-stats", "install-link-stats": "link-stats",
-               "install-l1-layout": "l1-layout"}
+               "install-l1-layout": "l1-layout", "install-collect": "collect"}
     if action in compare:
         switch_lifetime(guard, compare[action])
         return
@@ -220,11 +227,12 @@ def helper_profile(instance, mib):
 
 
 def check_build(mode):
-    if mode in ("lifetime", "helper", "cache-stats", "link-stats", "l1-layout"):
+    if mode in ("lifetime", "helper", "cache-stats", "link-stats", "l1-layout", "collect"):
         digest = sha(lifetime_binary(mode))
     else:
         digest = sha((ROOT / "build/fibers" / BUILDS[mode] / BINARY).read_bytes())
-    private(f"""test "$(sha256sum {TARGET} | cut -d' ' -f1)" = {digest}""")
+    guard = f"test -f {TARGET} && test ! -L {TARGET} || exit 1\n" if mode == "collect" else ""
+    private(guard + f"""test "$(sha256sum {TARGET} | cut -d' ' -f1)" = {digest}""")
 
 
 def prepare(mode):
@@ -339,13 +347,13 @@ awk '/stratos-xr\\/{directory_name}\\/.*[.]foz/ {{if ($2 !~ /^r--/) exit 1; ++n}
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         description=__doc__,
-        epilog=("install-lifetime, install-helper and install-cache-stats switch between the pinned builds "
+        epilog=("install-lifetime, install-helper, install-cache-stats and install-collect switch between the pinned builds "
                 "after install-view. restore-view switches back to the pinned view build. "
                 "restore recovers the original DLL."),
     )
     parser.add_argument("action", choices=["install", "install-view", "install-tuned", "install-lifetime",
                                           "install-helper", "install-cache-stats", "install-link-stats",
-                                          "install-l1-layout", "restore-view", "restore", *BUILDS,
+                                          "install-l1-layout", "install-collect", "restore-view", "restore", *BUILDS,
                                           "probe-on", "probe-off", "probe-view", "probe-limit"])
     args = parser.parse_args()
     try:

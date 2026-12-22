@@ -108,6 +108,21 @@ class Window1080ConfigTest(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 window.shortcut(DESKTOP.replace(b"envVars=", b"envVars=" + key + b"=1 "))
 
+    def test_fex_collect_needs_one_full_explicit_mode(self):
+        for args, message in (
+            (("launch", "--fex-collec", "exit"), "full option name once"),
+            (("launch", "--fex-collect=exit", "--fex-collect", "control"), "full option name once"),
+            (("restore", "--fex-collect", "control"), "with install or launch"),
+            (("probe", "--fex-collect", "exit"), "with install or launch"),
+            (("launch", "--fex-collect", "on"), "invalid choice"),
+            (("launch", "--fex-collect", "exit", "--fex-lifetime"), "not allowed"),
+        ):
+            with self.subTest(args=args):
+                result = subprocess.run([sys.executable, "-B", window.__file__, *args],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(message, result.stderr)
+
     def test_allocation_stats_shortcut_is_a_paced_wsi_opt_in(self):
         for eol in (b"\n", b"\r\n"):
             source = DESKTOP.replace(b"\n", eol)
@@ -680,6 +695,40 @@ class Window1080InstallTest(unittest.TestCase):
         for other in ("link_stats", "cache_stats", "helper_mib", "fex_lifetime"):
             with self.assertRaises(ValueError):
                 window.install(l1_layout=True, **{other: 32 if other == "helper_mib" else True})
+
+    def test_fex_collect_uses_same_build_and_only_changes_temporary_shortcut(self):
+        container = self.root / window.HOME / ".container"
+        clean = b'{"id":4,"envVars":""}'
+        container.write_bytes(clean)
+        with patch("scripts.window_hwvideo.prepare", return_value=("temp", "probe")) as prepare, \
+                patch.object(window, "start_shortcut"):
+            for mode, value in (("control", b"0"), ("exit", b"1")):
+                window.install(fex_collect=mode)
+                self.check_build.assert_called_with("collect")
+                self.assertEqual(self.entry.read_bytes(), NATIVE_DESKTOP)
+                window.launch(fex_collect=mode)
+                self.check_build.assert_called_with("collect")
+                self.assertEqual(prepare.call_args.args[0], NATIVE_DESKTOP.replace(
+                    b"PRESENT=1\n", b"PRESENT=1 " + window.FEX_COLLECT_ENV + b"=" + value + b"\n"))
+                self.assertEqual(container.read_bytes(), clean)
+            window.install(fex_lifetime=True)
+            window.launch(fex_lifetime=True)
+            self.check_build.assert_called_with("lifetime")
+            self.assertEqual(prepare.call_args.args[0], NATIVE_DESKTOP)
+            for value in (b"0", b"1", b""):
+                env = window.FEX_COLLECT_ENV.lower() + b"=" + value
+                config = b'{"id":4,"envVars":"' + env + b'"}'
+                container.write_bytes(config)
+                for action in (window.install, window.launch):
+                    with self.assertRaisesRegex(ValueError, "Existing container FEX collection override"):
+                        action(fex_collect="control")
+                self.assertEqual(container.read_bytes(), config)
+                with self.assertRaisesRegex(ValueError, "Existing FEX collection override"):
+                    window.shortcut(DESKTOP.replace(b"envVars=", b"envVars=" + env + b" "), fex_collect="exit")
+        for other in (dict(fex_lifetime=True), dict(helper_mib=32), dict(cache_stats=True),
+                      dict(link_stats=True), dict(l1_layout=True)):
+            with self.assertRaises(ValueError):
+                window.install(fex_collect="exit", **other)
 
     def test_link_stats_scoped_to_trial_and_existing_v1_archived(self):
         window.install(link_stats=True)

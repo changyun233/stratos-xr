@@ -100,3 +100,39 @@ python3 -B scripts/window_1080.py launch --l1-layout --pace --wsi --steam-tray -
 ```
 
 主机测试直接编译两版 LookupCache，使用平台替身检查 16 组条件，包括二级缓存、固定与动态一级表、索引冲突、缓存失效、换代与析构。WOW64 与 Linux 以不同编译条件覆盖，未模拟实际 Wine CPU 时间。候选只限独立测试，正常关闭并同步后在空闲容器执行 `python3 -B scripts/window_fex.py install-lifetime` 并配合 `--fex-lifetime` 恢复对照版本。
+
+## FEX 自退出的延迟归还对照
+
+这个 [独立候选](../patches/fex/rpmalloc-exit-collect.patch) 基于 lifetime。只在 Wine 正常线程退出回调中，由线程自己处理已经发布给其 rpmalloc 堆的跨线程释放。只接管原来满页的待归还链表，仍由现有分配器判断何时整页空闲并 decommit。回调需要 Wine 已启用的系统调用重入保护，执行点在线程表锁释放后且线程状态仍有效。日常的 `rpmalloc_thread_collect()` 保持原有行为。运行时精确匹配 `FlightSimulator2024.exe` 或自有 `StratosFexCollectProbe.exe`，ASCII 大小写不敏感。未匹配的进程、远程终止、进程强杀和一直存活的线程不参与这项回收。
+
+```bash
+bash scripts/build-window-fex.sh collect
+python3 -B scripts/window_fex.py install-collect
+python3 -B scripts/window_1080.py install --fex-collect control --pace --wsi
+python3 -B scripts/window_1080.py launch --fex-collect control --pace --wsi --steam-tray --gpu-color --conversion-meta
+```
+
+两轮使用同一份已校验的 DLL 和同一组其他启动选项。第二轮仅将 `--fex-collect control` 改为 `--fex-collect exit`，无需重装 DLL。选择只在本轮快捷方式中把 `FEX_RPMALLOC_EXIT_COLLECT` 设置为 `0` 或 `1`。安装命令检查 DLL 和环境，保存的普通快捷方式及 FEX view 配置保持原样。省略开关或使用其他环境值时不建立统计页。预先存在该覆盖及与其他 FEX 构建选项组合会报错。构建仅在 SHA-256 匹配时更新 `build/fex-collect-current`。回退在 Wine 空闲时执行 `python3 -B scripts/window_fex.py install-lifetime`，日常用 `--fex-lifetime`。原始库备份保留。
+
+统计页以排他方式创建于实验前缀 `C:\stratos-xr\window-fex-collect-<Wine-PID>-<NT时间>.bin`。固定 4096 字节，前 64 字节为小端 `<8sII6Q`。文件名依运行区分，页内无路径、地址、映射内容或账号。字段依次为 `FXEXIT01`、版本 1、模式（1 为 control，2 为 exit）、符合条件的自退出次数、非空收集次数、被归还的块数、尝试 decommit 的字节、实际成功字节、失败字节。control 记录退出次数，不回收。现场读取可能处在多个计数更新之间，应配对同一文件并优先用退出后的稳定值。两轮都没有新文件或成功初始化的页为空时，应先检查统计覆盖。成功字节是累计的虚拟区间量，可能重复包含后来重新使用的页。评估实际收益还要对照同一场景点的游戏 PSS、SwapPss、阶段耗时和低内存结果。
+
+宿主测试覆盖两种模式和两个目标名，其他名称与环境值均保持关闭。使用公开 rpmalloc 在合成分配中，在显式收集后归还 201,314,304 字节，保留存活块和正常重用。故障注入单独计入 67,104,768 失败字节，随后可正常重试。hw34 的匿名可写分组增加 886,892 KiB SwapPss，现有 VMA 数据无法确定该增量来自 FEX。应先用独立 PE 探针验证 ARM64EC 回调和统计页，再用实际 A/B 确认覆盖与收益。
+
+```bash
+tests/test-fex-rpmalloc-collect.sh
+```
+
+### 实机线程退出探针
+
+在本地构建独立 x86-64 程序。只在调试容器完全空闲时执行对应的单组命令。各组间在确认程序退出后关闭空闲 Wine 会话。lifetime 要求原版回收基线，control 和 exit 要求同一份已校验的 collect 实验库。探针不启动 Steam 或游戏。
+
+```sh
+bash scripts/build-fex-collect-probe.sh
+python3 -B scripts/fex_collect_probe.py lifetime
+# 关闭空闲会话后安装候选，再分别运行
+python3 -B scripts/window_fex.py install-collect
+python3 -B scripts/fex_collect_probe.py control
+python3 -B scripts/fex_collect_probe.py exit
+```
+
+每次 12 批，每批同时释放 4 个工作线程的启动门。每线程计算 16384 步无符号整数运算并正常返回，批末核实所有线程退出码。读取时只接受本轮新建的一个 240 字节结果，按同一个 Wine PID 匹配 4 KiB 计数页。主机另用 Python 计算并逐个核对 48 个结果。计数页已有至少 48 次合格退出且未出现归还失败才能通过。工作线程数与计数页的合格退出数可以不同，运行时本身也可能创建和回收线程。这里不强求一定有跨线程归还，探针耗时也不作为实际启动速度。

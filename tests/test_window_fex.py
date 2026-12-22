@@ -237,6 +237,44 @@ class WindowFexTest(unittest.TestCase):
             fex.runtime("install-lifetime")
             self.assertEqual(self.target.read_bytes(), lifetime)
 
+    def test_collect_switches_to_lifetime_and_preserves_original_backup(self):
+        _, lifetime = self.setup_lifetime()
+        binary = self.root / "build" / fex.FEX_COLLECT_BUILD / fex.BINARY
+        binary.parent.mkdir(parents=True)
+        fex.runtime("install-view")
+        fex.runtime("install-lifetime")
+        backup = self.root / fex.SAVE / "original.dll"
+        manifest = self.root / fex.SAVE / "original.dll.sha256"
+        original = (backup.read_bytes(), manifest.read_bytes())
+        candidate = lifetime + fex.FEX_COLLECT_MARKER
+        for contents, digest in ((candidate + b"modified", fex.sha(candidate)),
+                                 (lifetime, fex.sha(lifetime))):
+            binary.write_bytes(contents)
+            with patch.object(fex, "FEX_COLLECT_SHA256", digest), patch.object(fex, "private") as device:
+                for run in (lambda: fex.runtime("install-collect"), lambda: fex.check_build("collect")):
+                    with self.assertRaisesRegex(ValueError, "Unexpected collect emulator"):
+                        run()
+                device.assert_not_called()
+        binary.write_bytes(candidate)
+        with patch.object(fex, "FEX_COLLECT_SHA256", fex.sha(candidate)):
+            for _ in range(2):
+                fex.runtime("install-collect")
+                fex.check_build("collect")
+                self.assertEqual(self.target.read_bytes(), candidate)
+            self.target.unlink()
+            self.target.symlink_to(binary)
+            with self.assertRaises(subprocess.CalledProcessError):
+                fex.check_build("collect")
+            self.target.unlink()
+            self.target.write_bytes(candidate)
+            binary.unlink()
+            fex.runtime("install-lifetime")
+            fex.check_build("lifetime")
+            self.assertEqual(self.target.read_bytes(), lifetime)
+            self.assertEqual((backup.read_bytes(), manifest.read_bytes()), original)
+            fex.runtime("restore")
+            self.assertEqual(self.target.read_bytes(), b"test")
+
     def test_link_stats_requires_both_markers_and_preserves_rollback(self):
         _, lifetime, _, stats, _ = self.setup_cache_stats()
         binary = self.root / "build" / fex.LINK_STATS_BUILD / fex.BINARY

@@ -38,7 +38,13 @@ case ${1:-reuse} in
         prefix=../cache-stats
         link=
         ;;
-    *) echo 'Usage: scripts/build-window-fex.sh [reuse|view|view-tuned|lifetime|helper64|cache-stats|link-stats|l1-layout]' >&2; exit 2 ;;
+    collect)
+        patches=(arm64ec-foz-view.patch block-links-lifetime.patch rpmalloc-exit-collect.patch)
+        prefix=../fex-collect
+        link=
+        flags=(-DCMAKE_SHARED_LINKER_FLAGS=-Wl,--no-insert-timestamp)
+        ;;
+    *) echo 'Usage: scripts/build-window-fex.sh [reuse|view|view-tuned|lifetime|helper64|cache-stats|link-stats|l1-layout|collect]' >&2; exit 2 ;;
 esac
 patch_dir=$PWD/../../patches/fex
 if [[ ! -f "$src/Source/Windows/ARM64EC/Module.cpp" ]] ||
@@ -60,6 +66,13 @@ cmake -G Ninja -S fex-src -B fexbuild -DCMAKE_TOOLCHAIN_FILE="$out/fex-src/Data/
 ninja -j"${JOBS:-8}" -C fexbuild arm64ecfex
 if [[ $link == view-tuned-current ]]; then
     grep -q -- '-mtune=oryon-1' fexbuild/build.ninja
+fi
+if [[ $prefix == ../fex-collect ]]; then
+    symbols=$(llvm-nm -u fexbuild/Source/Windows/ARM64EC/CMakeFiles/arm64ecfex.dir/Module.cpp.obj)
+    if grep -Eq '(#|[[:space:]])swprintf$' <<<"$symbols"; then
+        echo 'ARM64EC setup must not call the legacy ntdll swprintf.' >&2
+        exit 1
+    fi
 fi
 printf 'Wine builtin DLL\0' | cmp -n 17 -i 0:64 - fexbuild/Bin/libarm64ecfex.dll
 if [[ -z $link ]]; then
