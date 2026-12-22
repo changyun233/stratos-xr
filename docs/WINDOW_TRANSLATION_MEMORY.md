@@ -147,4 +147,25 @@ python3 -B -m unittest discover -s tests -p 'test_build_window_core_lto.py'
 python3 -B -m unittest discover -s tests -p 'test_window_fex.py'
 ```
 
-只有固定 SHA-256 `165b3c80b019314b4a224566a376a0d75ce5fd2fc6ba14d58a9b0bde3919ca2e` 匹配时，才发布 `build/core-lto-current/fexbuild/Bin/libarm64ecfex.dll`。当前只用于独立自有探针。安装时需空闲调试前缀已用固定 lifetime 版，且最初保存的原库摘要匹配。`install-core-lto` 选装候选，`install-lifetime` 可切回，候选本地产物丢失时仍可回退。窗口游戏启动器仍要求已知正常构建的固定 SHA。导入导出验证与主机回退测试不能代替设备上的线程、异常和调试行为验收。
+只有固定 SHA-256 `165b3c80b019314b4a224566a376a0d75ce5fd2fc6ba14d58a9b0bde3919ca2e` 匹配时，才发布 `build/core-lto-current/fexbuild/Bin/libarm64ecfex.dll`。安装时需空闲调试前缀已用固定 lifetime 版，且最初保存的原库摘要匹配。`install-core-lto` 选装候选，`install-lifetime` 可切回，候选本地产物丢失时仍可回退。在 install 与 launch 分别显式指定 `--core-lto` 才允许测试这个 SHA。默认启动器继续使用 view，lifetime 仍需显式指定。导入导出验证与主机回退测试不能代替设备上的线程、异常和调试行为验收。
+
+#### 独立验证及游戏启动对照
+
+先在原 lifetime 与候选之间做两轮正反顺序各 7 个进程的算术测试。每个进程执行 344064 次调用，使用同一组 1024 个自有函数，探针关闭持久化缓存。四批的 28 个进程均通过结果校验。首次遍历的进程中位值从 35369.672 ns/次降至 33724.799 ns/次，热执行从 369.250 降至 365.485 ns/次。只表示这组探针中的首次遍历下降 4.65%，热执行下降 1.02%。候选另通过 12 轮共 48 个工作线程结果校验。线程测试的 32.37 毫秒为单次观测。
+
+```bash
+d=build/fex-jit-probe
+python3 -B tools/probes/fex-jit/report.py --cache-state persistent-disabled \
+  --group lifetime "$d"/device-lifetime-{1,2}/p*.csv --group core-lto "$d"/device-core-lto-{1,2}/p*.csv
+python3 -B scripts/window_fex.py install-core-lto
+python3 -B scripts/fex_collect_probe.py core-lto
+```
+
+探针退出后，核实调试容器空闲。游戏沿用原有缓存策略、硬件解码、限额和普通三图交换链。计时只看实际游戏启动，探针不参与。测试后在游戏退出、Steam 云同步成功、客户端和 Wine 全部退出的情况下切回。
+
+```bash
+python3 -B scripts/window_1080.py install --core-lto --pace --wsi
+python3 -B scripts/window_1080.py launch --steam-tray --core-lto --pace --wsi --gpu-color --conversion-meta
+# 核实空闲后
+python3 -B scripts/window_fex.py install-lifetime
+```

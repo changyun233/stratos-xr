@@ -87,14 +87,15 @@ def names():
 
 
 def run(mode):
-    if mode not in ("lifetime", "control", "exit"):
+    if mode not in ("lifetime", "core-lto", "control", "exit"):
         raise ValueError("Unknown mode")
     enabled = mode == "exit"
     binary = (window.ROOT / "build/fex-collect-probe" / (NAME + ".exe")).read_bytes()
     if window.sha(binary) != EXE_SHA:
         raise ValueError("Unexpected probe executable")
     private_path = window.private(window.LOCAL_PREFIX + "pwd").decode().strip()
-    window.check_build("lifetime" if mode == "lifetime" else "collect")
+    collecting = mode in ("control", "exit")
+    window.check_build("collect" if collecting else mode)
     label = NAME + ("On" if enabled else "Off")
     desktop = window.DESKTOP + label + ".desktop"
     window.stage(window.BASE + "/" + NAME + ".exe", binary)
@@ -112,7 +113,7 @@ def run(mode):
             name = new.pop()
             data = read_only(f'test ! -L {name}; test "$(stat -c %s {name})" = {REPORT.size}; cat {name}')
             result = dict(mode=mode, file=name, **verify(data, enabled))
-            if mode != "lifetime":
+            if collecting:
                 pages = [n for n in files if STATS_NAME.fullmatch(n)
                          and int(STATS_NAME.fullmatch(n)[1]) == result["wine_pid"]]
                 if len(pages) != 1:
@@ -129,5 +130,5 @@ def run(mode):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("lifetime", "control", "exit"))
+    parser.add_argument("mode", choices=("lifetime", "core-lto", "control", "exit"))
     print(json.dumps(run(parser.parse_args().mode)))

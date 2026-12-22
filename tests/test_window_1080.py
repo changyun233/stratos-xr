@@ -111,6 +111,10 @@ class Window1080ConfigTest(unittest.TestCase):
     def test_fex_collect_needs_one_full_explicit_mode(self):
         for args, message in (
             (("launch", "--fex-collec", "exit"), "full option name once"),
+            (("probe", "--core-lto"), "with install or launch"),
+            (("launch", "--core-lto", "--core-lto"), "full option name once"),
+            (("launch", "--core-lto", "--fex-lifetime"), "not allowed"),
+            (("launch", "--core-lto", "--fex-collect", "exit"), "not allowed"),
             (("launch", "--fex-collect=exit", "--fex-collect", "control"), "full option name once"),
             (("restore", "--fex-collect", "control"), "with install or launch"),
             (("probe", "--fex-collect", "exit"), "with install or launch"),
@@ -986,6 +990,25 @@ class Window1080InstallTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 window.launch(steam_tray=True)
             self.assertEqual(prepare.call_count, 2)
+
+    def test_core_lto_checks_pinned_dll_without_changing_shortcut_or_settings(self):
+        window.install(core_lto=True)
+        self.check_build.assert_called_once_with("core-lto")
+        self.assertEqual(self.entry.read_bytes(), NATIVE_DESKTOP)
+        with patch("scripts.window_hwvideo.prepare", return_value=("temp", "probe")) as prepare, \
+                patch.object(window, "start_shortcut"):
+            window.launch(core_lto=True)
+            self.check_build.assert_called_with("core-lto")
+            prepare.assert_called_once_with(NATIVE_DESKTOP, conversion_trace=False, conversion_meta=False)
+            for other in (dict(fex_lifetime=True), dict(helper_mib=32), dict(cache_stats=True),
+                          dict(l1_layout=True), dict(link_stats=True), dict(fex_collect="control")):
+                with self.assertRaisesRegex(ValueError, "Select one FEX build"):
+                    window.launch(core_lto=True, **other)
+            self.check_build.side_effect = ValueError("wrong DLL")
+            with self.assertRaisesRegex(ValueError, "wrong DLL"):
+                window.launch(core_lto=True)
+            self.assertEqual(prepare.call_count, 1)
+        self.assertEqual(self.window_config.read_bytes(), NATIVE)
 
     def test_fex_lifetime_requires_explicit_selection_at_install_and_launch(self):
         window.install(fex_lifetime=True)

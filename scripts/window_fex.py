@@ -355,7 +355,7 @@ if __name__ == "__main__":
         description=__doc__,
         epilog=("install-lifetime, install-helper, install-cache-stats and install-collect switch between the pinned builds "
                 "after install-view. restore-view switches back to the pinned view build. "
-                "install-core-lto switches from lifetime for an isolated probe only. restore recovers the original DLL."),
+                "install-core-lto switches from lifetime for explicit tests. restore recovers the original DLL."),
     )
     parser.add_argument("action", choices=["install", "install-view", "install-tuned", "install-lifetime",
                                           "install-helper", "install-cache-stats", "install-link-stats",
