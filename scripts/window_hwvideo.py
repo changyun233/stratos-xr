@@ -15,6 +15,7 @@ MODULES = ("coreelements app typefindfunctions videoparsersbad videoconvertscale
            "audioresample audioparsers volume wavparse ogg vorbis opus mpg123 flac "
            "videobox videocrop videorate audiomixer alsa ximagesink")
 AREA = re.compile(r"hwavc\.[a-zA-Z0-9]{6}")
+HEAP_SHA256 = "6363f27a00ca776d82c9d9fdc1a6d939a477fabb3a22fc5c1898279137cdc5c0"
 
 
 # Populated only after the standalone filter passes on the target device.
@@ -30,7 +31,7 @@ def color_filter():
     return binary
 
 
-def render(base, directory, ranks, *, gpu_color=False):
+def render(base, directory, ranks, *, gpu_color=False, heap_sample=False):
     if not re.fullmatch(r"/data/(?:user/0|data)/com\.winlator\.cmod/files/imagefs/home/xuser-4/hwavc\.[a-zA-Z0-9]{6}", directory):
         raise ValueError("Unexpected hardware video profile path")
     if ranks != RANKS:
@@ -38,7 +39,7 @@ def render(base, directory, ranks, *, gpu_color=False):
     env, = [v for v in base.splitlines() if v.startswith(b"envVars=")]
     if (b"VKD3D_WINDOW_PRESENT=1" not in env[8:].split() or
             b"screenSize=1920x1080" not in base.splitlines() or
-            any(key.startswith((b"GST_", b"STRATOS_CODEC_")) for key in env[8:].split())):
+            any(key.startswith((b"GST_", b"STRATOS_CODEC_", b"STRATOS_HEAP_")) for key in env[8:].split())):
         raise ValueError("Expected the stock isolated 1080p measurement profile")
     settings = {
         "STRATOS_CODEC_BINDER": "1",
@@ -48,6 +49,8 @@ def render(base, directory, ranks, *, gpu_color=False):
         "GST_DEBUG_FILE": directory + "/video-%p.log",
         "GST_DEBUG_NO_COLOR": "1",
     }
+    if heap_sample:
+        settings["STRATOS_HEAP_SAMPLE"] = "1"
     for suffix in ("", "_1_0"):
         settings["GST_PLUGIN_SYSTEM_PATH" + suffix] = directory + "/empty"
         settings["GST_PLUGIN_PATH" + suffix] = directory + "/plugins"
@@ -55,24 +58,31 @@ def render(base, directory, ranks, *, gpu_color=False):
     return base.replace(env, env + b" " + " ".join(k+"="+v for k, v in settings.items()).encode(), 1)
 
 
-def hardware_plugin(conversion_trace=False, *, conversion_meta=False):
+def hardware_plugin(conversion_trace=False, *, conversion_meta=False, heap_sample=False):
     if conversion_trace and conversion_meta:
         raise ValueError("Choose one video conversion diagnostic")
+    if heap_sample and not conversion_meta:
+        raise ValueError("Heap sampling requires conversion metadata")
     folder = ROOT / "build/gst-stratos"
     if conversion_trace:
         folder = ROOT / "build/gst-stratos-review"
     if conversion_meta:
         folder = ROOT / "build/gst-stratos-meta"
+    if heap_sample:
+        folder = ROOT / "build/gst-stratos-heap"
     plugin = (folder / "profile/libgststratos.so").read_bytes()
+    if ((b"heap-sample 1 " in plugin) != heap_sample or
+            (heap_sample and sha(plugin) != HEAP_SHA256)):
+        raise ValueError("Unexpected heap sampling plugin")
     if ((b"raw-conversion stage=" in plugin) != conversion_trace or
             (b"converter-meta in=" in plugin) != conversion_meta):
         raise ValueError("Unexpected video conversion tracing configuration")
     return plugin
 
 
-def prepare(base, *, conversion_trace=False, conversion_meta=False, gpu_color=False):
+def prepare(base, *, conversion_trace=False, conversion_meta=False, gpu_color=False, heap_sample=False):
     color = color_filter() if gpu_color else None
-    plugin = hardware_plugin(conversion_trace, conversion_meta=conversion_meta)
+    plugin = hardware_plugin(conversion_trace, conversion_meta=conversion_meta, heap_sample=heap_sample)
     audio_dir = ROOT / "build/gst-audio-only"
     audio = (audio_dir / "libgststratosavaudio.so").read_bytes()
     audit = (audio_dir / "strict-check").read_bytes()
@@ -118,7 +128,7 @@ pwd
 echo "$GST_PLUGIN_FEATURE_RANK"
 """).decode("ascii").splitlines()
     directory, ranks = result
-    entry = render(base, directory, ranks, gpu_color=gpu_color)
+    entry = render(base, directory, ranks, gpu_color=gpu_color, heap_sample=heap_sample)
     name = "StratosHW" + parent.split(".")[1]
     path = DESKTOP + name + ".desktop"
     stage(path, entry)

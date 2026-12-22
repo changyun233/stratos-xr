@@ -43,3 +43,14 @@ done
 - Dawn 42 镜像的 `libavcodec.so.61.19.101` 编译参数包含 `--disable-mediacodec --disable-jni --disable-vulkan --enable-neon`。GStreamer 插件目录有 libav 和 OpenH264，未发现 Android Media 插件。调整插件排名不能让这份 FFmpeg 启用硬解。引入 Android 硬解还需验证同步、色彩空间、像素格式、寻址和帧时间戳。
 - [PE 构建](../scripts/build-arm64ec.sh)配置了 `--without-gstreamer`。解码线程选择在 Bionic 侧。预装 `lib/wine/aarch64-unix/winegstreamer.so` 是 Android API 28 的 ARM64 ELF，依赖 `ntdll.so` 和 10 个 GStreamer、GLib 相关库。原生和 WoW64 调用表各 296 字节，均与源码的 37 个槽位数相符。槽位数相同无法证明各项结构布局和调用顺序一致。
 - 镜像中的 GStreamer 1.26.1、GLib 2.84.0 仅附运行库，未附 Android 开发头文件。本机 Linux 头文件来自 GStreamer 1.28.10、GLib 2.90.2。当前单独构建 GStreamer 插件，无需替换 Unixlib。[媒体关闭补丁](../tests/window-media.md)仅涉及 PE 的会话销毁顺序。
+
+## Bionic 堆取样
+
+```sh
+bash scripts/build-gst-stratos.sh --heap-sample
+bash tests/test-window-heap-sample.sh
+```
+
+[插件补丁](../patches/gstreamer/stratos-heap-sample.patch)仅应用于独立目录 `build/gst-stratos-heap`。沿用硬件 AVC 和转换元数据。建立专用注册表时校验插件摘要，保持原始硬解输出格式。只在本次配置提供 `STRATOS_HEAP_SAMPLE=1`、Bionic 程序名匹配游戏且新增至少 600 个已交付帧后，利用原有统计时机取一次进程内的 `mallinfo`，进程内各实例至少间隔五秒。查询位于当前帧交付后、解码器下一次工作前，记录调用耗时；不会主动释放或调整堆。宿主测试使用合成的帧队列、时钟和堆数字，未解码视频。
+
+同一日志中的 `heap-sample 1` 后面依次为累计交付帧、单调时钟微秒、查询耗时微秒、arena、hblkhd、uordblks、fordblks、keepcost。后五列为 Bionic 报告的字节值。空闲块不保证处于可立即归还的物理页内。计数范围不含其他进程的堆；也不能完整覆盖 Wine 的虚拟分配、FEX 工作区、GPU 以及硬解组件的缓冲。程序名不匹配、视频播放结束或帧处理停顿时可能没有记录，缺失不作零值。应与同次运行的 [VMA 分组](WINDOW_VMA_GROUPS.md)对照。

@@ -1,0 +1,94 @@
+diff --git a/tools/media/gststratos.c b/tools/media/gststratos.c
+--- a/tools/media/gststratos.c
++++ b/tools/media/gststratos.c
+@@ -2,6 +2,12 @@
+ #include <gst/video/gstvideodecoder.h>
+ #include <string.h>
+ #include "stratos_codec.h"
++
++#ifdef STRATOS_HEAP_SAMPLE
++#include <malloc.h>
++#include <stdatomic.h>
++#include <stdlib.h>
++#endif
+
+ GST_DEBUG_CATEGORY_STATIC(stratos_category);
+ #define GST_CAT_DEFAULT stratos_category
+@@ -27,6 +33,10 @@
+     GQueue pending;
+     gint64 last_token, report_time;
+     guint64 finished, reported;
++#ifdef STRATOS_HEAP_SAMPLE
++    guint64 heap_last_frame;
++    gboolean heap_enabled;
++#endif
+ } GstStratos;
+ typedef GstVideoDecoderClass GstStratosClass;
+ G_DEFINE_TYPE(GstStratos, gst_stratos, GST_TYPE_VIDEO_DECODER)
+@@ -61,6 +71,9 @@
+     s->codec = NULL;
+     s->last_token = 0;
+     s->finished = s->reported = 0;
++#ifdef STRATOS_HEAP_SAMPLE
++    s->heap_last_frame = 0;
++#endif
+     return TRUE;
+ }
+
+@@ -183,6 +196,33 @@
+     return NULL;
+ }
+
++#ifdef STRATOS_HEAP_SAMPLE
++/* Sparse read-only sampling. Ordinarily only one instance of the decoder is
++ * active. Across simultaneous instances, keep five seconds between samples. */
++static _Atomic gint64 next_heap_sample_us;
++
++static void report_heap(GstStratos *s, gint64 now)
++{
++    if (!s->heap_enabled || s->finished - s->heap_last_frame < 600)
++        return;
++
++    gint64 next = atomic_load_explicit(&next_heap_sample_us, memory_order_relaxed);
++    if (now < next ||
++        !atomic_compare_exchange_strong_explicit(&next_heap_sample_us, &next,
++                now + 5 * G_USEC_PER_SEC, memory_order_relaxed, memory_order_relaxed))
++        return;
++
++    gint64 start = g_get_monotonic_time();
++    struct mallinfo heap = mallinfo();
++    gint64 elapsed = g_get_monotonic_time() - start;
++    s->heap_last_frame = s->finished;
++    GST_INFO("heap-sample 1 %" G_GUINT64_FORMAT " %" G_GINT64_FORMAT " %" G_GINT64_FORMAT
++        " %" G_GSIZE_FORMAT " %" G_GSIZE_FORMAT " %" G_GSIZE_FORMAT " %" G_GSIZE_FORMAT
++        " %" G_GSIZE_FORMAT, s->finished, start, elapsed, (gsize)heap.arena,
++        (gsize)heap.hblkhd, (gsize)heap.uordblks, (gsize)heap.fordblks, (gsize)heap.keepcost);
++}
++#endif
++
+ static GstFlowReturn publish(GstStratos *s, const StratosFrame *out)
+ {
+     GstVideoDecoder *dec = GST_VIDEO_DECODER(s);
+@@ -224,6 +264,9 @@
+                     out->format == STRATOS_I420 ? "I420" : "NV12", out->color_standard,
+                     out->color_range, out->color_transfer, s->finished - s->reported,
+                     now - s->report_time, s->finished);
++#ifdef STRATOS_HEAP_SAMPLE
++                report_heap(s, now);
++#endif
+ #ifdef STRATOS_REVIEW_CONVERSION
+                 sample_conversion(dec);
+ #endif
+@@ -354,6 +397,12 @@
+ static void gst_stratos_init(GstStratos *s)
+ {
+     gst_video_decoder_set_packetized(GST_VIDEO_DECODER(s), TRUE);
++#ifdef STRATOS_HEAP_SAMPLE
++    const char *enabled = g_getenv("STRATOS_HEAP_SAMPLE");
++    const char *program = getprogname();
++    s->heap_enabled = enabled && strcmp(enabled, "1") == 0 &&
++        program && g_ascii_strcasecmp(program, "FlightSimulator2024.exe") == 0;
++#endif
+ }
+
+ static void gst_stratos_class_init(GstStratosClass *klass)

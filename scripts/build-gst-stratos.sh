@@ -4,12 +4,15 @@ cd "$(dirname "$0")/.."
 out=${GST_STRATOS_BUILD:-$PWD/build/gst-stratos}
 trace=0
 if (( $# )); then
-    if [[ $# != 1 || ( $1 != --conversion-trace && $1 != --conversion-meta ) ]]; then
-        echo "Usage: $0 [--conversion-trace|--conversion-meta]" >&2
+    if [[ $# != 1 || ( $1 != --conversion-trace && $1 != --conversion-meta && $1 != --heap-sample ) ]]; then
+        echo "Usage: $0 [--conversion-trace|--conversion-meta|--heap-sample]" >&2
         exit 2
     fi
     # Never inherit a production output directory for a diagnostic build.
-    if [[ $1 == --conversion-meta ]]; then
+    if [[ $1 == --heap-sample ]]; then
+        trace=3
+        out=$PWD/build/gst-stratos-heap
+    elif [[ $1 == --conversion-meta ]]; then
         trace=2
         out=$PWD/build/gst-stratos-meta
     else
@@ -26,8 +29,16 @@ libs=(libgstvideo-1.0.so.0.2601.0 libgstreamer-1.0.so.0.2601.0 libgobject-2.0.so
 plugins=(coreelements app typefindfunctions videoparsersbad videoconvertscale playback isomp4 debug deinterlace videofilter)
 audio_plugins=(libav asf audioconvert audioresample audioparsers)
 args=()
+source_file=tools/media/gststratos.c
+if (( trace == 3 )); then
+    mkdir -p "$out/src/tools/media"
+    cp "$source_file" "$out/src/tools/media/"
+    patch --batch --forward --fuzz=0 -d "$out/src" -p1 < patches/gstreamer/stratos-heap-sample.patch
+    source_file=build/gst-stratos-heap/src/tools/media/gststratos.c
+    args+=(-DSTRATOS_HEAP_SAMPLE -Itools/media)
+fi
 if (( trace )); then
-    if (( trace == 2 )); then
+    if (( trace >= 2 )); then
         args+=(-DSTRATOS_CONVERSION_META)
     else
         args+=(-DSTRATOS_REVIEW_CONVERSION)
@@ -60,7 +71,7 @@ link=()
 for name in "${libs[@]}"; do link+=("$out/sysroot/usr/lib/$name"); done
 "$cc" -std=c11 -O2 -fPIC -shared -fvisibility=hidden -Wall -Wextra -Werror \
     -Wl,-z,defs,-z,relro,-z,now,-z,max-page-size=16384 -Wl,-soname,libgststratos.so \
-    "${args[@]}" tools/media/gststratos.c tools/media/stratos_codec.c "${link[@]}" \
+    "${args[@]}" "$source_file" tools/media/stratos_codec.c "${link[@]}" \
     -lmediandk -ldl -o "$out/libgststratos.so"
 for name in "${plugins[@]}"; do cp "$out/sysroot/usr/lib/gstreamer-1.0/libgst$name.so" "$out/profile/"; done
 cp "$out/libgststratos.so" "$out/profile/"

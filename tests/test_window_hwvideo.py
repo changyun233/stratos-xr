@@ -40,6 +40,24 @@ class HardwareVideoProfile(unittest.TestCase):
             with patch("pathlib.Path.read_bytes", return_value=binary), self.assertRaises(ValueError):
                 hardware_plugin(conversion_meta=True)
 
+    def test_sparse_heap_requires_its_own_pinned_meta_module(self):
+        from scripts import window_hwvideo as hw
+        blob = b"converter-meta in=%s heap-sample 1 "
+        with patch.object(hw, "HEAP_SHA256", hw.sha(blob)), \
+                patch("pathlib.Path.read_bytes", return_value=blob):
+            self.assertEqual(hw.hardware_plugin(conversion_meta=True, heap_sample=True), blob)
+            with self.assertRaises(ValueError):
+                hw.hardware_plugin(conversion_meta=True)
+            with self.assertRaises(ValueError):
+                hw.hardware_plugin(heap_sample=True)
+            with patch("pathlib.Path.read_bytes", return_value=blob + b"x"), self.assertRaises(ValueError):
+                hw.hardware_plugin(conversion_meta=True, heap_sample=True)
+        normal = render(self.base, self.directory, self.ranks)
+        sample = render(self.base, self.directory, self.ranks, heap_sample=True)
+        self.assertEqual(sample.replace(b" STRATOS_HEAP_SAMPLE=1", b""), normal)
+        with self.assertRaises(ValueError):
+            render(self.base.replace(b"A=1", b"STRATOS_HEAP_SAMPLE=0"), self.directory, self.ranks)
+
     def test_color_filter_pinned_to_tested_module(self):
         from scripts import window_hwvideo as hw
         blob = (b"\x7fELF\x02\x01".ljust(18, b"\0") + b"\xb7\x00Adreno color 3840x2160 "
