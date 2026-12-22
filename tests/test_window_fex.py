@@ -275,6 +275,46 @@ class WindowFexTest(unittest.TestCase):
             fex.runtime("restore")
             self.assertEqual(self.target.read_bytes(), b"test")
 
+    def test_core_lto_only_installs_from_lifetime_and_restores_without_local_candidate(self):
+        view, lifetime = self.setup_lifetime()
+        target = self.root / "build" / fex.CORE_LTO_BUILD / fex.BINARY
+        target.parent.mkdir(parents=True)
+        candidate = lifetime + b" Core LTO"
+        target.write_bytes(candidate)
+        with patch.object(fex, "CORE_LTO_SHA256", fex.sha(candidate)):
+            fex.runtime("install-view")
+            with self.assertRaises(subprocess.CalledProcessError):
+                fex.runtime("install-core-lto")
+            self.assertEqual(self.target.read_bytes(), view)
+            fex.runtime("install-lifetime")
+            save = self.root / fex.SAVE
+            original = save / "original.dll"
+            digest = save / "original.dll.sha256"
+            saved = original.read_bytes(), digest.read_bytes()
+            target.write_bytes(candidate + b" altered")
+            with patch.object(fex, "private") as device, self.assertRaisesRegex(ValueError, "Unexpected core-lto emulator"):
+                fex.runtime("install-core-lto")
+            device.assert_not_called()
+            target.write_bytes(candidate)
+            fex.runtime("install-core-lto")
+            fex.check_build("core-lto")
+            with self.assertRaises(subprocess.CalledProcessError):
+                fex.check_build("lifetime")
+            self.assertEqual(self.target.read_bytes(), candidate)
+
+            # Interrupted install already replaced the DLL and left the lifetime record.
+            manifest = save / "installed"
+            manifest.write_text(fex.sha(lifetime) + "\n")
+            fex.runtime("install-core-lto")
+            self.assertEqual(manifest.read_text().strip(), fex.sha(candidate))
+            target.unlink()
+            fex.runtime("install-lifetime")
+            fex.check_build("lifetime")
+            self.assertEqual(self.target.read_bytes(), lifetime)
+            self.assertEqual((original.read_bytes(), digest.read_bytes()), saved)
+            fex.runtime("restore")
+            self.assertEqual(self.target.read_bytes(), b"test")
+
     def test_link_stats_requires_both_markers_and_preserves_rollback(self):
         _, lifetime, _, stats, _ = self.setup_cache_stats()
         binary = self.root / "build" / fex.LINK_STATS_BUILD / fex.BINARY

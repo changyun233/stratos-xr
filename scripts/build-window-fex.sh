@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Build a separate PE emulator from the prepared FEX 2610 / Highball tree.
 set -euo pipefail
+if [[ ${1:-} == core-lto ]]; then
+    shift
+    exec python3 -B "$(dirname "$0")/build_window_core_lto.py" "$@"
+fi
 cd "$(dirname "$0")/../build/fibers"
 src=$(readlink -f current/fex-src)
 flags=()
@@ -44,7 +48,7 @@ case ${1:-reuse} in
         link=
         flags=(-DCMAKE_SHARED_LINKER_FLAGS=-Wl,--no-insert-timestamp)
         ;;
-    *) echo 'Usage: scripts/build-window-fex.sh [reuse|view|view-tuned|lifetime|helper64|cache-stats|link-stats|l1-layout|collect]' >&2; exit 2 ;;
+    *) echo 'Usage: scripts/build-window-fex.sh [reuse|view|view-tuned|lifetime|helper64|cache-stats|link-stats|l1-layout|collect|core-lto]' >&2; exit 2 ;;
 esac
 patch_dir=$PWD/../../patches/fex
 if [[ ! -f "$src/Source/Windows/ARM64EC/Module.cpp" ]] ||

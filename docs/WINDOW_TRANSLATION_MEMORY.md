@@ -136,3 +136,15 @@ python3 -B scripts/fex_collect_probe.py exit
 ```
 
 每次 12 批，每批同时释放 4 个工作线程的启动门。每线程计算 16384 步无符号整数运算并正常返回，批末核实所有线程退出码。读取时只接受本轮新建的一个 240 字节结果，按同一个 Wine PID 匹配 4 KiB 计数页。主机另用 Python 计算并逐个核对 48 个结果。计数页已有至少 48 次合格退出且未出现归还失败才能通过。工作线程数与计数页的合格退出数可以不同，运行时本身也可能创建和回收线程。这里不强求一定有跨线程归还，探针耗时也不作为实际启动速度。
+
+## FEXCore 原生链接优化探针
+
+该构建从固定 lifetime 版读入 ARM64EC 原生链接清单，只在新建 `build/core-lto-*` 中生成 57 个 ThinLTO bitcode 对象。`LongJump.cpp` 和其他组件继续使用 lifetime 的原生对象。Ninja 只执行指定对象及其生成依赖，随后用宿主 `llvm-link` 合并 bitcode、用原 ARM64EC Clang 生成原生对象，再把它链接到原清单。构建保留 lifetime 的链接选项和 Wine builtin 签名，关闭 PE 时间戳以便复现。校验原有 DLL 的导入模块和符号、导出名称和序号、ARM64EC 机型和 4096 字节文件及节对齐。不会运行失败的 ThinLTO 最终链接任务。
+
+```sh
+bash scripts/build-window-fex.sh core-lto
+python3 -B -m unittest discover -s tests -p 'test_build_window_core_lto.py'
+python3 -B -m unittest discover -s tests -p 'test_window_fex.py'
+```
+
+只有固定 SHA-256 `165b3c80b019314b4a224566a376a0d75ce5fd2fc6ba14d58a9b0bde3919ca2e` 匹配时，才发布 `build/core-lto-current/fexbuild/Bin/libarm64ecfex.dll`。当前只用于独立自有探针。安装时需空闲调试前缀已用固定 lifetime 版，且最初保存的原库摘要匹配。`install-core-lto` 选装候选，`install-lifetime` 可切回，候选本地产物丢失时仍可回退。窗口游戏启动器仍要求已知正常构建的固定 SHA。导入导出验证与主机回退测试不能代替设备上的线程、异常和调试行为验收。
