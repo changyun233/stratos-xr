@@ -1439,3 +1439,164 @@ trace_processor query --format csv build/window/hw39-combined.pftrace 'SELECT co
 ```
 
 脚本使用 adb shell -T 将配置传给设备 perfetto --txt -c - -o -，两次核对调试前缀、进程、构建与安全属性。原始文件保留在本机私有构建目录。联合采样另开调度缓冲区。读表时以每个数据源实际有效跨度为准。
+
+## hw40 启动期 30 Hz 诊断与硬件计数采样
+
+12 月 22 日 09:47:21 创建游戏进程，Android PID 1042，创建 tick 4481223，Wine PID 1720，Steam 构建 27379955。使用 FEX `core-lto`、原三图、普通分配节流、WSI、硬件解码与 GPU 转色，启动时另用 `--boot-30hz` 设置 `VKD3D_FRAME_RATE=30`。09:48:54 核验 `c2.qti.avc.decoder` 已输出至少 305 帧，09:49 核验 Adreno 已转换至少 360 帧 3840×2160 NV12 至 BGRA。进程年龄 86 秒时见 0% 和认证 20/22，207 秒时见包激活 11%，306 秒时见 15%。第三、四组挂载报告分别耗时 6.5765、269.6344 秒，完成首次见于年龄约 106、380 秒。计入轮询误差，第四组完成落在 371.99–382.01 秒。09:56:13 恢复焦点，09:56:15.479 系统以 `oom_score_adj=0` 回收游戏和调试应用，Android 记录为 `LOW_MEMORY`。本轮未到可交互菜单，30 Hz 诊断未保留，私有原始日志已备份。现有证据无法量化启用该选项后的实际呈现频率或启动收益。
+
+以下为当轮运行及采集命令。五次采集各在对应阶段独立执行，重测时使用新文件名和该轮的启动记录。
+
+```bash
+python3 -B scripts/window_1080.py install --core-lto --pace --wsi
+python3 -B scripts/window_1080.py launch --steam-tray --boot-30hz --core-lto --pace --wsi --gpu-color --conversion-meta
+python3 -B scripts/pico_boot.py --pid 1042 --cache-state warm --expect-build 27379955 --record build/full/hw40.json
+python3 -B scripts/record_boot_profile.py build/full/hw40.json build/window/hw40-initpmu.pftrace
+python3 -B scripts/record_boot_profile.py build/full/hw40.json build/window/hw40-mountpmu.pftrace --sched
+python3 -B scripts/record_boot_profile.py build/full/hw40.json build/window/hw40-midpmu.pftrace --sched
+python3 -B scripts/record_boot_profile.py build/full/hw40.json build/window/hw40-latepmu.pftrace
+python3 -B scripts/record_boot_profile.py build/full/hw40.json build/window/hw40-worldpmu.pftrace --sched
+```
+
+离线复算使用 Perfetto `v59.1-1e9c61e98`。`fex_samples.py` 从 `PATH` 调用 `trace_processor`。FEX 执行区已核实从 `0x6ffc411000` 起长 `0x22d000` 字节，匹配本地构建中长 `0x22b7c6` 的 `.text`，映射包含对齐和邻接可执行区。复算只符号化对应的开源 FEX DLL。
+
+```bash
+trace_processor --version
+traces=(build/window/hw40-{initpmu,mountpmu,midpmu,latepmu,worldpmu}.pftrace)
+python3 -B scripts/boot_stages.py build/full/hw40.json --watch build/pages/hw40.log
+python3 -B scripts/boot_profile.py build/full/hw40.json build/pages/hw40.log "${traces[@]}" \
+    --trace-processor "$(command -v trace_processor)"
+for session in 0 1; do
+    python3 -B scripts/fex_samples.py build/core-lto-current/fexbuild/Bin/libarm64ecfex.dll \
+        1042 0x6ffc411000 "${traces[@]}" --session "$session"
+done
+```
+
+五段均能核对同轮进程和采集边界，Perfetto 与 BOOTTIME 的转换偏移为零，未报告错误或丢失。两条独立 `linux.perf` 数据源分别以 cycles 和 instructions 为 timebase，配置均为 47 Hz，计数点覆盖 8 个 CPU。表中斜杠两侧按 cycles、instructions 顺序，FEX 叶帧以相应流的主线程可映射叶帧为分母。调度数据只覆盖三段，运行和就绪等待分别列出。
+
+| 阶段 | 进程年龄（秒） | 每核计数点合计 | cycles 的 FEX 叶帧比例 | instructions 的 FEX 叶帧比例 | 主线程运行 / 就绪等待（秒） |
+| --- | --- | --- | --- | --- | --- |
+| `initpmu`，第四组前 | 14.148–19.141 | 873 / 891 | 0/229 | 0/493 | 未采集 |
+| `mountpmu`，第四组 | 137.300–142.277 | 1506 / 1484 | 109/167 | 130/202 | 3.139 / 0.952 |
+| `midpmu`，第四组 | 183.099–188.092 | 1462 / 1464 | 114/155 | 177/223 | 3.652 / 0.896 |
+| `latepmu`，第四组 | 256.824–261.809 | 1542 / 1563 | 76/144 | 88/161 | 未采集 |
+| `worldpmu`，第四组后 | 414.055–419.035 | 1437 / 1467 | 11/128 | 8/162 | 3.050 / 0.875 |
+
+第四组的三个短窗口中，`ConstrainedRAPass::Run` 叶帧按两数据源分别为 23/28、23/37、16/20，第四组后均为零。完整堆栈分别只有 0/0、9/6、9/3、7/8、19/16，符号计数以可映射叶帧为准。不同数据源的抽样与每核硬件计数不能直接换算线程 IPC。短窗口能确认挂载期间 FEX 编译器活动，无法确定其在整段的 CPU 占比或因果效果。FEX DLL 映射外也可能执行已翻译代码，早期叶帧为零不代表没有使用 FEX。
+
+## hw41 FEX ProfileStats 启动失败样本
+
+先按照 [FEX ProfileStats 独立验证](docs/FEX_PROFILE_STATS.md#reproducing-a-capture) 完成 48 个工作线程的探针，再归档探针统计页并启用同一 ProfileStats 候选。首个游戏进程 Android PID 16845，创建 tick 4566037，Steam 构建 27379955。10:02:27 Steam 记录退出码 `-1073741819`（`0xc0000005`），未见新的交换链。10:02:28 完成云同步，随后 Steam 客户端正常退出，统计页已归档。本轮未到可交互菜单。
+
+当轮使用下列命令。`probe_pid` 取独立探针报告的 Wine PID。归档在对应进程退出并确认调试前缀空闲后执行。已有快照不可覆盖。
+
+```bash
+python3 -B scripts/window_fex.py install-profile-stats
+python3 -B scripts/fex_collect_probe.py profile-stats
+python3 -B scripts/fex_profile_device.py --wine-pid "$probe_pid" archive
+python3 -B scripts/window_1080.py install --fex-profile-stats --pace --wsi
+python3 -B scripts/window_1080.py launch --steam-tray --fex-profile-stats --pace --wsi --gpu-color --conversion-meta
+python3 -B scripts/pico_boot.py --pid 16845 --cache-state warm --expect-build 27379955 --record build/full/hw41.json
+python3 -B scripts/fex_profile_device.py --wine-pid 1388 capture build/full/hw41.json build/full/hw41-stats/s001.bin
+python3 -B scripts/fex_profile_device.py --wine-pid 1388 capture build/full/hw41.json build/full/hw41-stats/s002.bin
+python3 -B scripts/fex_profile_device.py --wine-pid 1388 archive
+```
+
+以下复算只读取本机数字快照和侧车文件。`--wine-tid 1392` 选取统计页唯一活线程。
+
+```bash
+d=build/full/hw41-stats
+cmp "$d/s001.bin" "$d/s002.bin"
+python3 -B tools/probes/fex-profile-stats/read.py "$d/s001.bin" --pid 1388
+python3 -B scripts/profile_stats_delta.py "$d/s001.bin" "$d/s002.bin" --wine-tid 1392
+```
+
+两份快照的 SHA-256、Android 进程身份和 Wine 页 PID 1388 均通过校验，二进制完全相同。分别采于进程年龄 21.060–21.250 秒和 38.560–38.770 秒，间隔 17.320–17.700 秒。两份均为 epoch 2，一次线程注册、零退役、零丢槽，唯一活线程 Wine TID 1392。进程和该线程的全部增量为零。每份都累积了 5961 次查找缓存未命中、4080 次磁盘代码缓存命中、零次 JIT 尝试和 123 次 `sigbus`。以 19.2 MHz 计时频率换算，已完成的 `CompileBlock`、异常处理和磁盘缓存查找计时分别为 48.605、0.03156、42.672 毫秒。
+
+ARM64EC 的 `sigbus` 标签在非对齐访问处理入口递增，记录无法判断处理结果，也无法和退出码 `0xc0000005` 建立关联。计时在作用域析构时累加，页面没有正在执行的作用域起点。零增量无法判定有没有计时一直未结束。快照未覆盖退出瞬间，且没有独立的主窗口身份佐证，只能确认同一启动和统计页，不能把唯一活线程认定为稳定的游戏主线程。
+
+## hw42 ProfileStats 全程与启动压力采样
+
+12 月 22 日 10:04:26 创建游戏，Android PID 19326、创建 tick 4583743、Steam 构建 27379955。独立确认 Wine 游戏 PID 1420、主线程 TID 1424，主窗口的图形创建记录也使用 `0590`。使用同一 [ProfileStats 候选与隔离调试前缀](docs/FEX_PROFILE_STATS.md#reproducing-a-capture)。按进程年龄，83 秒见认证 17/22，379 秒见包激活 16%，500 秒见世界数据加载 58%。10:06:00 核验 `c2.qti.avc.decoder` 已输出至少 136 帧，10:06:03 核验 Adreno 已转换至少 240 帧 3840×2160 NV12 至 BGRA。10:06:10 和 10:08:22 由脚本恢复焦点。第三、四组挂载分别报告 8.6598、316.3103 秒，首次观察完成约为年龄 112、429 秒。考虑轮询精度，两次完成落在年龄 103.99–114.01 秒和 421.99–431.01 秒。
+
+10:14:41 的最后一条带游戏内存数据的进程样本仍处于 `top-app`，年龄 614 秒。该样本的系统可用内存为 429 MiB，游戏匿名驻留为 1171 MiB，游戏 `VmSwap` 为 4632 MiB。10:14:45.075，`lowmemorykiller` 报告 `oom_score_adj=0`、`critical pressure and device is low on memory`。10:14:45.240 Android 记为 `LOW_MEMORY`。末段 `endpmu` 的采集后进程身份校验失败，未纳入任何分析。未到可交互菜单，原始资料已私有备份，ProfileStats 页已归档。
+
+下列为启动、采集和归档命令。各阶段分别执行，重测使用本轮 PID、Wine PID 及新的输出文件名。两个 PID 的用途不同，Perfetto 采样 Android PID，ProfileStats 以 Wine PID 验证统计页。
+
+```bash
+python3 -B scripts/window_fex.py install-profile-stats
+python3 -B scripts/window_1080.py install --fex-profile-stats --pace --wsi
+python3 -B scripts/window_1080.py launch --steam-tray --fex-profile-stats --pace --wsi --gpu-color --conversion-meta
+python3 -B scripts/pico_boot.py --pid 19326 --cache-state warm --expect-build 27379955 --record build/full/hw42.json
+python3 -B scripts/record_boot_profile.py build/full/hw42.json build/window/hw42-initpmu.pftrace
+# 在各采样时刻分别令 s 为 mountpmu、midpmu、latepmu、worldpmu、pressurepmu 或 endpmu
+python3 -B scripts/record_boot_profile.py build/full/hw42.json "build/window/hw42-$s.pftrace" --sched --memory
+# 每次更换编号，此为首份快照路径
+python3 -B scripts/fex_profile_device.py --wine-pid 1420 capture build/full/hw42.json build/full/hw42-stats/s001.bin
+# Wine 和 Steam 退出后归档本轮统计页
+python3 -B scripts/fex_profile_device.py --wine-pid 1420 archive
+```
+
+### 硬件计数、调度和直接回收
+
+离线复算使用 Perfetto `v59.1-1e9c61e98`。六份有效 trace 的启动身份、采集边界和 BOOTTIME 校验均通过，时钟转换偏移为零，Perfetto 未报告错误或数据丢失。`initpmu` 只含 PMU，其余五份另有调度与内存压力数据源。两条独立 perf 数据源分别以 cycles 和 instructions 为 timebase，配置均为 47 Hz。计数点按 8 核分别采集，表中合计依次列 cycles 与 instructions。叶帧分母为对应流的主线程可映射叶帧。以核实的 FEX 执行区 `0x6ffc411000–0x6ffc638000`（大小 `0x227000`）归属叶帧，本地同版开源 DLL 的 `.text` 为 `0x2257c6` 字节。
+
+| 阶段 | 进程年龄（秒） | 每核计数点合计 | cycles 的 FEX 叶帧比例 | instructions 的 FEX 叶帧比例 | 主线程运行 / 就绪等待（秒） |
+| --- | --- | --- | --- | --- | --- |
+| `initpmu`，第四组前 | 15.131–20.126 | 909 / 901 | 0/236 | 0/485 | 未采集 |
+| `mountpmu`，第四组 | 137.062–142.040 | 1631 / 1649 | 73/112 | 81/157 | 2.660 / 0.881 |
+| `midpmu`，第四组 | 185.731–190.698 | 1601 / 1608 | 54/131 | 83/185 | 2.886 / 1.204 |
+| `latepmu`，第四组 | 286.744–291.712 | 1569 / 1571 | 138/156 | 191/234 | 3.581 / 0.971 |
+| `worldpmu`，第四组后 | 432.434–437.417 | 1660 / 1682 | 4/76 | 11/78 | 1.478 / 1.091 |
+| `pressurepmu`，第四组后 | 580.035–585.011 | 1606 / 1604 | 4/177 | 1/189 | 3.728 / 1.077 |
+
+`ConstrainedRAPass::Run` 在第四组的三个窗口中，两个事件分别有 8/17、6/16、22/38 个叶帧，第四组后的两个窗口均为零。完整堆栈数依表序为 0/0、4/11、6/7、2/9、18/21、0/0。按可映射叶帧和已核实地址归属即可复算这些叶帧计数，完整调用链覆盖有限。两条独立采样流和每核硬件计数无法用来计算主线程 IPC。FEX 执行区外可以执行已翻译代码，短窗口的 FEX 叶帧比例无法换算整个加载阶段的 FEX CPU 占比。
+
+`window_reclaim.sql` 在五份带内存事件的 trace 各识别到一个匹配的主线程，查询在全部线程和目标线程均返回 0 个可配对的直接回收事件，时长均为 `NULL`。零个可配对事件不足以排除直接回收，尤其末段回收前后的 `endpmu` 已拒绝。`window_psi.sql` 有 20–21 个系统级观测点，最后一个观测点与首点相距 4.748–4.876 秒，各计数在本轮合法窗口内无回退。轨道的 `unit` 均为 `NULL`，下表只列原始差值，未换算为停顿时间、比例或主线程等待。
+
+| 阶段 | `psi.cpu.some` | `psi.io.some` | `psi.mem.some` | `psi.mem.full` |
+| --- | ---: | ---: | ---: | ---: |
+| `mountpmu` | 1983908000 | 50494000 | 12080000 | 7931000 |
+| `midpmu` | 2018704000 | 14455000 | 1801000 | 195000 |
+| `latepmu` | 1901115000 | 8374000 | 39941000 | 19880000 |
+| `worldpmu` | 2257124000 | 42215000 | 15874000 | 13890000 |
+| `pressurepmu` | 2062349000 | 15599000 | 30776000 | 19416000 |
+
+```bash
+trace_processor --version
+traces=(build/window/hw42-{initpmu,mountpmu,midpmu,latepmu,worldpmu,pressurepmu}.pftrace)
+python3 -B scripts/boot_stages.py build/full/hw42.json --watch build/pages/hw42.log
+python3 -B scripts/boot_profile.py build/full/hw42.json build/pages/hw42.log "${traces[@]}" \
+    --trace-processor "$(command -v trace_processor)"
+for session in 0 1; do
+    python3 -B scripts/fex_samples.py build/profile-stats-current/fexbuild/Bin/libarm64ecfex.dll \
+        19326 0x6ffc411000 "${traces[@]}" --session "$session"
+done
+for trace in "${traces[@]:1}"; do
+    trace_processor query --no-agent --format csv "$trace" \
+        -f <(sed 's/TIDHERE/19326/g' tools/xr/window_reclaim.sql)
+    trace_processor query --no-agent --format csv "$trace" -f tools/xr/window_psi.sql
+done
+```
+
+### ProfileStats 同轮差分
+
+35 份快照均通过 SHA-256 和采样边界校验，与 Android PID 19326、创建 tick 4583743、Wine PID 1420 匹配。`s001` 采于进程年龄 9.390–9.610 秒，`s035` 采于 611.500–611.810 秒，区间未覆盖退出。最后一份记录过 156 次线程注册、63 次退役、93 个活槽和零丢槽。`s001→s003`（至第 44.760 秒）各指标增量为零。`s003→s007` 有 118 次线程注册及 23 次退役，进程总量增量为 21.579 秒 `CompileBlock` 计时和 70396 次 JIT 尝试。此段 TID 连续性无法通过差分器的复用校验。
+
+`s007→s024` 无新注册或退役，可独立核对 Wine 主线程增量。表中 `s007→s016` 是早期复核用的子区间，包含在 `s007→s024` 中。`s024→s025` 跨第四组完成时刻且有线程变动，第四组后另用 `s025→s035` 确认同轮进程总量。
+
+| 快照区间 | 两端进程年龄覆盖（秒） | 进程 `CompileBlock` 累计增量（秒） | 进程 JIT 尝试增量 | Wine 主线程 `CompileBlock` 累计增量（秒） | Wine 主线程 JIT 尝试增量 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `s007→s016` | 115.520–275.200 | 112.593 | 1936514 | 89.523 | 1936510 |
+| `s007→s024` | 115.520–417.130 | 191.875 | 3334208 | 152.094 | 3334204 |
+| `s024→s025` | 416.870–434.840 | 2.268 | 2800 | 未验证 | 未验证 |
+| `s025→s035` | 434.600–611.810 | 24.892 | 35794 | 未验证 | 未验证 |
+
+最长的主线程可核验区间 `s007→s024` 的实际快照间隔为 301.110–301.600 秒。主线程在这个区间的磁盘代码缓存未命中 3334204 次、命中零次。`disk_miss` 包括未取得可用翻译块的提前返回，不表示实际读盘次数。进程范围内 `s001→s035` 累加全部线程的 `CompileBlock` 计时增量为 240.614 秒，JIT 尝试增量 3443198 次。进程范围的计时可在线程间重叠，且 `CompileBlock` 包含查找、等待和编译。直接换算单线程 CPU 时间或可节省的启动时间会夸大证据。`s007→s016` 的 `sigbus` 增量中，主线程有 71607 次非对齐访问处理入口，已完结异常处理计时 49.455 毫秒。该字段无法给出访问处理结果，亦不能关联到 LMKD。
+
+```bash
+d=build/full/hw42-stats
+python3 -B scripts/profile_stats_delta.py "$d"/s{001..035}.bin --wine-tid 1424
+for pair in 001:003 003:007 007:016 007:024 024:025 025:035 001:035; do
+    python3 -B scripts/profile_stats_delta.py "$d/s${pair%:*}.bin" "$d/s${pair#*:}.bin" --wine-tid 1424
+done
+```
