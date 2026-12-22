@@ -178,6 +178,27 @@ class Window1080ConfigTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn(message, result.stderr)
 
+    def test_cmdpool_trim_cli_rejects_incomplete_and_combined_experiments(self):
+        baseline = ("--scratch-stats", "--alloc-stats", "--pace", "--wsi")
+        cases = [
+            (("launch", *baseline[1:], "--cmdpool-trim=control"), "requires --scratch-stats"),
+            (("install", *baseline[:-1], "--cmdpool-trim", "trim"), "requires --alloc-stats --pace --wsi"),
+            (("restore", *baseline, "--cmdpool-trim=control"), "with install or launch"),
+            (("launch", *baseline, "--cmdpool-tri", "control"), "unrecognized arguments"),
+            (("launch", *baseline, "--cmdpool-trim=control", "--cmdpool-trim", "trim"), "full option name once"),
+            (("launch", *baseline, "--cmdpool-trim=1"), "invalid choice"),
+        ]
+        for flags in (("--fex-collect", "exit"), ("--helper-mib", "32"), ("--cache-stats",), ("--link-stats",),
+                      ("--l1-layout",), ("--tail-pace",), ("--four-images",), ("--gpu-queue",),
+                      ("--turnip-profiled",), ("--memory-trace",)):
+            cases.append((("launch", *baseline, "--cmdpool-trim=trim", *flags), "conflicts with " + flags[0]))
+        for arguments, message in cases:
+            with self.subTest(arguments=arguments):
+                result = subprocess.run([sys.executable, "-B", window.__file__, *arguments], capture_output=True,
+                                        text=True, check=False)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(message, result.stderr)
+
     def test_gpu_queue_cli_requires_opt_in_and_rejects_conflicts(self):
         for args, expected in (
                 (("install",), "--gpu-queue requires --pace --wsi"),
@@ -461,6 +482,62 @@ class Window1080InstallTest(unittest.TestCase):
             self.assertEqual(self.window_config.read_bytes(), ORIGINAL)
             self.assertEqual(container.read_bytes(), b'{"id":4,"envVars":""}')
             start.assert_called_once()
+
+    def test_cmdpool_trim_switches_and_rolls_back_with_same_dll_for_both_modes(self):
+        name = "d3d12core.dll"
+        flags = dict(wsi=True, pace=True, alloc_stats=True, scratch_stats=True, fex_lifetime=True)
+        markers = (b"VKD3D_WINDOW_WSI", b"VKD3D_WINDOW_PACE", window.ALLOC_STATS_MARKER, window.SCRATCH_STATS_MARKER)
+        _, scratch = self.graphics_fixture("window-scratch-stats", markers)
+        candidate_path, candidate = self.graphics_fixture("window-cmdpool-trim", markers + (window.CMDPOOL_TRIM_ENV,))
+        container = self.root / window.HOME / ".container"
+        clean = b'{"id":4,"envVars":""}'
+        container.write_bytes(clean)
+        with patch.multiple(window, SCRATCH_STATS_SHA256=fex.sha(scratch), CMDPOOL_TRIM_SHA256=fex.sha(candidate)), \
+                patch("scripts.window_hwvideo.prepare", return_value=("temp", "probe")) as prepare, \
+                patch.object(window, "start_shortcut") as start:
+            window.install(**flags)
+            with self.assertRaises(subprocess.CalledProcessError):
+                window.launch(**flags, cmdpool_trim="control")
+            window.install(**flags, cmdpool_trim="control")
+            self.assert_dlls(self.alternates | {name: candidate})
+            window.launch(**flags, cmdpool_trim="control", gpu_color=True)
+            control_arguments, control_settings = prepare.call_args
+            window.launch(**flags, cmdpool_trim="trim", gpu_color=True)
+            trim_arguments, trim_settings = prepare.call_args
+            self.assertEqual(trim_arguments[0], control_arguments[0].replace(
+                window.CMDPOOL_TRIM_ENV + b"=0", window.CMDPOOL_TRIM_ENV + b"=1"))
+            self.assertEqual(trim_settings, control_settings)
+            self.assertEqual(control_arguments[0].count(window.CMDPOOL_TRIM_ENV + b"=0"), 1)
+            self.check_build.assert_called_with("lifetime")
+            self.assertEqual(self.entry.read_bytes(), NATIVE_DESKTOP)
+            self.assertEqual(self.view_desktop.read_bytes(), DESKTOP)
+            self.assertEqual(container.read_bytes(), clean)
+            self.assertEqual((self.save / (name + ".original")).read_bytes(), self.stocks[name])
+            with self.assertRaises(subprocess.CalledProcessError):
+                window.launch(**flags)
+
+            for env in (window.CMDPOOL_TRIM_ENV + b"=0", window.CMDPOOL_TRIM_ENV.lower() + b"=1"):
+                container.write_bytes(b'{"id":4,"envVars":"' + env + b'"}')
+                with self.assertRaisesRegex(ValueError, "Existing container diagnostic override"):
+                    window.launch(**flags, cmdpool_trim="trim")
+                with self.assertRaisesRegex(ValueError, "Unexpected benchmark environment"):
+                    window.shortcut(DESKTOP.replace(b"envVars=", b"envVars=" + env + b" "),
+                                    wsi=True, pace=True, alloc_stats=True, scratch_stats=True, cmdpool_trim="control")
+            container.write_bytes(clean)
+            candidate_path.write_bytes(scratch)
+            with self.assertRaisesRegex(ValueError, "Unrecognized diagnostic"):
+                window.install(**flags, cmdpool_trim="trim")
+            with patch.object(window, "CMDPOOL_TRIM_SHA256", fex.sha(scratch)):
+                with self.assertRaisesRegex(ValueError, "Unrecognized diagnostic"):
+                    window.install(**flags, cmdpool_trim="trim")
+            candidate_path.unlink()
+            window.install(**flags)
+            self.assert_dlls(self.alternates | {name: scratch})
+            self.targets[name].write_bytes(candidate)
+            window.restore()
+            self.assert_dlls(self.stocks)
+            self.assertEqual(self.window_config.read_bytes(), ORIGINAL)
+            self.assertEqual(start.call_count, 2)
 
     def test_gpu_queue_programmatic_conflicts_fail_before_accessing_container(self):
         with patch.object(window, "private") as private:

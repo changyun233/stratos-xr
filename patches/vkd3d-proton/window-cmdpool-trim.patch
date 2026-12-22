@@ -1,0 +1,221 @@
+--- /dev/null
++++ b/libs/vkd3d/window_cmdpool.h
+@@ -0,0 +1,43 @@
++#ifndef VKD3D_WINDOW_CMDPOOL_H
++#define VKD3D_WINDOW_CMDPOOL_H
++
++#include <stddef.h>
++
++#define WINDOW_CMDPOOL_HIGH 64u
++#define WINDOW_CMDPOOL_KEEP 16u
++#define WINDOW_CMDPOOL_LOW_USE 8u
++#define WINDOW_CMDPOOL_QUIET_RESETS 3u
++
++struct window_cmdpool_history
++{
++    size_t retained;
++    unsigned int quiet_resets;
++};
++
++/* Call only after native pool Reset succeeds. The untouched prefix was
++ * already recycled on entry, before adding this reset's pending handles. */
++static inline size_t window_cmdpool_trim_count(struct window_cmdpool_history *history,
++        size_t untouched, size_t pending, size_t retained)
++{
++    size_t used = history->retained > untouched ? history->retained - untouched : 0;
++    size_t trim = 0;
++
++    if (untouched >= WINDOW_CMDPOOL_HIGH && used <= WINDOW_CMDPOOL_LOW_USE &&
++            pending <= WINDOW_CMDPOOL_LOW_USE && retained > WINDOW_CMDPOOL_KEEP)
++    {
++        if (++history->quiet_resets >= WINDOW_CMDPOOL_QUIET_RESETS)
++        {
++            trim = retained - WINDOW_CMDPOOL_KEEP;
++            if (trim > untouched)
++                trim = untouched;
++            history->quiet_resets = 0;
++        }
++    }
++    else
++        history->quiet_resets = 0;
++
++    history->retained = retained - trim;
++    return trim;
++}
++
++#endif
+--- a/libs/vkd3d/vulkan_procs.h
++++ b/libs/vkd3d/vulkan_procs.h
+@@ -189,6 +189,11 @@
+ VK_DEVICE_PFN(vkQueueWaitIdle)
+ VK_DEVICE_PFN(vkResetCommandBuffer)
+ VK_DEVICE_PFN(vkResetCommandPool)
++
++/* Optional core 1.1 entry point for the window command pool experiment. */
++#ifdef _WIN32
++VK_DEVICE_EXT_PFN(vkTrimCommandPool)
++#endif
+ VK_DEVICE_PFN(vkResetDescriptorPool)
+ VK_DEVICE_PFN(vkResetEvent)
+ VK_DEVICE_PFN(vkResetFences)
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -2631,12 +2631,19 @@
+     size_t command_buffer_count;
+ };
+
++#ifdef _WIN32
++#include "window_cmdpool.h"
++#endif
++
+ struct d3d12_command_allocator_command_pool
+ {
+     VkQueueFlags vk_queue_flags;
+     uint32_t vk_family_index;
+     VkCommandPool vk_command_pool;
+     struct d3d12_command_allocator_command_pool_list recycled, pending;
++#ifdef _WIN32
++    struct window_cmdpool_history window_cmdpool_history;
++#endif
+ };
+
+ /* ID3D12CommandAllocator */
+@@ -2645,6 +2652,9 @@
+     ID3D12CommandAllocator ID3D12CommandAllocator_iface;
+     LONG refcount;
+     LONG internal_refcount;
++#ifdef _WIN32
++    uint32_t window_cmdpool_trim_unsafe;
++#endif
+
+     D3D12_COMMAND_LIST_TYPE type;
+
+@@ -5548,6 +5558,7 @@
+     struct vkd3d_memory_info memory_info;
+ #ifdef _WIN32
+     struct window_alloc_trace *window_alloc_trace;
++    bool window_cmdpool_trim_enabled;
+ #endif
+     struct vkd3d_meta_ops meta_ops;
+     struct vkd3d_sampler_view_map sampler_map;
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -10515,6 +10515,15 @@
+         goto out_free_fragment_output_lock;
+
+ #ifdef _WIN32
++    {
++        char enabled[16];
++
++        device->window_cmdpool_trim_enabled = device->vk_procs.vkTrimCommandPool &&
++                device->device_info.vulkan_1_2_properties.driverID == VK_DRIVER_ID_MESA_TURNIP &&
++                vkd3d_get_env_var("VKD3D_WINDOW_CMDPOOL_TRIM", enabled, sizeof(enabled)) && !strcmp(enabled, "1");
++        if (device->window_cmdpool_trim_enabled)
++            INFO("Window command pool trim enabled.\n");
++    }
+     vkd3d_window_alloc_init(device);
+ #endif
+     if (FAILED(hr = vkd3d_private_store_init(&device->private_store)))
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -439,6 +439,14 @@
+     size_t num_retained_resources;
+ };
+
++#ifdef _WIN32
++static void d3d12_command_allocator_mark_trim_unsafe(struct d3d12_command_allocator *allocator)
++{
++    if (allocator->device->window_cmdpool_trim_enabled)
++        vkd3d_atomic_uint32_store_explicit(&allocator->window_cmdpool_trim_unsafe, 1, vkd3d_memory_order_release);
++}
++#endif
++
+ static void vkd3d_waiting_fence_release_submission(struct vkd3d_fence_worker *worker,
+         void *userdata, bool complete)
+ {
+@@ -446,7 +454,14 @@
+     size_t i;
+
+     for (i = 0; i < info->num_command_allocators; i++)
++    {
++#ifdef _WIN32
++        /* Releasing a failed fence callback does not prove GPU completion. */
++        if (!complete)
++            d3d12_command_allocator_mark_trim_unsafe(info->command_allocators[i]);
++#endif
+         d3d12_command_allocator_dec_ref(info->command_allocators[i]);
++    }
+
+     vkd3d_free(info->command_allocators);
+
+@@ -2433,11 +2448,16 @@
+ }
+
+ static HRESULT d3d12_command_allocator_reset_command_pool(
+-        struct d3d12_device *device,
++        struct d3d12_command_allocator *allocator,
+         struct d3d12_command_allocator_command_pool *pool)
+ {
++    struct d3d12_device *device = allocator->device;
+     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+     const size_t recycled_command_list_limit = 256;
++#ifdef _WIN32
++    size_t untouched = pool->recycled.command_buffer_count;
++    size_t pending = pool->pending.command_buffer_count;
++#endif
+     VkResult vr;
+
+     if (!pool->vk_command_pool)
+@@ -2468,8 +2488,40 @@
+     if ((vr = VK_CALL(vkResetCommandPool(device->vk_device, pool->vk_command_pool, 0))))
+     {
+         WARN("Resetting command pool failed, vr %d.\n", vr);
++#ifdef _WIN32
++        d3d12_command_allocator_mark_trim_unsafe(allocator);
++#endif
+         return hresult_from_vk_result(vr);
+     }
++
++#ifdef _WIN32
++    if (device->window_cmdpool_trim_enabled && vk_procs->vkTrimCommandPool &&
++            vkd3d_atomic_uint32_load_explicit(&allocator->internal_refcount, vkd3d_memory_order_acquire) == 1 &&
++            !vkd3d_atomic_uint32_load_explicit(&allocator->window_cmdpool_trim_unsafe, vkd3d_memory_order_acquire) &&
++            d3d12_device_removed_reason(device) == S_OK)
++    {
++        size_t retained = pool->recycled.command_buffer_count;
++        size_t trim;
++
++        /* The stock cap frees from the tail. This experiment only frees the
++         * untouched prefix still present after Reset, preserving LIFO reuse
++         * for the newer pool entries and this reset's pending buffers. */
++        if (untouched > retained)
++            untouched = retained;
++        trim = window_cmdpool_trim_count(&pool->window_cmdpool_history, untouched, pending, retained);
++        if (trim)
++        {
++            VK_CALL(vkFreeCommandBuffers(device->vk_device, pool->vk_command_pool, (uint32_t)trim,
++                    pool->recycled.command_buffers));
++            memmove(pool->recycled.command_buffers, pool->recycled.command_buffers + trim,
++                    (retained - trim) * sizeof(*pool->recycled.command_buffers));
++            pool->recycled.command_buffer_count = retained - trim;
++            VK_CALL(vkTrimCommandPool(device->vk_device, pool->vk_command_pool, 0));
++            INFO("Window command pool trim: retained=%zu freed=%zu pending=%zu untouched=%zu.\n",
++                    retained - trim, trim, pending, untouched);
++        }
++    }
++#endif
+
+     return S_OK;
+ }
+@@ -2892,9 +2944,9 @@
+             VKD3D_QUEUE_TIMELINE_TRACE_STATE_TYPE_COMMAND_ALLOCATOR_RESET,
+             allocator->primary_pool.pending.command_buffer_count);
+
+-    if (FAILED(hr = d3d12_command_allocator_reset_command_pool(device, &allocator->primary_pool)))
++    if (FAILED(hr = d3d12_command_allocator_reset_command_pool(allocator, &allocator->primary_pool)))
+         return hr;
+-    if (FAILED(hr = d3d12_command_allocator_reset_command_pool(device, &allocator->fallback_pool)))
++    if (FAILED(hr = d3d12_command_allocator_reset_command_pool(allocator, &allocator->fallback_pool)))
+         return hr;
+
+     /* Return scratch buffers to the device */

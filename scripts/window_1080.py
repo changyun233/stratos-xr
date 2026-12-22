@@ -32,6 +32,8 @@ ALLOC_STATS_SHA256 = "04877b0c4d7ddfe3a86b43e6b51ffddadb67d1aaa490228c604a225685
 ALLOC_STATS_MARKER = b"VKD3D_WINDOW_ALLOC_STATS"
 SCRATCH_STATS_SHA256 = "00cfa5c3397e5a09283f342bc60e8d2c9074db89146c09fca7e2e88acf078f9c"
 SCRATCH_STATS_MARKER = rb"C:\stratos-xr\window-scratch-"
+CMDPOOL_TRIM_SHA256 = "35be216bca167d5ac4058a0988c6764ac082154e001c19ead8c5a4ff2aaf36a7"
+CMDPOOL_TRIM_ENV = b"VKD3D_WINDOW_CMDPOOL_TRIM"
 PACE_2816_SHA256 = "810315fe0c350ae5025d08b115945b6b0e3565465584debb278a5fcf299cf0ca"
 PACE_TAIL_SHA256 = "162094c456608f26041cf89d6907bc073fd454c167fc44d0ef154cc23be64f28"
 GPU_QUEUE_SHA256 = "d7b96db907082cca122ad4bdd1f95409581dd1875a8035658166db6b1a2b20b8"
@@ -128,6 +130,23 @@ def require_scratch_stats(scratch_stats, alloc_stats, wsi, pace, *, control=Fals
         raise ValueError("--scratch-stats requires --alloc-stats --pace --wsi")
 
 
+def require_cmdpool_trim(mode, scratch_stats, *, fex_collect=None, helper_mib=None, cache_stats=False,
+                         link_stats=False, l1_layout=False, memory_trace=False, conversion_trace=False,
+                         heap_sample=False, tray_clock=False):
+    if mode is None:
+        return
+    if mode not in ("control", "trim"):
+        raise ValueError("Unsupported command pool trim mode")
+    if not scratch_stats:
+        raise ValueError("--cmdpool-trim requires --scratch-stats --alloc-stats --pace --wsi")
+    for active, option in ((fex_collect is not None, "--fex-collect"), (helper_mib is not None, "--helper-mib"),
+                           (cache_stats, "--cache-stats"), (link_stats, "--link-stats"), (l1_layout, "--l1-layout"),
+                           (memory_trace, "--memory-trace"), (conversion_trace, "--conversion-trace"),
+                           (heap_sample, "--heap-sample"), (tray_clock, "--tray-clock")):
+        if active:
+            raise ValueError("--cmdpool-trim conflicts with " + option)
+
+
 def require_prefer_sysmem(prefer_sysmem, *, profiled, gpu_queue, alloc_stats):
     if prefer_sysmem:
         for enabled, option in ((profiled, "--turnip-profiled"), (gpu_queue, "--gpu-queue"),
@@ -150,7 +169,11 @@ def require_gpu_queue(gpu_queue, wsi, pace, *, alloc_stats=False, blit_timing=Fa
 
 def shortcut(original, *, wsi=False, pace=False, alloc_stats=False, gpu_queue=False, memory_trace=False, four_images=False,
              blit_timing=False, profiled=False, prefer_sysmem=False, cache_stats=False, link_stats=False,
-             fex_collect=None):
+             fex_collect=None, scratch_stats=False, cmdpool_trim=None):
+    require_cmdpool_trim(cmdpool_trim, scratch_stats, fex_collect=fex_collect, cache_stats=cache_stats,
+                         link_stats=link_stats, memory_trace=memory_trace)
+    require_scratch_stats(scratch_stats, alloc_stats, wsi, pace, gpu_queue=gpu_queue, blit_timing=blit_timing,
+                          four_images=four_images, profiled=profiled, prefer_sysmem=prefer_sysmem)
     if fex_collect is not None and (fex_collect not in ("control", "exit") or cache_stats or link_stats):
         raise ValueError("Select one FEX build and a supported collection mode")
     require_prefer_sysmem(prefer_sysmem, profiled=profiled, gpu_queue=gpu_queue, alloc_stats=alloc_stats)
@@ -183,6 +206,8 @@ def shortcut(original, *, wsi=False, pace=False, alloc_stats=False, gpu_queue=Fa
         trace += b" VKD3D_WINDOW_PACE=1"
     if alloc_stats:
         trace += b" " + ALLOC_STATS_MARKER + b"=1"
+    if cmdpool_trim is not None:
+        trace += b" " + CMDPOOL_TRIM_ENV + (b"=1" if cmdpool_trim == "trim" else b"=0")
     if gpu_queue:
         if b"TU_AUTOTUNE_ALGO" in keys:
             raise ValueError("Existing Turnip algorithm override")
@@ -245,7 +270,8 @@ def normal_sync(desktop, driver_config):
 
 
 def alternate(name, *, diagnostic=False, pace=False, alloc_stats=False, scratch_stats=False,
-              gpu_queue=False, pace_2816=False, pace_tail=False):
+              gpu_queue=False, pace_2816=False, pace_tail=False, cmdpool_trim=None):
+    require_cmdpool_trim(cmdpool_trim, scratch_stats)
     require_scratch_stats(scratch_stats, alloc_stats, diagnostic, pace, gpu_queue=gpu_queue,
                           pace_2816=pace_2816, pace_tail=pace_tail)
     require_gpu_queue(gpu_queue, diagnostic, pace, alloc_stats=alloc_stats)
@@ -266,15 +292,17 @@ def alternate(name, *, diagnostic=False, pace=False, alloc_stats=False, scratch_
         accepted.update((PREVIOUS_MEDIA, sha(data)))
     elif (name != "d3d12core.dll" or b"VKD3D_WINDOW_PRESENT" not in data or
           any(marker in data for marker in (b"VKD3D_WINDOW_PACE", b"VKD3D_WINDOW_WSI", ALLOC_STATS_MARKER,
-                                            SCRATCH_STATS_MARKER, GPU_QUEUE_MARKER))):
+                                            SCRATCH_STATS_MARKER, GPU_QUEUE_MARKER, CMDPOOL_TRIM_ENV))):
         raise ValueError("Missing alternate " + name)
     else:
         # Keep the stock and measured baseline DLLs recoverable even when
         # the diagnostic build directory has been removed.
         accepted.update((WSI_SHA256, PACE_SHA256, PACE_WSI_SHA256, ALLOC_STATS_SHA256, SCRATCH_STATS_SHA256,
-                         GPU_QUEUE_SHA256, PACE_2816_SHA256, PACE_TAIL_SHA256))
+                         GPU_QUEUE_SHA256, PACE_2816_SHA256, PACE_TAIL_SHA256, CMDPOOL_TRIM_SHA256))
         if pace or diagnostic:
-            if scratch_stats:
+            if cmdpool_trim is not None:
+                folder, expected = "window-cmdpool-trim", CMDPOOL_TRIM_SHA256
+            elif scratch_stats:
                 folder, expected = "window-scratch-stats", SCRATCH_STATS_SHA256
             elif gpu_queue:
                 folder, expected = "window-gpu-queue", GPU_QUEUE_SHA256
@@ -298,7 +326,8 @@ def alternate(name, *, diagnostic=False, pace=False, alloc_stats=False, scratch_
                     (b"VKD3D_WINDOW_PACE" + marker_end in data) != pace or
                     (b"VKD3D_WINDOW_WSI" + marker_end in data) != diagnostic or
                     (alloc_marker in data) != alloc_stats or (queue_marker in data) != gpu_queue or
-                    (SCRATCH_STATS_MARKER in data) != scratch_stats):
+                    (SCRATCH_STATS_MARKER in data) != scratch_stats or
+                    (CMDPOOL_TRIM_ENV + b"\0" in data) != (cmdpool_trim is not None)):
                 raise ValueError("Unrecognized diagnostic build for " + folder)
     return data, "|".join(sorted(accepted))
 
@@ -316,14 +345,17 @@ def fex_mode(lifetime, helper_mib, cache_stats=False, link_stats=False, l1_layou
 
 def install(*, wsi=False, pace=False, control=False, alloc_stats=False, scratch_stats=False,
             gpu_queue=False, fex_lifetime=False, helper_mib=None,
-            cache_stats=False, link_stats=False, l1_layout=False, pace_2816=False, pace_tail=False, fex_collect=None):
+            cache_stats=False, link_stats=False, l1_layout=False, pace_2816=False, pace_tail=False, fex_collect=None,
+            cmdpool_trim=None):
+    require_cmdpool_trim(cmdpool_trim, scratch_stats, fex_collect=fex_collect, helper_mib=helper_mib,
+                         cache_stats=cache_stats, link_stats=link_stats, l1_layout=l1_layout)
     require_scratch_stats(scratch_stats, alloc_stats, wsi, pace, control=control, gpu_queue=gpu_queue,
                           pace_2816=pace_2816, pace_tail=pace_tail)
     require_gpu_queue(gpu_queue, wsi, pace, alloc_stats=alloc_stats, control=control)
     require_alloc_stats(alloc_stats, wsi, pace, control, pace_2816=pace_2816, pace_tail=pace_tail)
     check_build(fex_mode(fex_lifetime, helper_mib, cache_stats, link_stats, l1_layout, fex_collect))
     files = {name: alternate(name, diagnostic=wsi or control, pace=pace, alloc_stats=alloc_stats, scratch_stats=scratch_stats,
-                             gpu_queue=gpu_queue, pace_2816=pace_2816, pace_tail=pace_tail)
+                             gpu_queue=gpu_queue, pace_2816=pace_2816, pace_tail=pace_tail, cmdpool_trim=cmdpool_trim)
              for name in LIBS}
     source = private("cat " + DESKTOP + "StratosView.desktop")
     desktop = shortcut(source)
@@ -488,7 +520,12 @@ def launch(*, wsi=False, pace=False, control=False, alloc_stats=False, scratch_s
            gpu_queue=False, sync_normal=False, conversion_trace=False,
            conversion_meta=False, heap_sample=False, memory_trace=False, gpu_color=False, fex_lifetime=False, steam_tray=False,
            helper_mib=None, four_images=False, blit_timing=False, profiled=False, cache_stats=False, link_stats=False,
-           l1_layout=False, tray_clock=False, prefer_sysmem=False, pace_2816=False, pace_tail=False, fex_collect=None):
+           l1_layout=False, tray_clock=False, prefer_sysmem=False, pace_2816=False, pace_tail=False, fex_collect=None,
+           cmdpool_trim=None):
+    require_cmdpool_trim(cmdpool_trim, scratch_stats, fex_collect=fex_collect, helper_mib=helper_mib,
+                         cache_stats=cache_stats, link_stats=link_stats, l1_layout=l1_layout,
+                         memory_trace=memory_trace, conversion_trace=conversion_trace, heap_sample=heap_sample,
+                         tray_clock=tray_clock)
     if heap_sample and (not conversion_meta or not gpu_color or conversion_trace):
         raise ValueError("Heap samples require --conversion-meta and --gpu-color")
     require_scratch_stats(scratch_stats, alloc_stats, wsi, pace, control=control, gpu_queue=gpu_queue,
@@ -518,13 +555,14 @@ def launch(*, wsi=False, pace=False, control=False, alloc_stats=False, scratch_s
     for name in LIBS:
         expected = sha(alternate(name, diagnostic=wsi or control, pace=pace, alloc_stats=alloc_stats,
                                  scratch_stats=scratch_stats, gpu_queue=gpu_queue,
-                                 pace_2816=pace_2816, pace_tail=pace_tail)[0])
+                                 pace_2816=pace_2816, pace_tail=pace_tail, cmdpool_trim=cmdpool_trim)[0])
         target = f"{SYSTEM32}/{name}"
         private(LOCAL_PREFIX + f'test ! -L {target}; test "$(sha256sum {target} | cut -d" " -f1)" = {expected}')
     # Measurement flags live only in this launch's private hardware profile.
     instance = shortcut(original, wsi=wsi, pace=pace, alloc_stats=alloc_stats, gpu_queue=gpu_queue, memory_trace=memory_trace,
                         four_images=four_images, blit_timing=blit_timing, profiled=profiled, prefer_sysmem=prefer_sysmem,
-                        cache_stats=cache_stats, link_stats=link_stats, fex_collect=fex_collect)
+                        cache_stats=cache_stats, link_stats=link_stats, fex_collect=fex_collect,
+                        scratch_stats=scratch_stats, cmdpool_trim=cmdpool_trim)
     if helper_mib is not None:
         instance = helper_profile(instance, helper_mib)
     if cache_stats or link_stats:
@@ -587,7 +625,9 @@ cp -p "{CFG}" "$backup/UserCfg.opt"
 
 if __name__ == "__main__":
     scratch_requested = any(arg.startswith("--sc") and "--scratch-stats".startswith(arg) for arg in sys.argv[1:])
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=not scratch_requested)
+    cmdpool_options = [arg.partition("=")[0] for arg in sys.argv[1:]
+                       if arg.startswith("--cm") and "--cmdpool-trim".startswith(arg.partition("=")[0])]
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=not (scratch_requested or cmdpool_options))
     actions = {"install": install, "restore": restore, "launch": launch, "probe": probe}
     parser.add_argument("action", choices=actions)
     timing = parser.add_mutually_exclusive_group()
@@ -597,6 +637,8 @@ if __name__ == "__main__":
                         help="use the pinned allocation diagnostic with install or launch --pace --wsi")
     parser.add_argument("--scratch-stats", action="store_true",
                         help="measure idle scratch pools with install or launch --alloc-stats --pace --wsi")
+    parser.add_argument("--cmdpool-trim", choices=("control", "trim"),
+                        help="compare command pool retention with install or launch --scratch-stats --alloc-stats --pace --wsi")
     pacing = parser.add_mutually_exclusive_group()
     pacing.add_argument("--tail-pace", dest="pace_tail", action="store_true",
                         help="use the 2816 MiB diagnostic with 32 MiB/s after 1536 MiB")
@@ -644,6 +686,16 @@ if __name__ == "__main__":
     parser.add_argument("--turnip-prefer-sysmem", action="store_true",
                         help="prefer system-memory rendering in Turnip autotune for this launch")
     args = parser.parse_args()
+    if args.cmdpool_trim is not None:
+        if cmdpool_options != ["--cmdpool-trim"] or args.action not in ("install", "launch"):
+            parser.error("--cmdpool-trim requires its full option name once with install or launch")
+        try:
+            require_cmdpool_trim(args.cmdpool_trim, args.scratch_stats, fex_collect=args.fex_collect,
+                                 helper_mib=args.helper_mib, cache_stats=args.cache_stats, link_stats=args.link_stats,
+                                 l1_layout=args.l1_layout, memory_trace=args.memory_trace,
+                                 conversion_trace=args.conversion_trace, heap_sample=args.heap_sample, tray_clock=args.tray_clock)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.fex_collect is not None:
         flags = [arg.partition("=")[0] for arg in sys.argv[1:]
                  if arg.startswith("--") and "--fex-collect".startswith(arg.partition("=")[0])]
@@ -711,13 +763,13 @@ if __name__ == "__main__":
                    steam_tray=args.steam_tray, helper_mib=args.helper_mib, four_images=args.four_images,
                    blit_timing=args.blit_timing, profiled=args.turnip_profiled, prefer_sysmem=args.turnip_prefer_sysmem, cache_stats=args.cache_stats,
                    link_stats=args.link_stats, l1_layout=args.l1_layout, tray_clock=args.tray_clock,
-                   fex_collect=args.fex_collect)
+                   fex_collect=args.fex_collect, cmdpool_trim=args.cmdpool_trim)
         elif args.action == "install":
             install(wsi=args.wsi, pace=args.pace, control=args.control, alloc_stats=args.alloc_stats,
                     scratch_stats=args.scratch_stats, gpu_queue=args.gpu_queue,
                     fex_lifetime=args.fex_lifetime, helper_mib=args.helper_mib, cache_stats=args.cache_stats,
                     link_stats=args.link_stats, l1_layout=args.l1_layout, pace_2816=args.pace_2816, pace_tail=args.pace_tail,
-                    fex_collect=args.fex_collect)
+                    fex_collect=args.fex_collect, cmdpool_trim=args.cmdpool_trim)
         else:
             actions[args.action]()
     except (OSError, subprocess.CalledProcessError, ValueError) as exc:

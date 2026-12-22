@@ -107,6 +107,25 @@ python3 -B scripts/window_1080.py launch --scratch-stats --alloc-stats --pace --
 
 现有成功 Present 导出时，普通样本至少相隔五秒，池锁繁忙则跳过。正常销毁后的 `final=1` 行将当前闲置量清零，异常退出可能缺这一行。采集使用现有同步诊断写入，样本所在帧的耗时可能受影响。
 
+### Vulkan 命令池的高水回收对照
+
+[命令池补丁](../patches/vkd3d-proton/window-cmdpool-trim.patch) 叠加在普通 scratch 诊断版上，沿用 alloc、scratch、WSI 日志及缓存键。优先使用已准备的 scratch 源树和固定哈希 DLL。若本机尚未准备，先按上节构建 scratch。下例使用已安装的 lifetime FEX 基线。使用 view 基线时在两轮均省略 `--fex-lifetime`。
+
+```sh
+bash scripts/build-window-alloc-stats.sh --cmdpool-trim
+bash tests/window-cmdpool/test.sh
+CC=clang SANITIZE=1 bash tests/window-cmdpool/test.sh
+python3 -B scripts/window_1080.py install --cmdpool-trim control --scratch-stats --alloc-stats --pace --wsi --fex-lifetime
+python3 -B scripts/window_1080.py launch --cmdpool-trim control --scratch-stats --alloc-stats --pace --wsi --fex-lifetime
+python3 -B scripts/window_1080.py launch --cmdpool-trim trim --scratch-stats --alloc-stats --pace --wsi --fex-lifetime
+```
+
+两轮使用同一份 `build/window-cmdpool-trim/d3d12core.dll`，SHA-256 为 `35be216bca167d5ac4058a0988c6764ac082154e001c19ead8c5a4ff2aaf36a7`。两轮之间正常退出并沿用原有托盘、硬解和 GPU 色彩选项。`control` 和 `trim` 分别为本轮临时快捷方式添加 `VKD3D_WINDOW_CMDPOOL_TRIM=0` 和 `=1`。保存的快捷方式和容器环境保持原样。开关需完整指定，并拒绝既有环境覆盖、其他 FEX 候选和会改变图形或诊断条件的实验。恢复 scratch 时执行 `install --scratch-stats --alloc-stats --pace --wsi`，保留原 FEX 基线选项。原来的 `restore` 仍可恢复初始库和画质。
+
+只有 Turnip 且设备提供 `vkTrimCommandPool` 才启用。原生池 Reset 成功、GPU 引用结束且 allocator 未标记失败时，每个池独立判断。在三次低用量 Reset 后，若入口仍有至少 64 个此前未再领取的旧句柄，归还旧句柄并保留最近的 16 个，随后对当前池调用一次 Vulkan trim。没有新增队列等待。若现有 vkd3d 日志级别为 `info`，启用时出现 `Window command pool trim enabled.`，实际回收时出现保留、归还、pending 和未再领取的句柄数。
+
+宿主模型的 96 句柄对照中，control 保留 96 个，trim 保留 16 个且归还 80 个。恢复原突发规模时，有效 trim 的模型需重建 80 个。句柄数量不能换算为实机内存字节。应结合相同阶段的驻留、SwapPss、帧尾及突发恢复延迟判断实际收益。
+
 ### 离线分配和压力对照
 
 `window_budget.py` 继续按文件偏移分析旧版逐笔预算日志。新 [window_alloc_report.py](../scripts/window_alloc_report.py) 使用分配诊断 CSV、同轮系统压力日志和 PICO 启动记录。它复用现有 CSV 校验器。保留分配 CSV 原始文件名，按一个 D3D12 设备流单独分析。首轮或运行中的本地快照都可读取，尾部未结束的行会标记并忽略。
