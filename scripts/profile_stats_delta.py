@@ -19,6 +19,7 @@ else:
 
 READER = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/probes/fex-profile-stats/read.py"))
 COUNTERS = READER["COUNTERS"]
+CAUSES_COUNTERS = READER["CAUSES_COUNTERS"]
 FILE_BYTES = READER["FILE_BYTES"]
 LIFETIME = ("started", "retired", "dropped", "peak_live", "epoch")
 CLOCK = "CLOCK_BOOTTIME"
@@ -145,6 +146,8 @@ def difference(first, last, tid=None):
         "totals": totals,
         "timer_ns": timer_ns(totals, hz),
     }
+    if "causes" in old and "causes" in new:
+        result["causes"] = increments(old["causes"], new["causes"], CAUSES_COUNTERS, "profile causes counters")
     if tid is not None:
         result["selected_thread"] = by_thread(old, new, tid, lifetime, hz)
     return result

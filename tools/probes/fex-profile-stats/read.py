@@ -18,6 +18,14 @@ STOCK_HEADER = struct.Struct("<BBH48sIII")
 SLOT = struct.Struct("<II13Q")
 EPOCH_OFFSET = 40
 MAGIC = b"STFXPRF1"
+CAUSES_OFFSET = 256
+CAUSES_HEADER = struct.Struct("<8sII16Q")
+CAUSES_MAGIC = b"STFXWHY1"
+CAUSES_COUNTERS = (
+    "lookup", "skipped_exec", "skipped_watch", "debug_enter", "debug_leave", "debug_change",
+    "private_alloc", "shared_alloc", "private_bytes", "full_flush", "ir_success",
+    "guest_instructions", "one_instruction", "code_bytes", "private_full", "other_flush",
+)
 COUNTERS = (
     "jit_ticks", "signal_ticks", "sigbus", "smc", "float_fallback",
     "cache_miss", "cache_read_lock_ticks", "cache_write_lock_ticks", "jit_attempt",
@@ -61,11 +69,19 @@ def decode(data, expected_pid=None):
 
     retired_counters = dict(zip(COUNTERS, retired_values, strict=True))
     totals = {name: retired_counters[name] + sum(thread[name] for thread in threads) for name in COUNTERS}
-    return {
+    result = {
         "version": version, "pid": pid, "counter_hz": hz, "epoch": epoch,
         "capacity": slots, "started": started, "retired": retired, "dropped": dropped, "live": live, "peak_live": peak,
         "retired_totals": retired_counters, "totals": totals, "threads": sorted(threads, key=lambda item: item["tid"]),
     }
+    causes = data[CAUSES_OFFSET:CAUSES_OFFSET + CAUSES_HEADER.size]
+    if any(causes):
+        cause_magic, cause_version, cause_bytes, *values = CAUSES_HEADER.unpack(causes)
+        if (cause_magic, cause_version, cause_bytes) != (CAUSES_MAGIC, 1, CAUSES_HEADER.size):
+            raise ValueError("Unrecognized profile causes extension")
+        # Each counter is cumulative, but the fields are sampled independently.
+        result["causes"] = dict(zip(CAUSES_COUNTERS, values, strict=True))
+    return result
 
 
 def read(path, expected_pid=None):

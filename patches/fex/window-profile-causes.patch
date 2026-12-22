@@ -1,0 +1,262 @@
+--- /dev/null
++++ b/FEXCore/include/FEXCore/Utils/WindowProfileCauses.h
+@@ -0,0 +1,99 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <new>
++
++namespace FEXCore::WindowProfileCauses {
++inline constexpr size_t Offset = 256;
++inline constexpr uint64_t Magic = 0x3159485758465453; // STFXWHY1
++inline constexpr uint32_t Version = 1;
++inline constexpr uint32_t Bytes = 144;
++
++enum class Field : size_t {
++  Lookup,
++  SkippedExec,
++  SkippedWatch,
++  DebugEnter,
++  DebugLeave,
++  DebugChange,
++  PrivateAlloc,
++  SharedAlloc,
++  PrivateBytes,
++  FullFlush,
++  IRSuccess,
++  GuestInstructions,
++  OneInstruction,
++  CodeBytes,
++  PrivateFull,
++  OtherFlush,
++  Count,
++};
++
++struct Layout {
++  std::atomic<uint64_t> Ready {};
++  uint32_t FormatVersion {Version};
++  uint32_t Size {Bytes};
++  std::array<std::atomic<uint64_t>, static_cast<size_t>(Field::Count)> Counts {};
++
++  void Add(Field What, uint64_t Value = 1) {
++    Counts[static_cast<size_t>(What)].fetch_add(Value, std::memory_order_relaxed);
++  }
++};
++
++static_assert(std::atomic<uint64_t>::is_always_lock_free && std::atomic<Layout*>::is_always_lock_free);
++static_assert(sizeof(Layout) == Bytes && offsetof(Layout, Counts) == 16 && Offset % alignof(Layout) == 0);
++
++inline constinit std::atomic<Layout*> Destination {};
++
++// Called once from the owned profile mapping, which remains mapped until
++// the process exits. Do not attach the counters to an ordinary SHMStats view.
++inline void Attach(void* View) {
++  auto* Stats = ::new (static_cast<std::byte*>(View) + Offset) Layout {};
++  Stats->Ready.store(Magic, std::memory_order_release);
++  Destination.store(Stats, std::memory_order_release);
++}
++
++inline void Add(Field What, uint64_t Value = 1) {
++  if (auto* Stats = Destination.load(std::memory_order_acquire)) {
++    Stats->Add(What, Value);
++  }
++}
++
++inline void DebugChanged(bool WasActive, bool Active) {
++  if (Active) {
++    Add(WasActive ? Field::DebugChange : Field::DebugEnter);
++  } else if (WasActive) {
++    Add(Field::DebugLeave);
++  }
++}
++
++inline void PrivateAllocation(uint64_t Capacity) {
++  if (auto* Stats = Destination.load(std::memory_order_acquire)) {
++    Stats->Add(Field::PrivateAlloc);
++    Stats->Add(Field::PrivateBytes, Capacity);
++  }
++}
++
++inline void FullBuffer(bool Private) {
++  if (auto* Stats = Destination.load(std::memory_order_acquire)) {
++    Stats->Add(Field::FullFlush);
++    if (Private) {
++      Stats->Add(Field::PrivateFull);
++    }
++  }
++}
++
++inline void IRGenerated(uint64_t Instructions) {
++  if (auto* Stats = Destination.load(std::memory_order_acquire)) {
++    Stats->Add(Field::IRSuccess);
++    Stats->Add(Field::GuestInstructions, Instructions);
++    if (Instructions == 1) {
++      Stats->Add(Field::OneInstruction);
++    }
++  }
++}
++} // namespace FEXCore::WindowProfileCauses
+--- a/Source/Common/WindowProfileStats.h
++++ b/Source/Common/WindowProfileStats.h
+@@ -2,6 +2,7 @@
+ #pragma once
+
+ #include "Common/SHMStats.h"
++#include <FEXCore/Utils/WindowProfileCauses.h>
+
+ #include <array>
+ #include <atomic>
+@@ -55,6 +56,8 @@
+ static_assert(std::atomic<uint64_t>::is_always_lock_free);
+ static_assert(sizeof(Header) == 192 && offsetof(Header, Epoch) == 40 && offsetof(Header, RetiredTotals) == 88);
+ static_assert(sizeof(ThreadStatsHeader) == 64 && sizeof(ThreadStats) == 112 && Capacity == 547);
++static_assert(FEXCore::WindowProfileCauses::Offset >= sizeof(Header) &&
++              FEXCore::WindowProfileCauses::Offset + FEXCore::WindowProfileCauses::Bytes <= SHMOffset);
+
+ inline bool Requested(std::string_view Basename, const char* Flag) {
+   return Flag && std::string_view {Flag} == "1" &&
+@@ -78,6 +81,7 @@
+
+     Metadata->PID = Pid;
+     Metadata->FrequencyHz = FrequencyHz;
++    FEXCore::WindowProfileCauses::Attach(View);
+     Metadata->Ready.store(Magic, std::memory_order_release);
+   }
+
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -225,6 +225,7 @@
+
+   void OnCodeBufferAllocated(const std::shared_ptr<CPU::CodeBuffer>&) override;
+   void ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer = true) override;
++  void ClearCodeCacheForFullBuffer(FEXCore::Core::InternalThreadState* Thread, bool Private);
+   void InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) override;
+   void InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override;
+   FEXCore::Utils::WritePriorityMutex::Mutex& GetCodeInvalidationMutex() override {
+@@ -486,6 +487,7 @@
+   }
+
+ private:
++  void ClearCodeCacheImpl(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer);
+   /**
+    * @brief Initializes the JIT compilers for the thread
+    *
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -51,6 +51,7 @@
+ #include <FEXCore/Utils/Threads.h>
+ #include <FEXCore/Utils/Profiler.h>
+ #include <FEXCore/Utils/SHMStats.h>
++#include <FEXCore/Utils/WindowProfileCauses.h>
+ #include <FEXCore/fextl/fmt.h>
+ #include <FEXCore/fextl/memory.h>
+ #include <FEXCore/fextl/set.h>
+@@ -283,6 +284,7 @@
+   const bool WasActive = Thread->DebugBreakpoints.Active();
+   Thread->DebugBreakpoints = Breakpoints;
+   Thread->CurrentFrame->DebugWatchHit = 0;
++  WindowProfileCauses::DebugChanged(WasActive, Breakpoints.Active());
+
+   // Blocks compiled with the previous breakpoints are stale. Compiled code is shared between threads, so a thread
+   // with breakpoints moves to a code buffer of its own: no other thread runs its instrumented blocks and it runs
+@@ -606,6 +608,16 @@
+ }
+
+ void ContextImpl::ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer) {
++  WindowProfileCauses::Add(WindowProfileCauses::Field::OtherFlush);
++  ClearCodeCacheImpl(Thread, NewCodeBuffer);
++}
++
++void ContextImpl::ClearCodeCacheForFullBuffer(FEXCore::Core::InternalThreadState* Thread, bool Private) {
++  WindowProfileCauses::FullBuffer(Private);
++  ClearCodeCacheImpl(Thread, true);
++}
++
++void ContextImpl::ClearCodeCacheImpl(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer) {
+   FEXCORE_PROFILE_INSTANT("ClearCodeCache");
+
+   if (NewCodeBuffer) {
+@@ -938,6 +950,8 @@
+     // OpDispatcher IR already released in this case.
+     return {{}, nullptr, 0, 0, false};
+   }
++
++  WindowProfileCauses::IRGenerated(TotalInstructions);
+
+   // Attempt to get the CPU backend to compile this code
+   // Re-check if another thread raced us in compiling this block.
+@@ -1021,7 +1035,11 @@
+     FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedDiskCacheLookupTime);
+     // Code carrying a thread's debug breakpoints is neither loaded from nor stored to the disk cache
+     if (!Thread->DebugBreakpoints.Active()) {
++      WindowProfileCauses::Add(WindowProfileCauses::Field::Lookup);
+       Hit = DiskCache.Lookup(Thread, Region, GuestRIP, DiskCacheGuestCodeKey);
++    } else {
++      WindowProfileCauses::Add(Thread->DebugBreakpoints.NumWatch ? WindowProfileCauses::Field::SkippedWatch
++                                                                : WindowProfileCauses::Field::SkippedExec);
+     }
+     if (Hit && !DiskCache.IsValidating()) {
+       auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit->HostCode);
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -6,6 +6,7 @@
+ #include <FEXCore/Utils/AllocatorHooks.h>
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/MathUtils.h>
++#include <FEXCore/Utils/WindowProfileCauses.h>
+
+ #ifndef _WIN32
+ #include <FEXCore/Utils/PrctlUtils.h>
+@@ -84,6 +85,9 @@
+   Latest = Buffer;
+
+   OnCodeBufferAllocated(Buffer);
++  if (Buffer->GetBufferBase()) {
++    WindowProfileCauses::Add(WindowProfileCauses::Field::SharedAlloc);
++  }
+
+   return Buffer;
+ }
+@@ -113,6 +117,9 @@
+ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocatePrivateCodeBuffer() {
+   auto Buffer = fextl::make_shared<CodeBuffer>(GetLatest()->TotalAllocationSize(), NameJITBuffers);
+   OnCodeBufferAllocated(Buffer);
++  if (Buffer->GetBufferBase()) {
++    WindowProfileCauses::PrivateAllocation(Buffer->TotalAllocationSize());
++  }
+   return Buffer;
+ }
+ } // namespace FEXCore::CPU
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -32,6 +32,7 @@
+ #include <FEXCore/Utils/Profiler.h>
+ #include <FEXCore/Utils/Telemetry.h>
+ #include <FEXCore/Utils/TypeDefines.h>
++#include <FEXCore/Utils/WindowProfileCauses.h>
+ #include <FEXCore/HLE/SyscallHandler.h>
+
+ #include <cstdio>
+@@ -896,7 +897,7 @@
+     if (AllocatedInfo.BufferAllocationOffset == nullptr) {
+       // If it didn't fit then clear the buffer and try again.
+       // This has the possibility of migrating the SharedCodeBuffer. See above in `Arm64JITCore::ClearCache()`
+-      CTX->ClearCodeCache(ThreadState);
++      CTX->ClearCodeCacheForFullBuffer(ThreadState, PrivateCodeBuffer);
+       continue;
+     }
+   }
+@@ -1221,8 +1222,9 @@
+ #endif
+
+   DebugData->HostCodeSize = CodeData.Size;
+   DebugData->Relocations = &Relocations;
++  WindowProfileCauses::Add(WindowProfileCauses::Field::CodeBytes, CodeData.Size);
+
+   this->IR = nullptr;
+
+   return std::move(CodeData);

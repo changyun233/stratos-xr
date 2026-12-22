@@ -92,7 +92,7 @@ def names():
 
 
 def run(mode):
-    if mode not in ("lifetime", "core-lto", "profile-stats", "control", "exit"):
+    if mode not in ("lifetime", "core-lto", "profile-stats", "profile-causes", "control", "exit"):
         raise ValueError("Unknown mode")
     enabled = mode == "exit"
     binary = (window.ROOT / "build/fex-collect-probe" / (NAME + ".exe")).read_bytes()
@@ -101,7 +101,7 @@ def run(mode):
     private_path = window.private(window.LOCAL_PREFIX + "pwd").decode().strip()
     collecting = mode in ("control", "exit")
     window.check_build("collect" if collecting else mode)
-    profile = mode == "profile-stats"
+    profile = mode in ("profile-stats", "profile-causes")
     if profile:
         fex.require_new_profile()
     name = PROFILE if profile else NAME
@@ -127,11 +127,16 @@ def run(mode):
                     from .fex_profile_device import snapshot
                 else:
                     from fex_profile_device import snapshot
-                _, counts = snapshot(["adb"], result["wine_pid"])
+                _, counts = snapshot(["adb"], result["wine_pid"], mode)
                 if (counts["retired"] < result["verified_workers"] or counts["dropped"]
                         or not counts["totals"]["jit_ticks"] or not counts["totals"]["jit_attempt"]):
                     raise ValueError("Profile lacks JIT or worker lifecycle counters")
                 result.update({key: counts[key] for key in ("counter_hz", "retired", "started", "live", "totals")})
+                if mode == "profile-causes":
+                    counters = counts["causes"]
+                    if not all(counters[key] for key in ("ir_success", "guest_instructions", "code_bytes", "lookup")):
+                        raise ValueError("Probe did not exercise extended compilation counters")
+                    result.update(causes=counters)
             if collecting:
                 pages = [n for n in files if STATS_NAME.fullmatch(n)
                          and int(STATS_NAME.fullmatch(n)[1]) == result["wine_pid"]]
@@ -149,5 +154,5 @@ def run(mode):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("lifetime", "core-lto", "profile-stats", "control", "exit"))
+    parser.add_argument("mode", choices=("lifetime", "core-lto", "profile-stats", "profile-causes", "control", "exit"))
     print(json.dumps(run(parser.parse_args().mode)))

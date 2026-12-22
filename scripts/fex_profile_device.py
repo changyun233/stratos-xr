@@ -29,9 +29,16 @@ test "$(stat -c %u "$f")" = "$(id -u)" || exit 1
 """
 # Protect slot membership with an epoch on the device. Individual counters
 # from the same live thread can still advance between reads.
-SNAPSHOT = fex.CHECK + f"""
+MODES = ("profile-stats", "profile-causes")
+
+
+def snapshot_command(mode):
+    if mode not in MODES:
+        raise ValueError("Expected a private counter build")
+    expected = fex.CAUSES_SHA256 if mode == "profile-causes" else fex.PROFILE_SHA256
+    return fex.CHECK + f"""
 test "$(readlink files/imagefs/home/xuser)" = ./xuser-4
-test ! -L {fex.TARGET} && test "$(sha256sum {fex.TARGET} | cut -c1-64)" = {fex.PROFILE_SHA256} || exit 1
+test ! -L {fex.TARGET} && test "$(sha256sum {fex.TARGET} | cut -c1-64)" = {expected} || exit 1
 """ + VERIFY + f"""
 stamp=$(stat -c '%d:%i' "$f")
 epoch() {{ dd if="$f" bs=8 skip={reader.EPOCH_OFFSET // 8} count=1 2>/dev/null; }}
@@ -42,24 +49,34 @@ test "$(stat -c '%d:%i' "$f")" = "$stamp"
 """
 
 
-def snapshot(adb, wine_pid):
+def decode(raw, wine_pid, mode):
+    parsed = reader.decode(raw, wine_pid)
+    if mode not in MODES or ("causes" in parsed) != (mode == "profile-causes"):
+        raise ValueError("Profile extension does not match selected DLL")
+    return parsed
+
+
+def snapshot(adb, wine_pid, mode="profile-stats"):
+    command = snapshot_command(mode)
     for _ in range(5):
-        data = pico_boot.shell(adb, shlex.join(["run-as", fex.APP, "sh", "-ec", SNAPSHOT]))
+        data = pico_boot.shell(adb, shlex.join(["run-as", fex.APP, "sh", "-ec", command]))
         raw = data[8:-8]
         offset = reader.EPOCH_OFFSET
         if len(raw) != reader.FILE_BYTES:
             raise ValueError("Truncated profile snapshot")
         if data[:8] == data[-8:] == raw[offset:offset+8] and not data[0] & 1:
-            return raw, reader.decode(raw, wine_pid)
+            return raw, decode(raw, wine_pid, mode)
         time.sleep(0.05)
     raise RuntimeError("Thread registration changed during sampling")
 
 
-def archive(wine_pid):
+def archive(wine_pid, mode="profile-stats"):
     # private() requires an idle prefix. Keep all old results in the backup folder.
-    fex.check_build("profile-stats")
+    if mode not in MODES:
+        raise ValueError("Expected a private counter build")
+    fex.check_build(mode)
     old = fex.private(VERIFY + 'head -c 65536 "$f"')
-    reader.decode(old, wine_pid)
+    decode(old, wine_pid, mode)
     digest = fex.sha(old)
     fex.private(VERIFY + f"""
 test -d {fex.SAVE} && test ! -L {fex.SAVE} || exit 1
@@ -71,7 +88,7 @@ test "$(sha256sum "$dst/counters.bin" | cut -c1-64)" = {digest}
     return digest
 
 
-def capture(adb, boot, wine_pid, output):
+def capture(adb, boot, wine_pid, output, mode="profile-stats"):
     boot_compare.read_run(boot, boot_compare.PICO)
     sidecar = output.with_suffix(".json")
     if output.suffix != ".bin" or any(path.exists() or path.is_symlink() for path in (output, sidecar)):
@@ -83,7 +100,7 @@ def capture(adb, boot, wine_pid, output):
     status = pico_boot.observe(initial, before)
     if any(status[k] != boot.get(k) for k in ("pid", "start_ticks", "build_id", "clock", "process_created")):
         raise ValueError("Mismatched game launch")
-    raw, decoded = snapshot(adb, wine_pid)
+    raw, decoded = snapshot(adb, wine_pid, mode)
     after = pico_boot.read_clock(adb)
     if after.earliest_ns <= before.latest_ns or initial != pico_boot.read_identity(adb, initial.pid):
         raise ValueError("Game process or clock changed")
@@ -102,12 +119,16 @@ def capture(adb, boot, wine_pid, output):
             if not sidecar.is_symlink() and sidecar.exists() and sidecar.samefile(info):
                 sidecar.unlink()
             raise
-    return {k: decoded[k] for k in ("pid", "counter_hz", "started", "retired", "live", "dropped", "totals")}
+    result = {k: decoded[k] for k in ("pid", "counter_hz", "started", "retired", "live", "dropped", "totals")}
+    if "causes" in decoded:
+        result["causes"] = decoded["causes"]
+    return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wine-pid", type=int, required=True)
+    parser.add_argument("--mode", choices=MODES, default=MODES[0])
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("archive")
     save = sub.add_parser("capture")
@@ -119,9 +140,9 @@ def main():
     os.umask(0o077)
     try:
         if args.action == "capture":
-            print(json.dumps(capture(["adb"], boot_compare.load_json(args.boot), args.wine_pid, args.output)))
+            print(json.dumps(capture(["adb"], boot_compare.load_json(args.boot), args.wine_pid, args.output, args.mode)))
         else:
-            print("Archived verified profile", archive(args.wine_pid))
+            print("Archived verified profile", archive(args.wine_pid, args.mode))
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         sys.exit(f"Profile operation failed: {exc}")
 

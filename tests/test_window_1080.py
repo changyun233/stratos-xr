@@ -114,6 +114,9 @@ class Window1080ConfigTest(unittest.TestCase):
             (("probe", "--boot-30hz"), "once with launch"),
             (("install", "--boot-30hz"), "once with launch"),
             (("launch", "--boot-30hz", "--boot-30hz"), "once with launch"),
+            (("probe", "--fex-profile-causes"), "with install or launch"),
+            (("launch", "--fex-profile-causes", "--fex-profile-causes"), "full option name once"),
+            (("install", "--fex-profile-stats", "--fex-profile-causes"), "not allowed"),
             (("probe", "--fex-profile-stats"), "with install or launch"),
             (("launch", "--fex-profile-stats", "--fex-profile-stats"), "full option name once"),
             (("launch", "--fex-profile-stats", "--core-lto"), "not allowed"),
@@ -1010,6 +1013,21 @@ class Window1080InstallTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 window.launch(steam_tray=True)
             self.assertEqual(prepare.call_count, 2)
+
+    def test_fex_profile_causes_pinned_variant(self):
+        (self.root / window.HOME / ".container").write_bytes(b'{"id":4,"envVars":""}')
+        window.install(profile_causes=True)
+        self.check_build.assert_called_once_with("profile-causes")
+        with patch("scripts.window_hwvideo.prepare", return_value=("temp", "probe")) as prepare, \
+                patch.object(window, "start_shortcut"), patch.object(window, "require_new_profile") as check:
+            window.launch(profile_causes=True)
+            check.assert_called_once_with()
+            self.check_build.assert_called_with("profile-causes")
+            self.assertEqual(prepare.call_args.args[0].count(b"STRATOS_FEX_PROFILE_STATS=1"), 1)
+            with self.assertRaisesRegex(ValueError, "Select one FEX build"):
+                window.launch(profile_stats=True, profile_causes=True)
+            self.assertEqual(prepare.call_count, 1)
+        self.assertEqual(self.entry.read_bytes(), NATIVE_DESKTOP)
 
     def test_fex_profile_stats_temporary_opt_in(self):
         (self.root / window.HOME / ".container").write_bytes(b'{"id":4,"envVars":""}')

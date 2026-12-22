@@ -315,6 +315,26 @@ class WindowFexTest(unittest.TestCase):
             fex.runtime("restore")
             self.assertEqual(self.target.read_bytes(), b"test")
 
+    def test_causes_install_and_restore_requires_pinned_variant(self):
+        _, lifetime = self.setup_lifetime()
+        target = self.root / "build" / fex.CAUSES_BUILD / fex.BINARY
+        target.parent.mkdir(parents=True)
+        candidate = lifetime + fex.PROFILE_ENV + b"\0tests"
+        target.write_bytes(candidate)
+        with patch.object(fex, "CAUSES_SHA256", fex.sha(candidate)):
+            fex.runtime("install-view")
+            with self.assertRaises(subprocess.CalledProcessError):
+                fex.runtime("install-profile-causes")
+            fex.runtime("install-lifetime")
+            fex.runtime("install-profile-causes")
+            fex.check_build("profile-causes")
+            target.write_bytes(candidate + b"wrong")
+            with self.assertRaises(ValueError):
+                fex.check_build("profile-causes")
+            target.unlink()
+            fex.runtime("install-lifetime")
+            fex.check_build("lifetime")
+
     def test_profile_stats_needs_marker_lifetime_and_fresh_output(self):
         _, lifetime = self.setup_lifetime()
         target = self.root / "build" / fex.PROFILE_BUILD / fex.BINARY

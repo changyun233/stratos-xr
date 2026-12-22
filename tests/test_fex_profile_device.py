@@ -39,6 +39,18 @@ def packet(payload, *, before=None, after=None):
 
 
 class SnapshotTest(unittest.TestCase):
+    def test_extended_profile_requires_matching_abi_and_dll(self):
+        raw = bytearray(page())
+        R.CAUSES_HEADER.pack_into(raw, R.CAUSES_OFFSET, R.CAUSES_MAGIC, 1, R.CAUSES_HEADER.size, *range(16))
+        self.assertIn(device.fex.CAUSES_SHA256, device.snapshot_command("profile-causes"))
+        self.assertNotIn(device.fex.PROFILE_SHA256, device.snapshot_command("profile-causes"))
+        self.assertEqual(device.decode(raw, WINE_PID, "profile-causes")["causes"]["other_flush"], 15)
+        for data, mode in ((page(), "profile-causes"), (raw, "profile-stats"), (page(), "lifetime")):
+            with self.assertRaises(ValueError):
+                device.decode(data, WINE_PID, mode)
+        with self.assertRaises(ValueError):
+            device.snapshot_command("lifetime")
+
     def test_three_reads_must_agree_and_be_even(self):
         current = page()
         replies = [packet(page(epoch=3)), packet(current, after=4), packet(current, before=4, after=4), packet(current)]
@@ -165,7 +177,7 @@ class CaptureTest(unittest.TestCase):
                 self.identity.side_effect = [ANDROID, ANDROID]
                 self.clock.side_effect = [BEFORE, AFTER]
 
-                def sample(adb, wine):
+                def sample(adb, wine, mode):
                     competitor.write_bytes(b"concurrent writer")
                     return self.payload, R.decode(self.payload, wine)
 

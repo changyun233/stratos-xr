@@ -11,6 +11,11 @@ from scripts import profile_stats_delta as profile
 
 
 R = profile.READER
+CAUSE_KEYS = (
+    "lookup", "skipped_exec", "skipped_watch", "debug_enter", "debug_leave", "debug_change",
+    "private_alloc", "shared_alloc", "private_bytes", "full_flush", "ir_success",
+    "guest_instructions", "one_instruction", "code_bytes", "private_full", "other_flush",
+)
 
 
 def page(slots, *, started=None, retired=0, dropped=0, peak=None, retired_values=0, wine=834, hz=19_200_000):
@@ -34,6 +39,12 @@ def page(slots, *, started=None, retired=0, dropped=0, peak=None, retired_values
 
 def bounds(first, last):
     return {"earliest_ns": first, "latest_ns": last}
+
+
+def with_causes(page_data, values, *, magic=b"STFXWHY1", version=1, size=144):
+    data = bytearray(page_data)
+    struct.pack_into("<8sII16Q", data, 256, magic, version, size, *values)
+    return bytes(data)
 
 
 class ProfileDeltaTest(unittest.TestCase):
@@ -90,7 +101,56 @@ class ProfileDeltaTest(unittest.TestCase):
         blob = page([(30, 5)])
         a = self.write("a", blob, 1000)
         b = self.write("b", blob, 2000)
-        self.assertEqual(self.compare(a, b)["totals"]["jit_ticks"], 0)
+        result = self.compare(a, b)
+        self.assertEqual(result["totals"]["jit_ticks"], 0)
+        self.assertNotIn("causes", result)
+        self.assertNotIn("causes", R["read"](a, 834))
+
+    def test_causes_decode_fixed_layout_with_independent_unsigned_values(self):
+        # Deliberately use unrelated counters, as a live snapshot can straddle updates.
+        values = [2, 20, 7, 0, 18, 14, 12, 1, (1 << 64) - 1, 8, 3, 5, 6, 37, 9, 10]
+        blob = with_causes(page([(30, 5)]), values)
+        sample = self.write("causes", blob, 1000)
+        decoded = R["read"](sample, 834)
+        self.assertEqual(decoded["causes"], dict(zip(CAUSE_KEYS, values, strict=True)))
+        self.assertEqual(decoded["version"], 1)
+        self.assertEqual(decoded["totals"]["jit_attempt"], 5)
+        self.assertNotIn("causes", decoded["threads"][0])
+
+    def test_malformed_extension_does_not_look_like_legacy_page(self):
+        for options in ({"magic": b"STFXWHY2"}, {"version": 2}, {"size": 152}, {"magic": b"", "version": 0, "size": 0}):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "profile causes extension"):
+                R["decode"](with_causes(page([]), range(16), **options))
+
+    def test_causes_delta_across_lifecycles_remains_process_wide(self):
+        start = [i * 5 for i in range(16)]
+        growth = [31 - i if i % 2 else 0 for i in range(16)]
+        end = [a + b for a, b in zip(start, growth, strict=True)]
+        a = self.write("a", with_causes(page([(30, 9)]), start), 1000)
+        b = self.write("b", with_causes(page([(30, 19), (31, 3)], retired=1, retired_values=10), end), 2000)
+        result = self.compare(a, b, 30)
+        self.assertEqual(result["causes"], dict(zip(CAUSE_KEYS, growth, strict=True)))
+        self.assertEqual(result["totals"]["jit_attempt"], 23)
+        self.assertEqual(result["selected_thread"]["status"], "unverified")
+        self.assertNotIn("causes", result["selected_thread"])
+        self.assertNotIn("private_bytes", result["timer_ns"])
+
+    def test_causes_zero_is_observed_but_one_missing_endpoint_is_not_zero(self):
+        base = page([(30, 5)])
+        extended = with_causes(base, [0] * 16)
+        first = self.write("a", extended, 1000)
+        next_legacy = self.write("b", base, 2000)
+        later_extension = self.write("c", extended, 3000)
+        self.assertEqual(self.compare(first, later_extension)["causes"], dict.fromkeys(CAUSE_KEYS, 0))
+        self.assertNotIn("causes", self.compare(first, next_legacy))
+        self.assertNotIn("causes", self.compare(next_legacy, later_extension))
+
+    def test_causes_counter_regression_is_rejected(self):
+        base = page([(30, 5)])
+        a = self.write("a", with_causes(base, [1] * 16), 1000)
+        b = self.write("b", with_causes(base, [2] * 15 + [0]), 2000)
+        with self.assertRaisesRegex(ValueError, "profile causes counters went backwards"):
+            self.compare(a, b)
 
     def test_bad_export_bytes_and_wine_id_are_rejected(self):
         for options in ({"sha256": "0" * 64}, {"wine_pid": 835}, {"clock": "wine-qpc"}):
@@ -112,14 +172,15 @@ class ProfileDeltaTest(unittest.TestCase):
                 self.compare(a, self.write("b", blob, start, **sidecar))
 
     def test_cli_writes_totals_without_dumping_live_threads(self):
-        a = self.write("a", page([(30, 5)]), 1000)
-        b = self.write("b", page([(30, 15)]), 2000)
+        a = self.write("a", with_causes(page([(30, 5)]), range(16)), 1000)
+        b = self.write("b", with_causes(page([(30, 15)]), range(1, 17)), 2000)
         with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()):
             self.assertEqual(profile.main([str(a), str(b)]), 0)
         converted = json.loads(out.getvalue())
         self.assertNotIn("threads", out.getvalue())
         self.assertNotIn("selected_thread", converted["deltas"][0])
         self.assertEqual(converted["deltas"][0]["totals"]["jit_attempt"], 10)
+        self.assertEqual(converted["deltas"][0]["causes"], dict.fromkeys(CAUSE_KEYS, 1))
 
 
 if __name__ == "__main__":
