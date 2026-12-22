@@ -1268,3 +1268,42 @@ awk 'NR>1 && $1>=38028.46 && $1<=38209.9 {if(!m){m=$2;a=$11;b=$12}
 ```
 
 应用进程 12158 的单次会话共 313 个累计快照，311 段连续差分计入 17102 次 FLIP，另有 4.003 秒的报告间隙包含 155 次。全部为零 COPY，两个 stride 都是 1920 像素。连续段仅 4 次 CPU 上传。fence 全为 None，检查平均 10.25 微秒。含目标 draw 的 Java GL 回调平均约 0.659 毫秒，不含 GPU 执行、EGL 交换和系统合成。计数可以包含其他同尺寸窗口，不能用作游戏成功呈现 FPS。07:58:23 移走观测标记，07:58:28 已切回普通节流和三图 WSI 计时版，保留原包和日志。
+
+### hw17 自由飞行地图唤醒链复核
+
+12 月 22 日 08:10 复算已有的两条独立轨迹。按已有脚本核对相邻状态的时间连续性，并只对进入可运行状态的睡眠归因。以下是整条轨迹中不少于 5 毫秒的睡眠，Running 另取所有正时长区间。不能把多条线程上重叠的时长相加当作可省时间。
+
+```sh
+sed -e 's/__TIDS__/6310,8411,8186/' -e 's/__WAKE_THREADS__/0/' -e '$s/;$//' tools/xr/window_thread_states.sql >build/full/hw34-map.sql
+for mode in idle active; do
+    trace_processor --query-string "WITH states AS ($(cat build/full/hw34-map.sql))
+      SELECT tid,state,CASE WHEN state='S' THEN waker_name END AS waker,
+             count(*) AS n,round(avg(dur)*1e-6,2) mean_ms,round(sum(dur)*1e-6,2) sum_ms
+      FROM states WHERE state='Running' OR (state='S' AND dur>=5000000)
+      GROUP BY 1,2,3 ORDER BY sum_ms DESC LIMIT 10" build/window/hw17-map-$mode.pftrace
+done
+```
+
+活动段主线程 6310 被 vkd3d 队列唤醒 80 次，平均睡眠 44.98 毫秒；队列线程 8186 被 WSI 唤醒 80 次，平均睡眠 44.59 毫秒。渲染线程 8411 被主线程唤醒 80 次，平均睡眠 52.18 毫秒。主线程 Running 共 1498.65 毫秒。静置段的主线程 Running 共 5230.32 毫秒。渲染线程与队列线程分别被主线程唤醒 59 次，平均睡眠 79.02 和 76.36 毫秒。主线程静置时在运行，单凭调度记录不能区分主动等待和其他工作。两段的线程等待关系不同。
+
+### 第三次主机启动尝试
+
+08:02:34 主机 Steam 尚在 SynchronizingCloud，报告 pendingcloudsessions。桌面已锁定，游戏进程未创建，没有产生有效主机计时，也未跳过云同步。08:03:29 本次启动的主机客户端已正常退出。08:04:38 头显原客户端报告 Upload complete, result OK。
+
+### hw34 恢复基线并独立复查图形内存地标
+
+08:04:05 采用普通节流、lifetime、WSI、托盘无配对时钟、硬件解码和 GPU 转色。窗口统计和后段限速都已撤回。游戏 PID 14907，创建 tick 3868138，Wine PID 1404，呈现 1920×1080、3 张图。08:06:34 认证 17/22，08:06:41 核验高通硬解输出。08:06:57 将当前的游戏重新置为 top-app。08:09:45 资源激活 12%，08:09:48 已有 7440 帧 Adreno 转换。08:11:59 包内容 25%，08:12:37 c2.qti.avc.decoder 输出至少 14092 帧。第三、四组挂载用时 8.8692、296.8827 秒，首见于年龄约 112、408 秒。08:13:57 画面为世界数据 68%。08:15:22 前台组已变为 foreground，系统 08:15:30.034 报告 critical pressure，以 oom_score_adj 102 结束应用。未见主菜单，退出前最后一条进程采样 VmSwap 6168 MiB。进程轮询在约 508 至 522 秒间缺段，系统压力监视在 39283.51 至 39290.39 秒间中断。
+
+```sh
+python3 -B scripts/window_1080.py install --fex-lifetime --pace --wsi
+python3 -B scripts/window_1080.py launch --steam-tray --fex-lifetime --pace --wsi --gpu-color --conversion-meta
+# 两阶段分开执行，分别使用 stage=mount 和 stage=world
+adb shell -T run-as com.winlator.cmod sh -s 14907 3868138 <tools/android/window-vma-groups.sh >"build/full/hw34-$stage-groups.tsv"
+awk '$3!="total"{k=$1" "$3" "$4;a[k]+=$11;b[k]+=$12;n[k]+=$6}
+ END{for(k in a)if(k~/_named/||a[k]+b[k]>90000)print k,n[k],a[k],b[k]}' "build/full/hw34-$stage-groups.tsv"
+python3 -B scripts/window_landmarks.py build/full/hw34-pressure.log --boot-record build/full/hw34.json --vfs4-min-boottime 39083.38
+```
+
+08:07:12–19 挂载到 08:14:03–10 世界数据之间，游戏 Scudo 两类显式标记区合计 PSS 372976 → 234804 KiB，SwapPss 142628 → 274068 KiB。未带这些已识别标签的匿名 rw-p 组 PSS 1992000 → 1958656 KiB，SwapPss 997140 → 1884032 KiB。线程栈和 TLS 标记区 PSS 都低于 1 MiB。Steam 网页辅助进程由七个变为六个。进程快照依次获得，不能按匿名段外形直接推定具体模块。
+
+用首条连续三次超过指定 GfxTotal 的样本，限定于第四组挂载后。下界为创建时钟加上第四组前一条进程观测的保守年龄下界。2400 MiB 地标年龄约 554.77 秒，当时 MemAvailable 730.3 MiB、SwapFree 10247.4 MiB，前 15 秒换入约 5367 页/秒，后 30 秒可用内存最低 338.7 MiB。2800 MiB 地标年龄约 583.57 秒，当时可用 338.7 MiB，前 15 秒换入约 5561 页/秒，后 30 秒缺测。此前 hw23、hw25 的同一 2400 MiB 地标 SwapFree 均超过 11200 MiB，随后 30 秒可用内存低点均在 490 MiB 以上。按相同观测点复查后，hw34 仍落在较高换页压力组。这不是系统的回收阈值。
