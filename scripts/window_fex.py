@@ -35,6 +35,10 @@ FEX_COLLECT_BUILD = "fex-collect-current"
 FEX_COLLECT_SHA256 = "e1cb7d6ad50394690e01339420d4be0b33308ed7a27b61931971055efd6e2d8f"
 FEX_COLLECT_ENV = b"FEX_RPMALLOC_EXIT_COLLECT"
 FEX_COLLECT_MARKER = FEX_COLLECT_ENV + b"\0"
+PROFILE_BUILD = "profile-stats-current"
+PROFILE_SHA256 = "b4553cf045e194830f7cd78a4c26e34de8c283286b347967c5d539bd32d35092"
+PROFILE_ENV = b"STRATOS_FEX_PROFILE_STATS"
+PROFILE_FILE = BASE + "/window-profile-stats-v1.bin"
 CORE_LTO_BUILD = "core-lto-current"
 CORE_LTO_SHA256 = "165b3c80b019314b4a224566a376a0d75ce5fd2fc6ba14d58a9b0bde3919ca2e"
 HELPER_SHA256 = "c99c3bb132b763db92eb79fdf3d04f3789cfe6de5e7f9b5a753e89d4a06e381b"
@@ -68,12 +72,14 @@ def lifetime_binary(mode):
         "link-stats": (LINK_STATS_BUILD, LINK_STATS_SHA256),
         "collect": (FEX_COLLECT_BUILD, FEX_COLLECT_SHA256),
         "core-lto": (CORE_LTO_BUILD, CORE_LTO_SHA256),
+        "profile-stats": (PROFILE_BUILD, PROFILE_SHA256),
     }[mode]
     data = (ROOT / "build" / name / BINARY).read_bytes()
     if (sha(data) != expected or not data.startswith(b"MZ")
             or data[64:81] != b"Wine builtin DLL\0" or b"SetSnapshotMapper" not in data
             or (mode in ("cache-stats", "link-stats") and CACHE_STATS_MARKER not in data)
             or (mode == "link-stats" and LINK_STATS_MARKER not in data)
+            or (mode == "profile-stats" and PROFILE_ENV + b"\0" not in data)
             or (mode == "collect" and FEX_COLLECT_MARKER not in data)):
         raise ValueError(f"Unexpected {mode} emulator for the lifetime comparison")
     return data
@@ -84,13 +90,13 @@ def switch_lifetime(guard, mode):
     # remains possible using the pinned digest if the candidate file disappears.
     view = lifetime_binary("view")
     new = lifetime_binary(mode) if mode != "view" else view
-    if mode in ("helper", "cache-stats", "link-stats", "l1-layout", "collect", "core-lto"):
+    if mode in ("helper", "cache-stats", "link-stats", "l1-layout", "collect", "core-lto", "profile-stats"):
         lifetime_binary("lifetime")
-    if mode == "core-lto":
-        accepted = "|".join((LIFETIME_SHA256, CORE_LTO_SHA256))
+    if mode in ("core-lto", "profile-stats"):
+        accepted = "|".join((LIFETIME_SHA256, sha(new)))
     else:
         accepted = "|".join((VIEW_SHA256, LIFETIME_SHA256, HELPER_SHA256, CACHE_STATS_SHA256, LINK_STATS_SHA256,
-                             L1_LAYOUT_SHA256, FEX_COLLECT_SHA256, CORE_LTO_SHA256))
+                             L1_LAYOUT_SHA256, FEX_COLLECT_SHA256, CORE_LTO_SHA256, PROFILE_SHA256))
     original = sha((ROOT / "build/fibers/current" / BINARY).read_bytes())
     expected = sha(new)
     private(f"""
@@ -146,7 +152,8 @@ mv -f "$tmp" "$t"
         return
     compare = {"install-lifetime": "lifetime", "restore-view": "view", "install-helper": "helper",
                "install-cache-stats": "cache-stats", "install-link-stats": "link-stats",
-               "install-l1-layout": "l1-layout", "install-collect": "collect", "install-core-lto": "core-lto"}
+               "install-l1-layout": "l1-layout", "install-collect": "collect", "install-core-lto": "core-lto",
+               "install-profile-stats": "profile-stats"}
     if action in compare:
         switch_lifetime(guard, compare[action])
         return
@@ -233,12 +240,17 @@ def helper_profile(instance, mib):
 
 
 def check_build(mode):
-    if mode in ("lifetime", "helper", "cache-stats", "link-stats", "l1-layout", "collect", "core-lto"):
+    if mode in ("lifetime", "helper", "cache-stats", "link-stats", "l1-layout", "collect", "core-lto", "profile-stats"):
         digest = sha(lifetime_binary(mode))
     else:
         digest = sha((ROOT / "build/fibers" / BUILDS[mode] / BINARY).read_bytes())
-    guard = f"test -f {TARGET} && test ! -L {TARGET} || exit 1\n" if mode in ("collect", "core-lto") else ""
+    guard = f"test -f {TARGET} && test ! -L {TARGET} || exit 1\n" if mode in ("collect", "core-lto", "profile-stats") else ""
     private(guard + f"""test "$(sha256sum {TARGET} | cut -d' ' -f1)" = {digest}""")
+
+
+def require_new_profile():
+    # The runtime uses FILE_CREATE. Never silently reuse data from an older process.
+    private(f"test ! -e {PROFILE_FILE} && test ! -L {PROFILE_FILE} || exit 1")
 
 
 def prepare(mode):
@@ -359,7 +371,7 @@ if __name__ == "__main__":
     )
     parser.add_argument("action", choices=["install", "install-view", "install-tuned", "install-lifetime",
                                           "install-helper", "install-cache-stats", "install-link-stats",
-                                          "install-l1-layout", "install-collect", "install-core-lto",
+                                          "install-l1-layout", "install-collect", "install-core-lto", "install-profile-stats",
                                           "restore-view", "restore", *BUILDS,
                                           "probe-on", "probe-off", "probe-view", "probe-limit"])
     args = parser.parse_args()

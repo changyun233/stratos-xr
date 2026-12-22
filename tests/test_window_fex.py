@@ -315,6 +315,33 @@ class WindowFexTest(unittest.TestCase):
             fex.runtime("restore")
             self.assertEqual(self.target.read_bytes(), b"test")
 
+    def test_profile_stats_needs_marker_lifetime_and_fresh_output(self):
+        _, lifetime = self.setup_lifetime()
+        target = self.root / "build" / fex.PROFILE_BUILD / fex.BINARY
+        target.parent.mkdir(parents=True)
+        candidate = lifetime + fex.PROFILE_ENV + b"\0"
+        target.write_bytes(candidate)
+        with patch.object(fex, "PROFILE_SHA256", fex.sha(candidate)):
+            fex.runtime("install-view")
+            with self.assertRaises(subprocess.CalledProcessError):
+                fex.runtime("install-profile-stats")
+            fex.runtime("install-lifetime")
+            fex.runtime("install-profile-stats")
+            fex.check_build("profile-stats")
+            fex.require_new_profile()
+            existing = self.root / fex.PROFILE_FILE
+            existing.parent.mkdir(parents=True, exist_ok=True)
+            existing.write_bytes(b"previous")
+            with self.assertRaises(subprocess.CalledProcessError):
+                fex.require_new_profile()
+            self.assertEqual(existing.read_bytes(), b"previous")
+            target.write_bytes(lifetime)
+            with patch.object(fex, "PROFILE_SHA256", fex.sha(lifetime)), self.assertRaises(ValueError):
+                fex.lifetime_binary("profile-stats")
+            target.unlink()
+            fex.runtime("install-lifetime")
+            fex.check_build("lifetime")
+
     def test_link_stats_requires_both_markers_and_preserves_rollback(self):
         _, lifetime, _, stats, _ = self.setup_cache_stats()
         binary = self.root / "build" / fex.LINK_STATS_BUILD / fex.BINARY

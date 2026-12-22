@@ -27,6 +27,15 @@ class ProbeTests(unittest.TestCase):
         self.assertIn(b"StratosFexCollectProbe.exe", off)
         self.assertNotIn(b"SteamAppId", off)
 
+    def test_profile_is_separate(self):
+        entry = probe.shortcut(False, profile=True)
+        self.assertIn(b"StratosFexProfileProbe.exe", entry)
+        self.assertIn(b"STRATOS_FEX_PROFILE_STATS=1", entry)
+        self.assertIn(b"FEX_RPMALLOC_EXIT_COLLECT=0", entry)
+        self.assertNotIn(b"STRATOS_FEX_PROFILE_STATS", probe.shortcut(False))
+        with self.assertRaises(ValueError):
+            probe.shortcut(True, profile=True)
+
     def test_numeric_page(self):
         def sample(*counts):
             return probe.STATS.pack(b"FXEXIT01", 1, *counts).ljust(4096, b"\0")

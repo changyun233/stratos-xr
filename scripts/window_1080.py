@@ -8,10 +8,10 @@ import sys
 import time
 
 if __package__:
-    from .window_fex import APP, BASE, DESKTOP, DRIVE, FEX_COLLECT_ENV, HOME, ROOT, WINDOW, check_build, helper_profile, private, sha, stage
+    from .window_fex import APP, BASE, DESKTOP, DRIVE, FEX_COLLECT_ENV, PROFILE_ENV, require_new_profile, HOME, ROOT, WINDOW, check_build, helper_profile, private, sha, stage
     from .window_fex import shortcut as probe_shortcut
 else:
-    from window_fex import APP, BASE, DESKTOP, DRIVE, FEX_COLLECT_ENV, HOME, ROOT, WINDOW, check_build, helper_profile, private, sha, stage
+    from window_fex import APP, BASE, DESKTOP, DRIVE, FEX_COLLECT_ENV, PROFILE_ENV, require_new_profile, HOME, ROOT, WINDOW, check_build, helper_profile, private, sha, stage
     from window_fex import shortcut as probe_shortcut
 
 SAVE = HOME + "/.window-1080"
@@ -91,6 +91,8 @@ def environment_keys(fields):
         if key in keys:
             raise ValueError("Duplicate environment setting")
         keys.add(key)
+    if keys.intersection({PROFILE_ENV, b"FEX_PROFILESTATS"}):
+        raise ValueError("Existing FEX profile override")
     if b"VKD3D_FRAME_RATE" in keys:
         raise ValueError("Existing VKD3D_FRAME_RATE override")
     if SWAPCHAIN_IMAGES in keys:
@@ -179,11 +181,14 @@ def require_gpu_queue(gpu_queue, wsi, pace, *, alloc_stats=False, blit_timing=Fa
 
 def shortcut(original, *, wsi=False, pace=False, alloc_stats=False, gpu_queue=False, memory_trace=False, four_images=False,
              blit_timing=False, profiled=False, prefer_sysmem=False, cache_stats=False, link_stats=False,
-             fex_collect=None, scratch_stats=False, cmdpool_trim=None, texture_shadow=False, boot_30hz=False):
+             fex_collect=None, scratch_stats=False, cmdpool_trim=None, texture_shadow=False, boot_30hz=False,
+             profile_stats=False):
     require_scratch_experiment(cmdpool_trim, texture_shadow, scratch_stats, fex_collect=fex_collect,
                                cache_stats=cache_stats, link_stats=link_stats, memory_trace=memory_trace)
     require_scratch_stats(scratch_stats, alloc_stats, wsi, pace, gpu_queue=gpu_queue, blit_timing=blit_timing,
                           four_images=four_images, profiled=profiled, prefer_sysmem=prefer_sysmem)
+    if profile_stats and (fex_collect is not None or cache_stats or link_stats):
+        raise ValueError("Select one FEX build")
     if fex_collect is not None and (fex_collect not in ("control", "exit") or cache_stats or link_stats):
         raise ValueError("Select one FEX build and a supported collection mode")
     require_prefer_sysmem(prefer_sysmem, profiled=profiled, gpu_queue=gpu_queue, alloc_stats=alloc_stats)
@@ -232,6 +237,8 @@ def shortcut(original, *, wsi=False, pace=False, alloc_stats=False, gpu_queue=Fa
         trace += b" STRATOS_FEX_CACHE_STATS=1"
     if link_stats:
         trace += b" STRATOS_FEX_LINK_STATS=1"
+    if profile_stats:
+        trace += b" " + PROFILE_ENV + b"=1"
     if fex_collect is not None:
         trace += b" " + FEX_COLLECT_ENV + (b"=1" if fex_collect == "exit" else b"=0")
     if four_images:
@@ -353,10 +360,10 @@ def alternate(name, *, diagnostic=False, pace=False, alloc_stats=False, scratch_
     return data, "|".join(sorted(accepted))
 
 
-def fex_mode(lifetime, helper_mib, cache_stats=False, link_stats=False, l1_layout=False, fex_collect=None, *, core_lto=False):
+def fex_mode(lifetime, helper_mib, cache_stats=False, link_stats=False, l1_layout=False, fex_collect=None, *, core_lto=False, profile_stats=False):
     if fex_collect not in (None, "control", "exit"):
         raise ValueError("Unsupported FEX collection mode")
-    variants = [(core_lto, "core-lto"), (lifetime, "lifetime"), (cache_stats, "cache-stats"), (link_stats, "link-stats"),
+    variants = [(profile_stats, "profile-stats"), (core_lto, "core-lto"), (lifetime, "lifetime"), (cache_stats, "cache-stats"), (link_stats, "link-stats"),
                 (l1_layout, "l1-layout"), (helper_mib is not None, "helper"), (fex_collect is not None, "collect")]
     selected = [mode for enabled, mode in variants if enabled]
     if len(selected) > 1 or (helper_mib is not None and (type(helper_mib) is not int or helper_mib not in (32, 64))):
@@ -365,7 +372,7 @@ def fex_mode(lifetime, helper_mib, cache_stats=False, link_stats=False, l1_layou
 
 
 def install(*, wsi=False, pace=False, control=False, alloc_stats=False, scratch_stats=False,
-            gpu_queue=False, fex_lifetime=False, core_lto=False, helper_mib=None,
+            gpu_queue=False, fex_lifetime=False, core_lto=False, profile_stats=False, helper_mib=None,
             cache_stats=False, link_stats=False, l1_layout=False, pace_2816=False, pace_tail=False, fex_collect=None,
             cmdpool_trim=None, texture_shadow=False):
     require_scratch_experiment(cmdpool_trim, texture_shadow, scratch_stats, fex_lifetime=fex_lifetime,
@@ -375,7 +382,7 @@ def install(*, wsi=False, pace=False, control=False, alloc_stats=False, scratch_
                           pace_2816=pace_2816, pace_tail=pace_tail)
     require_gpu_queue(gpu_queue, wsi, pace, alloc_stats=alloc_stats, control=control)
     require_alloc_stats(alloc_stats, wsi, pace, control, pace_2816=pace_2816, pace_tail=pace_tail)
-    check_build(fex_mode(fex_lifetime, helper_mib, cache_stats, link_stats, l1_layout, fex_collect, core_lto=core_lto))
+    check_build(fex_mode(fex_lifetime, helper_mib, cache_stats, link_stats, l1_layout, fex_collect, core_lto=core_lto, profile_stats=profile_stats))
     files = {name: alternate(name, diagnostic=wsi or control, pace=pace, alloc_stats=alloc_stats, scratch_stats=scratch_stats,
                              gpu_queue=gpu_queue, pace_2816=pace_2816, pace_tail=pace_tail, cmdpool_trim=cmdpool_trim,
                              texture_shadow=texture_shadow)
@@ -385,7 +392,7 @@ def install(*, wsi=False, pace=False, control=False, alloc_stats=False, scratch_
     if gpu_queue:
         # Validate the one-run GPU profile before staging the ordinary shortcut.
         shortcut(source, wsi=wsi, pace=pace, gpu_queue=True)
-    if alloc_stats or gpu_queue or fex_collect is not None:
+    if alloc_stats or gpu_queue or profile_stats or fex_collect is not None:
         check_container_overrides(gpu_queue=gpu_queue)
     original = private(f'test ! -L "{CFG}"; cat "{CFG}"')
     new = profile(original)
@@ -541,7 +548,7 @@ mv {path} "$dest/"
 
 def launch(*, wsi=False, pace=False, control=False, alloc_stats=False, scratch_stats=False,
            gpu_queue=False, sync_normal=False, conversion_trace=False,
-           conversion_meta=False, heap_sample=False, memory_trace=False, gpu_color=False, fex_lifetime=False, core_lto=False, steam_tray=False, boot_30hz=False,
+           conversion_meta=False, heap_sample=False, memory_trace=False, gpu_color=False, fex_lifetime=False, core_lto=False, profile_stats=False, steam_tray=False, boot_30hz=False,
            helper_mib=None, four_images=False, blit_timing=False, profiled=False, cache_stats=False, link_stats=False,
            l1_layout=False, tray_clock=False, prefer_sysmem=False, pace_2816=False, pace_tail=False, fex_collect=None,
            cmdpool_trim=None, texture_shadow=False):
@@ -566,14 +573,16 @@ def launch(*, wsi=False, pace=False, control=False, alloc_stats=False, scratch_s
         from .window_hwvideo import prepare
     else:
         from window_hwvideo import prepare
-    check_build(fex_mode(fex_lifetime, helper_mib, cache_stats, link_stats, l1_layout, fex_collect, core_lto=core_lto))
+    check_build(fex_mode(fex_lifetime, helper_mib, cache_stats, link_stats, l1_layout, fex_collect, core_lto=core_lto, profile_stats=profile_stats))
     base = private(f"cat {ENTRY}")
     original = private("cat " + DESKTOP + "StratosView.desktop")
     if base != shortcut(original):
         raise ValueError("Benchmark shortcut changed")
     if any((boot_30hz, alloc_stats, gpu_queue, four_images, blit_timing, profiled, prefer_sysmem, cache_stats, link_stats,
-            fex_collect is not None)):
+            profile_stats, fex_collect is not None)):
         check_container_overrides(profiled=profiled, prefer_sysmem=prefer_sysmem, gpu_queue=gpu_queue)
+    if profile_stats:
+        require_new_profile()
     raw = private(f'cat "{CFG}"')
     if profile(raw) != raw:
         raise ValueError("Restore native resolution before starting")
@@ -587,7 +596,7 @@ def launch(*, wsi=False, pace=False, control=False, alloc_stats=False, scratch_s
     # Measurement flags live only in this launch's private hardware profile.
     instance = shortcut(original, wsi=wsi, pace=pace, boot_30hz=boot_30hz, alloc_stats=alloc_stats, gpu_queue=gpu_queue, memory_trace=memory_trace,
                         four_images=four_images, blit_timing=blit_timing, profiled=profiled, prefer_sysmem=prefer_sysmem,
-                        cache_stats=cache_stats, link_stats=link_stats, fex_collect=fex_collect,
+                        cache_stats=cache_stats, link_stats=link_stats, fex_collect=fex_collect, profile_stats=profile_stats,
                         scratch_stats=scratch_stats, cmdpool_trim=cmdpool_trim, texture_shadow=texture_shadow)
     if helper_mib is not None:
         instance = helper_profile(instance, helper_mib)
@@ -681,6 +690,8 @@ if __name__ == "__main__":
     fex_options = parser.add_mutually_exclusive_group()
     fex_options.add_argument("--helper-mib", type=int, choices=(32, 64),
                              help="require the helper FEX build and set the WebHelper JIT size target")
+    fex_options.add_argument("--fex-profile-stats", dest="profile_stats", action="store_true",
+                             help="require the private FEX counter build and opt this game launch into profiling")
     fex_options.add_argument("--core-lto", action="store_true",
                              help="require the pinned ARM64EC FEXCore link-time optimization experiment")
     fex_options.add_argument("--fex-lifetime", action="store_true",
@@ -722,6 +733,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.boot_30hz and (sys.argv[1:].count("--boot-30hz") != 1 or args.action != "launch"):
         parser.error("--boot-30hz requires its full option name once with launch")
+    if args.profile_stats and (sys.argv[1:].count("--fex-profile-stats") != 1 or args.action not in ("install", "launch")):
+        parser.error("--fex-profile-stats requires its full option name once with install or launch")
     if args.core_lto and (sys.argv[1:].count("--core-lto") != 1 or args.action not in ("install", "launch")):
         parser.error("--core-lto requires its full option name once with install or launch")
     if args.cmdpool_trim is not None or args.texture_shadow:
@@ -803,13 +816,15 @@ if __name__ == "__main__":
                    steam_tray=args.steam_tray, boot_30hz=args.boot_30hz, helper_mib=args.helper_mib, four_images=args.four_images,
                    blit_timing=args.blit_timing, profiled=args.turnip_profiled, prefer_sysmem=args.turnip_prefer_sysmem, cache_stats=args.cache_stats,
                    link_stats=args.link_stats, l1_layout=args.l1_layout, tray_clock=args.tray_clock,
-                   fex_collect=args.fex_collect, core_lto=args.core_lto, cmdpool_trim=args.cmdpool_trim, texture_shadow=args.texture_shadow)
+                   fex_collect=args.fex_collect, core_lto=args.core_lto, profile_stats=args.profile_stats,
+                   cmdpool_trim=args.cmdpool_trim, texture_shadow=args.texture_shadow)
         elif args.action == "install":
             install(wsi=args.wsi, pace=args.pace, control=args.control, alloc_stats=args.alloc_stats,
                     scratch_stats=args.scratch_stats, gpu_queue=args.gpu_queue,
                     fex_lifetime=args.fex_lifetime, helper_mib=args.helper_mib, cache_stats=args.cache_stats,
                     link_stats=args.link_stats, l1_layout=args.l1_layout, pace_2816=args.pace_2816, pace_tail=args.pace_tail,
-                    fex_collect=args.fex_collect, core_lto=args.core_lto, cmdpool_trim=args.cmdpool_trim, texture_shadow=args.texture_shadow)
+                    fex_collect=args.fex_collect, core_lto=args.core_lto, profile_stats=args.profile_stats,
+                    cmdpool_trim=args.cmdpool_trim, texture_shadow=args.texture_shadow)
         else:
             actions[args.action]()
     except (OSError, subprocess.CalledProcessError, ValueError) as exc:

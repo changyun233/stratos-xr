@@ -9,12 +9,13 @@ import subprocess
 import time
 
 if __package__:
-    from . import window_1080 as window
+    from . import window_1080 as window, window_fex as fex
 else:
-    import window_1080 as window
+    import window_1080 as window, window_fex as fex
 
 
 NAME = "StratosFexCollectProbe"
+PROFILE = "StratosFexProfileProbe"
 EXE_SHA = "6d55cf363008336b788e7467083592edef9d41306c0e1392c8fce089a1d7de4a"
 REPORT = struct.Struct("<8I2Q48I")
 FILE_NAME = re.compile(r"worker-test-[0-9a-f]{16}\.bin")
@@ -59,10 +60,14 @@ def decode_counters(data, enabled):
                 attempted_bytes=attempted, decommitted_bytes=released, failed_bytes=failed)
 
 
-def shortcut(enabled):
+def shortcut(enabled, *, profile=False):
     env = {"WINEDEBUG": "-all", "FEX_TSOENABLED": "1", "FEX_MULTIBLOCK": "1", "FEX_MAXINST": "500",
            "FEX_DISKCACHE": "0", "FEX_RPMALLOC_EXIT_COLLECT": str(int(enabled))}
-    entry = window.probe_shortcut(4, True, host=NAME + ".exe", extra_env=env)
+    if profile:
+        if enabled:
+            raise ValueError("Keep profile and collection modes separate")
+        env[fex.PROFILE_ENV.decode()] = "1"
+    entry = window.probe_shortcut(4, True, host=(PROFILE if profile else NAME) + ".exe", extra_env=env)
     entry = entry.replace(b"screenSize=1280x720", b"screenSize=1920x1080")
     if not {b"screenSize=1920x1080", b"stratosWindow=1", b"mapMergeShim=1"}.issubset(entry.splitlines()):
         raise ValueError("Unexpected application profile")
@@ -87,7 +92,7 @@ def names():
 
 
 def run(mode):
-    if mode not in ("lifetime", "core-lto", "control", "exit"):
+    if mode not in ("lifetime", "core-lto", "profile-stats", "control", "exit"):
         raise ValueError("Unknown mode")
     enabled = mode == "exit"
     binary = (window.ROOT / "build/fex-collect-probe" / (NAME + ".exe")).read_bytes()
@@ -96,10 +101,14 @@ def run(mode):
     private_path = window.private(window.LOCAL_PREFIX + "pwd").decode().strip()
     collecting = mode in ("control", "exit")
     window.check_build("collect" if collecting else mode)
-    label = NAME + ("On" if enabled else "Off")
+    profile = mode == "profile-stats"
+    if profile:
+        fex.require_new_profile()
+    name = PROFILE if profile else NAME
+    label = name + ("On" if enabled else "Off")
     desktop = window.DESKTOP + label + ".desktop"
-    window.stage(window.BASE + "/" + NAME + ".exe", binary)
-    window.stage(desktop, shortcut(enabled))
+    window.stage(window.BASE + "/" + name + ".exe", binary)
+    window.stage(desktop, shortcut(enabled, profile=profile))
     before = names()
     window.start_shortcut(private_path + "/" + desktop, label)
     until = time.monotonic() + 60
@@ -113,6 +122,16 @@ def run(mode):
             name = new.pop()
             data = read_only(f'test ! -L {name}; test "$(stat -c %s {name})" = {REPORT.size}; cat {name}')
             result = dict(mode=mode, file=name, **verify(data, enabled))
+            if profile:
+                if __package__:
+                    from .fex_profile_device import snapshot
+                else:
+                    from fex_profile_device import snapshot
+                _, counts = snapshot(["adb"], result["wine_pid"])
+                if (counts["retired"] < result["verified_workers"] or counts["dropped"]
+                        or not counts["totals"]["jit_ticks"] or not counts["totals"]["jit_attempt"]):
+                    raise ValueError("Profile lacks JIT or worker lifecycle counters")
+                result.update({key: counts[key] for key in ("counter_hz", "retired", "started", "live", "totals")})
             if collecting:
                 pages = [n for n in files if STATS_NAME.fullmatch(n)
                          and int(STATS_NAME.fullmatch(n)[1]) == result["wine_pid"]]
@@ -130,5 +149,5 @@ def run(mode):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("lifetime", "core-lto", "control", "exit"))
+    parser.add_argument("mode", choices=("lifetime", "core-lto", "profile-stats", "control", "exit"))
     print(json.dumps(run(parser.parse_args().mode)))

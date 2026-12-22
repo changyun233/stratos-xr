@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Read one bounded snapshot of an owned Stratos FEX profile-stats mapping."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import stat
+import struct
+import sys
+import time
+
+FILE_BYTES = 65536
+SHM_OFFSET = 4096
+CAPACITY = 547
+HEADER = struct.Struct("<8s6I7Q12QQ")
+STOCK_HEADER = struct.Struct("<BBH48sIII")
+SLOT = struct.Struct("<II13Q")
+EPOCH_OFFSET = 40
+MAGIC = b"STFXPRF1"
+COUNTERS = (
+    "jit_ticks", "signal_ticks", "sigbus", "smc", "float_fallback",
+    "cache_miss", "cache_read_lock_ticks", "cache_write_lock_ticks", "jit_attempt",
+    "disk_hit", "disk_miss", "disk_lookup_ticks",
+)
+
+
+def decode(data, expected_pid=None):
+    if len(data) != FILE_BYTES:
+        raise ValueError("Unexpected profile length")
+    (magic, version, hbytes, filebytes, offset, pid, slots, hz, epoch, started, retired, dropped, live, peak,
+     *rest) = HEADER.unpack_from(data)
+    retired_values, reserved = rest[:-1], rest[-1]
+    if (magic, version, hbytes, filebytes, offset, slots, reserved) != (MAGIC, 1, HEADER.size, FILE_BYTES, SHM_OFFSET, CAPACITY, 0):
+        raise ValueError("Unrecognized private header")
+    if not pid or (expected_pid is not None and pid != expected_pid) or not 0 < hz <= 0xFFFFFFFF:
+        raise ValueError("Unexpected PID or counter frequency")
+    if epoch % 2 or retired > started or started - retired != live or not live <= peak <= min(CAPACITY, started):
+        raise ValueError("Inconsistent thread totals")
+    if epoch != 2 * (started + retired + dropped):
+        raise ValueError("Inconsistent thread epoch")
+    ver, app, slot_size, _, head, limit, pad = STOCK_HEADER.unpack_from(data, SHM_OFFSET)
+    if (ver, app, slot_size, limit, pad) != (2, 2, SLOT.size, FILE_BYTES - SHM_OFFSET, 0):
+        raise ValueError("Unrecognized FEX stats header")
+
+    threads = []
+    tids = set()
+    covered = set()
+    while head:
+        index, remainder = divmod(head - STOCK_HEADER.size, SLOT.size)
+        if remainder or not 0 <= index < CAPACITY or head in covered or len(covered) >= live:
+            raise ValueError("Out-of-range or cyclic slot list")
+        covered.add(head)
+        head, tid, *values = SLOT.unpack_from(data, SHM_OFFSET + head)
+        if not tid or tid in tids or values[-1]:
+            raise ValueError("Invalid live slot")
+        tids.add(tid)
+        threads.append({"tid": tid, **dict(zip(COUNTERS, values[:-1], strict=True))})
+    if len(threads) != live:
+        raise ValueError("Incomplete live slot list")
+
+    retired_counters = dict(zip(COUNTERS, retired_values, strict=True))
+    totals = {name: retired_counters[name] + sum(thread[name] for thread in threads) for name in COUNTERS}
+    return {
+        "version": version, "pid": pid, "counter_hz": hz, "epoch": epoch,
+        "capacity": slots, "started": started, "retired": retired, "dropped": dropped, "live": live, "peak_live": peak,
+        "retired_totals": retired_counters, "totals": totals, "threads": sorted(threads, key=lambda item: item["tid"]),
+    }
+
+
+def read(path, expected_pid=None):
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        sb = os.fstat(fd)
+        if not stat.S_ISREG(sb.st_mode) or sb.st_size != FILE_BYTES:
+            raise ValueError("Expected a private 64 KiB regular file")
+        for _ in range(8):
+            start = os.pread(fd, 8, EPOCH_OFFSET)
+            data = os.pread(fd, FILE_BYTES, 0)
+            end = os.pread(fd, 8, EPOCH_OFFSET)
+            if (len(start) == 8 and len(data) == FILE_BYTES and data[:8] == MAGIC
+                    and not start[0] & 1 and start == end == data[EPOCH_OFFSET:EPOCH_OFFSET + 8]):
+                return decode(data, expected_pid)
+            time.sleep(0.01)
+        raise ValueError("Profile is uninitialized or thread membership is changing")
+    finally:
+        os.close(fd)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("path", type=Path, help="Private output mapping")
+    parser.add_argument("--pid", type=int, help="Expected Wine Windows PID")
+    args = parser.parse_args()
+    if args.pid is not None and not 0 < args.pid <= 0xFFFFFFFF:
+        parser.error("--pid must be a positive 32-bit Windows PID")
+    try:
+        print(json.dumps(read(args.path, args.pid), indent=2))
+    except (OSError, ValueError) as error:
+        detail = str(error) if isinstance(error, ValueError) else error.strerror
+        print(f"Cannot read profile ({detail})", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

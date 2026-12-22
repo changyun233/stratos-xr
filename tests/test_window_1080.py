@@ -114,6 +114,10 @@ class Window1080ConfigTest(unittest.TestCase):
             (("probe", "--boot-30hz"), "once with launch"),
             (("install", "--boot-30hz"), "once with launch"),
             (("launch", "--boot-30hz", "--boot-30hz"), "once with launch"),
+            (("probe", "--fex-profile-stats"), "with install or launch"),
+            (("launch", "--fex-profile-stats", "--fex-profile-stats"), "full option name once"),
+            (("launch", "--fex-profile-stats", "--core-lto"), "not allowed"),
+            (("install", "--fex-profile-stats", "--fex-lifetime"), "not allowed"),
             (("probe", "--core-lto"), "with install or launch"),
             (("launch", "--core-lto", "--core-lto"), "full option name once"),
             (("launch", "--core-lto", "--fex-lifetime"), "not allowed"),
@@ -1006,6 +1010,30 @@ class Window1080InstallTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 window.launch(steam_tray=True)
             self.assertEqual(prepare.call_count, 2)
+
+    def test_fex_profile_stats_temporary_opt_in(self):
+        (self.root / window.HOME / ".container").write_bytes(b'{"id":4,"envVars":""}')
+        for key in (b"stratos_fex_profile_stats", b"FEX_PROFILESTATS"):
+            with self.assertRaisesRegex(ValueError, "FEX profile"):
+                window.environment_keys([key + b"=0"])
+        window.install(profile_stats=True)
+        self.check_build.assert_called_once_with("profile-stats")
+        self.assertEqual(self.entry.read_bytes(), NATIVE_DESKTOP)
+        with patch("scripts.window_hwvideo.prepare", return_value=("temp", "probe")) as prepare, \
+                patch.object(window, "start_shortcut"), patch.object(window, "require_new_profile") as check:
+            window.launch(profile_stats=True)
+            check.assert_called_once_with()
+            self.check_build.assert_called_with("profile-stats")
+            expected = NATIVE_DESKTOP.replace(b"VKD3D_WINDOW_PRESENT=1",
+                                              b"VKD3D_WINDOW_PRESENT=1 STRATOS_FEX_PROFILE_STATS=1")
+            prepare.assert_called_once_with(expected, conversion_trace=False, conversion_meta=False)
+            with self.assertRaisesRegex(ValueError, "Select one FEX build"):
+                window.launch(core_lto=True, profile_stats=True)
+            check.side_effect = ValueError("old counters")
+            with self.assertRaisesRegex(ValueError, "old counters"):
+                window.launch(profile_stats=True)
+            self.assertEqual(prepare.call_count, 1)
+        self.assertEqual(self.window_config.read_bytes(), NATIVE)
 
     def test_core_lto_checks_pinned_dll_without_changing_shortcut_or_settings(self):
         window.install(core_lto=True)

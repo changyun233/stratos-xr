@@ -1,0 +1,251 @@
+--- /dev/null
++++ b/Source/Common/WindowProfileStats.h
+@@ -0,0 +1,126 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include "Common/SHMStats.h"
++
++#include <array>
++#include <atomic>
++#include <cstdint>
++#include <new>
++#include <string_view>
++
++namespace FEX::Windows::WindowProfileStats {
++using FEXCore::SHMStats::ThreadStats;
++using FEXCore::SHMStats::ThreadStatsHeader;
++
++inline constexpr uint64_t Magic = 0x3146525058465453; // STFXPRF1
++inline constexpr uint32_t SectionBytes = 65536;
++inline constexpr uint32_t SHMOffset = 4096;
++inline constexpr uint32_t SHMBytes = SectionBytes - SHMOffset;
++// StatAllocBase reserves a slot in addition to the header.
++inline constexpr uint32_t Capacity = (SHMBytes - sizeof(ThreadStatsHeader)) / sizeof(ThreadStats) - 1;
++inline constexpr std::array StatsFields {
++  &ThreadStats::AccumulatedJITTime,
++  &ThreadStats::AccumulatedSignalTime,
++  &ThreadStats::AccumulatedSIGBUSCount,
++  &ThreadStats::AccumulatedSMCCount,
++  &ThreadStats::AccumulatedFloatFallbackCount,
++  &ThreadStats::AccumulatedCacheMissCount,
++  &ThreadStats::AccumulatedCacheReadLockTime,
++  &ThreadStats::AccumulatedCacheWriteLockTime,
++  &ThreadStats::AccumulatedJITCount,
++  &ThreadStats::AccumulatedDiskCacheHitCount,
++  &ThreadStats::AccumulatedDiskCacheMissCount,
++  &ThreadStats::AccumulatedDiskCacheLookupTime,
++};
++
++struct alignas(64) Header {
++  std::atomic<uint64_t> Ready {};
++  uint32_t Version {1};
++  uint32_t HeaderBytes {192};
++  uint32_t FileBytes {SectionBytes};
++  uint32_t StockHeaderOffset {SHMOffset};
++  uint32_t PID {};
++  uint32_t Slots {Capacity};
++  uint64_t FrequencyHz {};
++  std::atomic<uint64_t> Epoch {};
++  std::atomic<uint64_t> Started {};
++  std::atomic<uint64_t> Retired {};
++  std::atomic<uint64_t> Dropped {};
++  std::atomic<uint64_t> Live {};
++  std::atomic<uint64_t> PeakLive {};
++  std::array<std::atomic<uint64_t>, StatsFields.size()> RetiredTotals {};
++  uint64_t Reserved {};
++};
++static_assert(std::atomic<uint64_t>::is_always_lock_free);
++static_assert(sizeof(Header) == 192 && offsetof(Header, Epoch) == 40 && offsetof(Header, RetiredTotals) == 88);
++static_assert(sizeof(ThreadStatsHeader) == 64 && sizeof(ThreadStats) == 112 && Capacity == 547);
++
++inline bool Requested(std::string_view Basename, const char* Flag) {
++  return Flag && std::string_view {Flag} == "1" &&
++         (Basename == "FlightSimulator2024.exe" || Basename == "StratosFexProfileProbe.exe");
++}
++
++// Only register or retire a slot with the existing frontend thread lock held.
++// Counters on a live slot are still produced solely by FEXCore's existing code.
++class FixedSlots final : public FEX::SHMStats::StatAllocBase {
++public:
++  FixedSlots(void* View, uint32_t Pid, uint64_t FrequencyHz)
++    : Metadata {::new (View) Header} {
++    auto* Raw = static_cast<std::byte*>(View);
++    Base = ::new (Raw + SHMOffset) ThreadStatsHeader {};
++    CurrentSize = SHMBytes;
++    auto* SlotsArea = Raw + SHMOffset + sizeof(ThreadStatsHeader);
++    for (uint32_t Index = 0; Index < Capacity; ++Index) {
++      ::new (SlotsArea + Index * sizeof(ThreadStats)) ThreadStats {};
++    }
++    SaveHeader(FEXCore::SHMStats::AppType::WIN_ARM64EC);
++
++    Metadata->PID = Pid;
++    Metadata->FrequencyHz = FrequencyHz;
++    Metadata->Ready.store(Magic, std::memory_order_release);
++  }
++
++  ThreadStats* Allocate(uint32_t Tid) {
++    Metadata->Epoch.fetch_add(1, std::memory_order_seq_cst);
++    auto* Slot = Tid ? StatAllocBase::AllocateSlot(Tid) : nullptr;
++    if (Slot) {
++      const auto Live = Metadata->Live.load(std::memory_order_relaxed) + 1;
++      Metadata->Started.fetch_add(1, std::memory_order_relaxed);
++      Metadata->Live.store(Live, std::memory_order_relaxed);
++      if (Live > Metadata->PeakLive.load(std::memory_order_relaxed)) {
++        Metadata->PeakLive.store(Live, std::memory_order_relaxed);
++      }
++    } else {
++      Metadata->Dropped.fetch_add(1, std::memory_order_relaxed);
++    }
++    Metadata->Epoch.fetch_add(1, std::memory_order_release);
++    return Slot;
++  }
++
++  void Retire(ThreadStats* Slot) {
++    if (!Slot) {
++      return;
++    }
++    Metadata->Epoch.fetch_add(1, std::memory_order_seq_cst);
++    for (size_t Index = 0; Index < StatsFields.size(); ++Index) {
++      const auto Value = std::atomic_ref<uint64_t> {Slot->*StatsFields[Index]}.load(std::memory_order_relaxed);
++      Metadata->RetiredTotals[Index].fetch_add(Value, std::memory_order_relaxed);
++    }
++    StatAllocBase::DeallocateSlot(Slot);
++    // StatAllocBase scans slot links when unlinking; a retired slot must not
++    // look like the predecessor of a later live slot after a hole is reused.
++    Slot->Next.store(0, std::memory_order_relaxed);
++    Metadata->Retired.fetch_add(1, std::memory_order_relaxed);
++    Metadata->Live.fetch_sub(1, std::memory_order_relaxed);
++    Metadata->Epoch.fetch_add(1, std::memory_order_release);
++  }
++
++private:
++  uint32_t FrontendAllocateSlots(uint32_t) override {
++    return CurrentSize;
++  }
++
++  Header* const Metadata;
++};
++} // namespace FEX::Windows::WindowProfileStats
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -28,6 +28,7 @@
+ #include <FEXCore/Utils/MathUtils.h>
+ #include <FEXCore/Utils/TypeDefines.h>
+ #include <FEXCore/Utils/SignalScopeGuards.h>
++#include <FEXCore/Utils/SpinWaitLock.h>
+
+ #include "Windows/Common/Allocator.h"
+ #include "Windows/Common/EnvironmentVariablesHandling.h"
+@@ -47,11 +48,13 @@
+ #include "Common/CRT/CRT.h"
+ #include "Common/PortabilityInfo.h"
+ #include "Common/Handle.h"
++#include "Common/WindowProfileStats.h"
+ #include "DummyHandlers.h"
+ #include "BTInterface.h"
+ #include "Windows/Common/SHMStats.h"
+
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstdio>
+ #include <type_traits>
+ #include <mutex>
+@@ -147,6 +150,8 @@
+ fextl::unique_ptr<FEX::DummyHandlers::DummySignalDelegator> SignalDelegator;
+ fextl::unique_ptr<Exception::ECSyscallHandler> SyscallHandler;
+ fextl::unique_ptr<FEX::Windows::StatAlloc> StatAllocHandler;
++namespace Profile = FEX::Windows::WindowProfileStats;
++static std::optional<Profile::FixedSlots> PrivateProfileStats;
+ std::optional<FEX::Windows::InvalidationTracker> InvalidationTracker;
+ std::optional<FEX::Windows::CPUFeatures> CPUFeatures;
+ std::optional<FEX::Windows::OvercommitTracker> OvercommitTracker;
+@@ -766,6 +771,53 @@
+     Context->EFlags = (Context->EFlags & ECValidEFlagsMask) | (StateEFlags & ~ECValidEFlagsMask);
+   }
+   Exception::LoadStateFromECContext(Thread, *Context);
++}
++
++static void OpenPrivateProfileStats() {
++  const uint64_t Frequency = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency;
++  const auto PID = GetCurrentProcessId();
++  if (!Frequency || !PID) {
++    return;
++  }
++
++  UNICODE_STRING Path;
++  RtlInitUnicodeString(&Path, L"\\??\\C:\\stratos-xr\\window-profile-stats-v1.bin");
++  OBJECT_ATTRIBUTES Attributes;
++  InitializeObjectAttributes(&Attributes, &Path, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
++  IO_STATUS_BLOCK IO {};
++  HANDLE File {};
++  if (!NT_SUCCESS(NtCreateFile(&File, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE | DELETE, &Attributes, &IO, nullptr,
++                               FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_CREATE,
++                               FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT, nullptr, 0))) {
++    return;
++  }
++
++  LARGE_INTEGER Length {};
++  Length.QuadPart = Profile::SectionBytes;
++  HANDLE Section {};
++  auto Status = NtCreateSection(&Section, SECTION_MAP_READ | SECTION_MAP_WRITE, nullptr, &Length, PAGE_READWRITE, SEC_COMMIT, File);
++  void* View {};
++  SIZE_T Bytes = Profile::SectionBytes;
++  if (NT_SUCCESS(Status)) {
++    Status = NtMapViewOfSection(Section, NtCurrentProcess(), &View, 0, 0, nullptr, &Bytes, ViewUnmap, 0, PAGE_READWRITE);
++    NtClose(Section);
++    if (NT_SUCCESS(Status)) {
++      if (View && Bytes >= Profile::SectionBytes) {
++        // Keep the view for the process lifetime so it cannot disappear under a thread.
++        PrivateProfileStats.emplace(View, PID, Frequency);
++        NtClose(File);
++        return;
++      }
++      if (View) {
++        NtUnmapViewOfSection(NtCurrentProcess(), View);
++      }
++    }
++  }
++
++  // Only remove the file just created by this process, through its original handle.
++  FILE_DISPOSITION_INFORMATION Disposition {TRUE};
++  NtSetInformationFile(File, &IO, &Disposition, sizeof(Disposition), FileDispositionInformation);
++  NtClose(File);
+ }
+
+ NTSTATUS ProcessInit() {
+@@ -860,7 +912,9 @@
+   FEX_CONFIG_OPT(StartupSleep, STARTUPSLEEP);
+   FEX_CONFIG_OPT(StartupSleepProcName, STARTUPSLEEPPROCNAME);
+
+-  if (IsWine && ProfileStats()) {
++  if (IsWine && Profile::Requested(AppConfigName, std::getenv("STRATOS_FEX_PROFILE_STATS"))) {
++    OpenPrivateProfileStats();
++  } else if (IsWine && ProfileStats()) {
+     StatAllocHandler = fextl::make_unique<FEX::Windows::StatAlloc>(FEXCore::SHMStats::AppType::WIN_ARM64EC);
+   }
+
+@@ -1245,7 +1299,9 @@
+   {
+     auto ThreadTID = GetCurrentThreadId();
+     Threads.emplace(ThreadTID, Thread);
+-    if (StatAllocHandler) {
++    if (PrivateProfileStats) {
++      Thread->ThreadStats = PrivateProfileStats->Allocate(ThreadTID);
++    } else if (StatAllocHandler) {
+       Thread->ThreadStats = StatAllocHandler->AllocateSlot(ThreadTID);
+     }
+   }
+@@ -1292,7 +1348,11 @@
+     }
+
+     Threads.erase(it);
+-    if (StatAllocHandler) {
++    if (PrivateProfileStats) {
++      auto* Slot = CPUArea.ThreadState()->ThreadStats;
++      CPUArea.ThreadState()->ThreadStats = nullptr;
++      PrivateProfileStats->Retire(Slot);
++    } else if (StatAllocHandler) {
+       StatAllocHandler->DeallocateSlot(CPUArea.ThreadState()->ThreadStats);
+     }
+   }
