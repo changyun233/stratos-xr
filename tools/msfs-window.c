@@ -154,6 +154,10 @@ static BOOL CALLBACK inspect(HWND hwnd, LPARAM unused)
 #if !defined(STRATOS_VR_TOGGLE) && !defined(STRATOS_FOCUS)
     if (!lstrcmpA(cls, "AceApp")) {
         saw_ace = TRUE;
+        // Wine thread IDs identify the corresponding FEX statistics slot.
+        // They are separate from Android's thread IDs used by Perfetto.
+        wsprintfA(buf, "aceWineTid=%lu\n", tid);
+        line(buf);
         display_mode(hwnd);
         thread_focus(hwnd, tid);
     }

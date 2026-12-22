@@ -9,6 +9,7 @@ class FexSamplesTest(unittest.TestCase):
     def test_restrict_to_one_hardware_timebase(self, query):
         samples("trace", 4)
         self.assertNotIn("s.perf_session_id", query.call_args.args[0][-1])
+        self.assertIn("m.end > m.start AND f.rel_pc >= 0", query.call_args.args[0][-1])
         for sid in (0, 1):
             samples("trace", 4, sid)
             self.assertIn(f"t.tid = 4 AND s.perf_session_id = {sid}", query.call_args.args[0][-1])

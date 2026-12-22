@@ -1,3 +1,5 @@
+import io
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -26,6 +28,60 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(text.count("counter: HW_"), 2)
         self.assertIn("target_buffer: 1", capture.config(99, True))
 
+    def test_memory_requires_sched_before_io(self):
+        with self.assertRaisesRegex(ValueError, "--memory requires --sched"):
+            capture.config(99, False, memory=True)
+        argv = ["record_boot_profile.py", "missing.json", str(self.out), "--memory"]
+        with patch.object(capture.sys, "argv", argv), patch.object(capture.sys, "stderr", io.StringIO()) as err, \
+             patch.object(capture, "record") as record, self.assertRaises(SystemExit) as exc:
+            capture.main()
+        self.assertEqual(exc.exception.code, 2)
+        self.assertIn("--memory requires --sched", err.getvalue())
+        record.assert_not_called()
+        self.assertFalse(list(self.out.parent.iterdir()))
+
+    def test_memory_sources_isolated_from_pmu(self):
+        pmu = capture.config(99, False)
+        sched = capture.config(99, True)
+        for text in (pmu, sched):
+            self.assertNotIn("linux.sys_stats", text)
+            self.assertNotIn("vmscan/", text)
+        text = capture.config(99, True, memory=True)
+        self.assertTrue(text.startswith(pmu))
+        self.assertEqual(text.count("buffers {"), 2)
+        self.assertEqual(text.count("target_buffer: 0"), 2)
+        self.assertEqual(text.count("target_buffer: 1"), 2)
+        extra = text[len(pmu):]
+        self.assertEqual(extra.count('name: "linux.ftrace"'), 1)
+        self.assertEqual(extra.count('name: "linux.sys_stats"'), 1)
+        ftrace, counters = extra.split('name: "linux.sys_stats"')
+        for event in ("sched/sched_switch", "sched/sched_waking", "power/cpu_frequency",
+                      "vmscan/mm_vmscan_direct_reclaim_begin", "vmscan/mm_vmscan_direct_reclaim_end"):
+            self.assertEqual(ftrace.count(f'ftrace_events: "{event}"'), 1)
+        self.assertIn("compact_sched { enabled: true }", ftrace)
+        for field in ("psi_period_ms", "cpufreq_period_ms"):
+            self.assertIn(f"{field}: 250", counters)
+        self.assertNotIn("devfreq", text)
+
+    def test_memory_cli_records_requested_config(self):
+        argv = ["record_boot_profile.py", "boot.json", str(self.out), "--serial", "test", "--sched", "--memory"]
+        with patch.object(capture.sys, "argv", argv), patch.object(capture.os, "umask"), \
+             patch.object(capture.sys, "stdout", io.StringIO()), patch.object(capture.sys, "stderr", io.StringIO()), \
+             patch.object(capture.boot_compare, "load_json", return_value=self.run), \
+             patch.object(capture.pico_boot, "read_identity", return_value=self.id), \
+             patch.object(capture.pico_boot, "read_clock", side_effect=[self.now, self.after]), \
+             patch.object(capture.pico_boot, "shell", return_value=b"1") as shell, \
+             patch.object(capture.subprocess, "run") as run:
+            run.return_value.stdout = b"x" * 8192
+            capture.main()
+        self.assertEqual(shell.call_count, 2)
+        run.assert_called_once()
+        expected = capture.config(self.run["pid"], True, memory=True)
+        self.assertEqual(run.call_args.kwargs["input"], expected.encode())
+        self.assertEqual(self.out.with_suffix(".pbtxt").read_text(), expected)
+        sidecar = json.loads(self.out.with_suffix(".capture.json").read_text())
+        self.assertTrue(sidecar["sched"] and sidecar["memory"])
+
     def test_changes_rejected(self):
         with patch.object(capture.pico_boot, "read_identity", return_value=self.id), \
              patch.object(capture.pico_boot, "read_clock", return_value=self.now), \
@@ -44,6 +100,7 @@ class ProfileTests(unittest.TestCase):
             run.return_value.stdout = b"x" * 8192
             self.assertEqual(capture.record(["adb"], self.run, self.out, True)["bytes"], 8192)
             self.assertTrue(self.out.with_suffix(".capture.json").is_file())
+            self.assertNotIn("memory", json.loads(self.out.with_suffix(".capture.json").read_text()))
             with self.assertRaises(FileExistsError):
                 capture.record(["adb"], self.run, self.out, True)
             run.assert_called_once()

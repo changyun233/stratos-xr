@@ -14,9 +14,11 @@ else:
     import pico_boot
 
 
-def config(pid, sched):
+def config(pid, sched, memory=False):
     if type(pid) is not int or not 0 < pid < 2**31:
         raise ValueError("Invalid target PID")
+    if memory and not sched:
+        raise ValueError("--memory requires --sched")
     text = "duration_ms: 5000\nbuffers { size_kb: 2048 fill_policy: DISCARD }\n"
     # Independent leaders work on PICO where follower events produced an empty trace.
     for counter in ("HW_CPU_CYCLES", "HW_INSTRUCTIONS"):
@@ -38,7 +40,23 @@ data_sources { config {
     ftrace_events: "sched/sched_switch"
     ftrace_events: "sched/sched_waking"
     ftrace_events: "power/cpu_frequency"
-    compact_sched { enabled: true }
+"""
+        if memory:
+            text += """    ftrace_events: "vmscan/mm_vmscan_direct_reclaim_begin"
+    ftrace_events: "vmscan/mm_vmscan_direct_reclaim_end"
+"""
+        text += """    compact_sched { enabled: true }
+  }
+} }
+"""
+    if memory:
+        # Keep system-wide counters out of the PMU buffer.
+        text += """data_sources { config {
+  name: "linux.sys_stats"
+  target_buffer: 1
+  sys_stats_config {
+    psi_period_ms: 250
+    cpufreq_period_ms: 250
   }
 } }
 """
@@ -57,11 +75,11 @@ def verify(adb, run):
     return status["observed"]
 
 
-def record(adb, run, output, sched):
+def record(adb, run, output, sched, memory=False):
     boot_compare.read_run(run, boot_compare.PICO)
     if type(run.get("start_ticks")) is not int or output.suffix != ".pftrace":
         raise ValueError("Provide a complete process identity and new .pftrace output")
-    pbtxt = config(run.get("pid"), sched)
+    pbtxt = config(run.get("pid"), sched, memory)
     if any(output.with_suffix(ext).exists() for ext in (".pbtxt", ".pftrace", ".capture.json")):
         raise FileExistsError("Choose a fresh trace name")
     before = verify(adb, run)
@@ -76,6 +94,8 @@ def record(adb, run, output, sched):
         f.write(proc.stdout)
     meta = {key: run[key] for key in ("pid", "start_ticks", "build_id", "clock")}
     meta.update(before=before, after=after, bytes=len(proc.stdout), sched=sched)
+    if memory:
+        meta["memory"] = True
     with output.with_suffix(".capture.json").open("x") as f:
         json.dump(meta, f, indent=2)
         f.write("\n")
@@ -88,12 +108,17 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--serial", default=os.environ.get("ANDROID_SERIAL"))
     parser.add_argument("--sched", action="store_true", help="include device scheduling in a separate buffer")
+    parser.add_argument("--memory", action="store_true",
+                        help="include system PSI, per-CPU frequency polls and direct reclaim events (requires --sched)")
     args = parser.parse_args()
+    if args.memory and not args.sched:
+        parser.error("--memory requires --sched")
     if not args.serial:
         parser.error("Select a device using ANDROID_SERIAL or --serial")
     os.umask(0o077)
     try:
-        meta = record(["adb", "-s", args.serial], boot_compare.load_json(args.boot), args.output, args.sched)
+        meta = record(["adb", "-s", args.serial], boot_compare.load_json(args.boot), args.output,
+                      args.sched, memory=args.memory)
     except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
         sys.exit(f"boot profile: {exc}")
     print(json.dumps(meta))

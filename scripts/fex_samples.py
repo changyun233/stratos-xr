@@ -38,7 +38,7 @@ def samples(trace, tid, session=None):
         JOIN stack_profile_callsite c ON s.callsite_id = c.id
         JOIN stack_profile_frame f ON c.frame_id = f.id
         JOIN stack_profile_mapping m ON m.id = f.mapping
-        WHERE t.tid = {int(tid)}{where}
+        WHERE t.tid = {int(tid)}{where} AND m.end > m.start AND f.rel_pc >= 0
         GROUP BY 1, 2, 3
     """
     data = subprocess.check_output(["trace_processor", "query", "--format", "csv", trace, sql], text=True)
