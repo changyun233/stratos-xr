@@ -89,6 +89,24 @@ python3 -B scripts/check-window-alloc-stats.py --require-final /path/to/window-a
 
 采集结束后在空闲容器中执行 `install --pace --wsi` 切回原 paced WSI 版本，或执行不带选项的 `install` 切回常规 1080p 版本。`restore` 使用已校验的原 DLL 和画质备份，即使本地诊断构建目录已移除。
 
+### 已归还的 scratch 缓冲
+
+叠加在普通分配诊断上的 [scratch 观测补丁](../patches/vkd3d-proton/window-scratch-stats.patch) 使用独立的 ARM64EC DLL。重复构建核对标记和固定 SHA-256 `00cfa5c3397e5a09283f342bc60e8d2c9074db89146c09fca7e2e88acf078f9c`，产物位于 `build/window-scratch-stats/d3d12core.dll`。
+
+```sh
+bash scripts/build-window-alloc-stats.sh --scratch-stats
+bash tests/window-scratch/test.sh
+CC=clang SANITIZE=1 bash tests/window-scratch/test.sh
+python3 -B scripts/window_1080.py install --scratch-stats --alloc-stats --pace --wsi
+python3 -B scripts/window_1080.py launch --scratch-stats --alloc-stats --pace --wsi
+```
+
+两次命令均需使用上述完整开关。该模式使用普通计费和 WSI，与 `--extend-pace`、`--tail-pace`、`--gpu-queue`、`--control`、`--four-images`、`--blit-timing`、`--sync-normal` 和两种 Turnip 算法实验互斥。诊断沿用临时的 `VKD3D_WINDOW_ALLOC_STATS=1`。恢复普通分配诊断时重新执行 `install --alloc-stats --pace --wsi`，需要原始 DLL 和画质时使用 `restore`。
+
+私有目录的 `window-scratch-*.csv` 与同后缀的 `window-alloc-*.csv` 配对。前者保留独立时间戳，`alloc_sample` 指向父流样本。分别记录 storage、indirect、uniform 已归还可重用块的数量、底层分配字节、各自峰值、重用次数和成功新建次数。将同一行的三个 `*_idle_B` 相加可得该次快照的闲置分配字节。字节以 `VkDeviceMemory` 声明尺寸计量，不能换算为物理驻留。超过池上限或尺寸不符的块保持原销毁行为。
+
+现有成功 Present 导出时，普通样本至少相隔五秒，池锁繁忙则跳过。正常销毁后的 `final=1` 行将当前闲置量清零，异常退出可能缺这一行。采集使用现有同步诊断写入，样本所在帧的耗时可能受影响。
+
 ### 离线分配和压力对照
 
 `window_budget.py` 继续按文件偏移分析旧版逐笔预算日志。新 [window_alloc_report.py](../scripts/window_alloc_report.py) 使用分配诊断 CSV、同轮系统压力日志和 PICO 启动记录。它复用现有 CSV 校验器。保留分配 CSV 原始文件名，按一个 D3D12 设备流单独分析。首轮或运行中的本地快照都可读取，尾部未结束的行会标记并忽略。

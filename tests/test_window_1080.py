@@ -138,6 +138,31 @@ class Window1080ConfigTest(unittest.TestCase):
                                      b"VKD3D_WINDOW_PACE=1 VKD3D_WINDOW_GPU_QUEUE=1" + eol)
             self.assertEqual(window.shortcut(source, pace=True, wsi=True, gpu_queue=True), expected)
 
+    def test_scratch_stats_cli_requires_full_ordinary_allocation_options(self):
+        options = ("--alloc-stats", "--pace", "--wsi")
+        cases = [
+            (("restore", *options, "--scratch-stats"), "only applies"),
+            (("probe", *options, "--scratch-stats"), "only applies"),
+            (("install", "--pace", "--wsi", "--scratch-stats"), "requires --alloc-stats --pace --wsi"),
+            (("launch", "--alloc-stats", "--wsi", "--scratch-stats"), "requires --alloc-stats --pace --wsi"),
+            (("launch", "--alloc-stats", "--pace", "--scratch-stats"), "requires --alloc-stats --pace --wsi"),
+            (("launch", "--alloc-stats", "--pace", "--control", "--scratch-stats"), "conflicts with --control"),
+        ]
+        for option in ("--extend-pace", "--tail-pace", "--gpu-queue", "--four-images", "--blit-timing",
+                       "--turnip-profiled", "--turnip-prefer-sysmem", "--sync-normal"):
+            cases.append((("launch", *options, "--scratch-stats", option), "conflicts with " + option))
+        for args in (("--alloc-st", "--pace", "--wsi", "--scratch-stats"),
+                     ("--alloc-stats", "--pac", "--wsi", "--scratch-stats"),
+                     ("--alloc-stats", "--pace", "--ws", "--scratch-stats"),
+                     (*options, "--scratch-st")):
+            cases.append((("launch", *args), "unrecognized arguments"))
+        for args, message in cases:
+            with self.subTest(args=args):
+                result = subprocess.run([sys.executable, "-B", window.__file__, *args],
+                                        capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(message, result.stderr)
+
     def test_gpu_queue_cli_requires_opt_in_and_rejects_conflicts(self):
         for args, expected in (
                 (("install",), "--gpu-queue requires --pace --wsi"),
@@ -382,6 +407,45 @@ class Window1080InstallTest(unittest.TestCase):
             window.restore()
             self.assert_dlls(self.stocks)
             self.assertEqual(self.window_config.read_bytes(), ORIGINAL)
+
+    def test_scratch_stats_install_launch_switch_and_restore(self):
+        name = "d3d12core.dll"
+        flags = dict(wsi=True, pace=True, alloc_stats=True)
+        markers = (b"VKD3D_WINDOW_WSI", b"VKD3D_WINDOW_PACE", window.ALLOC_STATS_MARKER)
+        _, alloc = self.graphics_fixture("window-alloc-stats", markers)
+        path, scratch = self.graphics_fixture("window-scratch-stats", markers + (window.SCRATCH_STATS_MARKER,))
+        container = self.root / window.HOME / ".container"
+        container.write_bytes(b'{"id":4,"envVars":""}')
+        with patch.multiple(window, ALLOC_STATS_SHA256=fex.sha(alloc), SCRATCH_STATS_SHA256=fex.sha(scratch)), \
+                patch("scripts.window_hwvideo.prepare", return_value=("temp", "probe")) as prepare, \
+                patch.object(window, "start_shortcut") as start:
+            window.install(**flags)
+            self.assert_dlls(self.alternates | {name: alloc})
+            with self.assertRaises(subprocess.CalledProcessError):
+                window.launch(**flags, scratch_stats=True)
+            window.install(**flags, scratch_stats=True)
+            self.assert_dlls(self.alternates | {name: scratch})
+            window.launch(**flags, scratch_stats=True)
+            self.assertEqual(prepare.call_args.args[0], window.shortcut(DESKTOP, **flags))
+            self.assertEqual(self.entry.read_bytes(), NATIVE_DESKTOP)
+            self.assertEqual(self.view_desktop.read_bytes(), DESKTOP)
+            with self.assertRaises(subprocess.CalledProcessError):
+                window.launch(**flags)
+            path.write_bytes(alloc)
+            with self.assertRaisesRegex(ValueError, "Unrecognized diagnostic"):
+                window.install(**flags, scratch_stats=True)
+            with patch.object(window, "SCRATCH_STATS_SHA256", fex.sha(alloc)):
+                with self.assertRaisesRegex(ValueError, "Unrecognized diagnostic"):
+                    window.install(**flags, scratch_stats=True)
+            path.unlink()
+            window.install(**flags)
+            self.assert_dlls(self.alternates | {name: alloc})
+            self.targets[name].write_bytes(scratch)
+            window.restore()
+            self.assert_dlls(self.stocks)
+            self.assertEqual(self.window_config.read_bytes(), ORIGINAL)
+            self.assertEqual(container.read_bytes(), b'{"id":4,"envVars":""}')
+            start.assert_called_once()
 
     def test_gpu_queue_programmatic_conflicts_fail_before_accessing_container(self):
         with patch.object(window, "private") as private:
@@ -798,6 +862,23 @@ class Window1080InstallTest(unittest.TestCase):
                 window.launch(prefer_sysmem=True)
             self.assertEqual(prepare.call_count, 2)
             self.assertEqual(start.call_count, 2)
+
+    def test_heap_sample_requires_meta_gpu_and_only_changes_video_profile(self):
+        window.install()
+        container = self.root / window.HOME / ".container"
+        container.write_bytes(b'{"id":4,"envVars":"WINEESYNC=1"}\n')
+        with patch("scripts.window_hwvideo.prepare", return_value=("temp", "probe")) as prepare, \
+                patch.object(window, "start_shortcut"):
+            for kwargs in (dict(), dict(gpu_color=True), dict(conversion_meta=True)):
+                with self.assertRaises(ValueError):
+                    window.launch(heap_sample=True, **kwargs)
+            prepare.assert_not_called()
+            window.launch(heap_sample=True, gpu_color=True, conversion_meta=True)
+            prepare.assert_called_once_with(NATIVE_DESKTOP, conversion_trace=False, conversion_meta=True,
+                                            gpu_color=True, heap_sample=True)
+            window.launch()
+            prepare.assert_called_with(NATIVE_DESKTOP, conversion_trace=False, conversion_meta=False)
+        self.assertEqual(self.window_config.read_bytes(), NATIVE)
 
     def test_four_images_only_changes_the_private_launch_profile(self):
         window.install()

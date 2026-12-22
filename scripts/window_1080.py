@@ -30,6 +30,8 @@ PREVIOUS_MEDIA = "8f3aab19c57195bbd80d4010f638e5ce7f42b6b15c29345feab9fac3211462
 PACE_WSI_SHA256 = "2a1be4935f3318211e4ee648484f3c3f9cf01b021f6b5f88091178806f97f276"
 ALLOC_STATS_SHA256 = "04877b0c4d7ddfe3a86b43e6b51ffddadb67d1aaa490228c604a2256854c3c6b"
 ALLOC_STATS_MARKER = b"VKD3D_WINDOW_ALLOC_STATS"
+SCRATCH_STATS_SHA256 = "00cfa5c3397e5a09283f342bc60e8d2c9074db89146c09fca7e2e88acf078f9c"
+SCRATCH_STATS_MARKER = rb"C:\stratos-xr\window-scratch-"
 PACE_2816_SHA256 = "810315fe0c350ae5025d08b115945b6b0e3565465584debb278a5fcf299cf0ca"
 PACE_TAIL_SHA256 = "162094c456608f26041cf89d6907bc073fd454c167fc44d0ef154cc23be64f28"
 GPU_QUEUE_SHA256 = "d7b96db907082cca122ad4bdd1f95409581dd1875a8035658166db6b1a2b20b8"
@@ -108,6 +110,22 @@ def require_alloc_stats(alloc_stats, wsi, pace, control=False, *, pace_2816=Fals
         raise ValueError("--extend-pace requires --alloc-stats")
     if alloc_stats and (not wsi or not pace or control):
         raise ValueError("--alloc-stats requires --pace --wsi")
+
+
+def require_scratch_stats(scratch_stats, alloc_stats, wsi, pace, *, control=False, pace_2816=False,
+                          pace_tail=False, gpu_queue=False, blit_timing=False, four_images=False,
+                          profiled=False, prefer_sysmem=False, sync_normal=False):
+    if not scratch_stats:
+        return
+    for enabled, option in ((control, "--control"), (pace_2816, "--extend-pace"),
+                            (pace_tail, "--tail-pace"), (gpu_queue, "--gpu-queue"),
+                            (blit_timing, "--blit-timing"), (four_images, "--four-images"),
+                            (profiled, "--turnip-profiled"), (prefer_sysmem, "--turnip-prefer-sysmem"),
+                            (sync_normal, "--sync-normal")):
+        if enabled:
+            raise ValueError("--scratch-stats conflicts with " + option)
+    if not (alloc_stats and wsi and pace):
+        raise ValueError("--scratch-stats requires --alloc-stats --pace --wsi")
 
 
 def require_prefer_sysmem(prefer_sysmem, *, profiled, gpu_queue, alloc_stats):
@@ -219,7 +237,10 @@ def normal_sync(desktop, driver_config):
     return b"".join(result)
 
 
-def alternate(name, *, diagnostic=False, pace=False, alloc_stats=False, gpu_queue=False, pace_2816=False, pace_tail=False):
+def alternate(name, *, diagnostic=False, pace=False, alloc_stats=False, scratch_stats=False,
+              gpu_queue=False, pace_2816=False, pace_tail=False):
+    require_scratch_stats(scratch_stats, alloc_stats, diagnostic, pace, gpu_queue=gpu_queue,
+                          pace_2816=pace_2816, pace_tail=pace_tail)
     require_gpu_queue(gpu_queue, diagnostic, pace, alloc_stats=alloc_stats)
     require_alloc_stats(alloc_stats, diagnostic, pace, pace_2816=pace_2816, pace_tail=pace_tail)
     directory, original = LIBS[name]
@@ -237,15 +258,18 @@ def alternate(name, *, diagnostic=False, pace=False, alloc_stats=False, gpu_queu
         data = data[:64] + b"Stratos local PE\0" + data[81:]
         accepted.update((PREVIOUS_MEDIA, sha(data)))
     elif (name != "d3d12core.dll" or b"VKD3D_WINDOW_PRESENT" not in data or
-          any(marker in data for marker in (b"VKD3D_WINDOW_PACE", b"VKD3D_WINDOW_WSI", ALLOC_STATS_MARKER, GPU_QUEUE_MARKER))):
+          any(marker in data for marker in (b"VKD3D_WINDOW_PACE", b"VKD3D_WINDOW_WSI", ALLOC_STATS_MARKER,
+                                            SCRATCH_STATS_MARKER, GPU_QUEUE_MARKER))):
         raise ValueError("Missing alternate " + name)
     else:
         # Keep the stock and measured baseline DLLs recoverable even when
         # the diagnostic build directory has been removed.
-        accepted.update((WSI_SHA256, PACE_SHA256, PACE_WSI_SHA256, ALLOC_STATS_SHA256, GPU_QUEUE_SHA256,
-                         PACE_2816_SHA256, PACE_TAIL_SHA256))
+        accepted.update((WSI_SHA256, PACE_SHA256, PACE_WSI_SHA256, ALLOC_STATS_SHA256, SCRATCH_STATS_SHA256,
+                         GPU_QUEUE_SHA256, PACE_2816_SHA256, PACE_TAIL_SHA256))
         if pace or diagnostic:
-            if gpu_queue:
+            if scratch_stats:
+                folder, expected = "window-scratch-stats", SCRATCH_STATS_SHA256
+            elif gpu_queue:
                 folder, expected = "window-gpu-queue", GPU_QUEUE_SHA256
             elif pace_tail:
                 folder, expected = "window-pace-tail", PACE_TAIL_SHA256
@@ -260,13 +284,14 @@ def alternate(name, *, diagnostic=False, pace=False, alloc_stats=False, gpu_queu
                     (False, True): ("window-wsi-diagnostic", WSI_SHA256),
                 }[pace, diagnostic]
             data = (ROOT / "build" / folder / name).read_bytes()
-            marker_end = b"\0" if gpu_queue else b""
+            marker_end = b"\0" if gpu_queue or scratch_stats else b""
             queue_marker = GPU_QUEUE_MARKER + marker_end
             alloc_marker = ALLOC_STATS_MARKER + b"\0" if alloc_stats else ALLOC_STATS_MARKER
             if (sha(data) != expected or not data.startswith(b"MZ") or b"VKD3D_WINDOW_PRESENT" + marker_end not in data or
                     (b"VKD3D_WINDOW_PACE" + marker_end in data) != pace or
                     (b"VKD3D_WINDOW_WSI" + marker_end in data) != diagnostic or
-                    (alloc_marker in data) != alloc_stats or (queue_marker in data) != gpu_queue):
+                    (alloc_marker in data) != alloc_stats or (queue_marker in data) != gpu_queue or
+                    (SCRATCH_STATS_MARKER in data) != scratch_stats):
                 raise ValueError("Unrecognized diagnostic build for " + folder)
     return data, "|".join(sorted(accepted))
 
@@ -280,12 +305,15 @@ def fex_mode(lifetime, helper_mib, cache_stats=False, link_stats=False, l1_layou
     return selected[0] if selected else "view"
 
 
-def install(*, wsi=False, pace=False, control=False, alloc_stats=False, gpu_queue=False, fex_lifetime=False, helper_mib=None,
+def install(*, wsi=False, pace=False, control=False, alloc_stats=False, scratch_stats=False,
+            gpu_queue=False, fex_lifetime=False, helper_mib=None,
             cache_stats=False, link_stats=False, l1_layout=False, pace_2816=False, pace_tail=False):
+    require_scratch_stats(scratch_stats, alloc_stats, wsi, pace, control=control, gpu_queue=gpu_queue,
+                          pace_2816=pace_2816, pace_tail=pace_tail)
     require_gpu_queue(gpu_queue, wsi, pace, alloc_stats=alloc_stats, control=control)
     require_alloc_stats(alloc_stats, wsi, pace, control, pace_2816=pace_2816, pace_tail=pace_tail)
     check_build(fex_mode(fex_lifetime, helper_mib, cache_stats, link_stats, l1_layout))
-    files = {name: alternate(name, diagnostic=wsi or control, pace=pace, alloc_stats=alloc_stats,
+    files = {name: alternate(name, diagnostic=wsi or control, pace=pace, alloc_stats=alloc_stats, scratch_stats=scratch_stats,
                              gpu_queue=gpu_queue, pace_2816=pace_2816, pace_tail=pace_tail)
              for name in LIBS}
     source = private("cat " + DESKTOP + "StratosView.desktop")
@@ -445,10 +473,16 @@ mv {path} "$dest/"
 """)
 
 
-def launch(*, wsi=False, pace=False, control=False, alloc_stats=False, gpu_queue=False, sync_normal=False, conversion_trace=False,
-           conversion_meta=False, memory_trace=False, gpu_color=False, fex_lifetime=False, steam_tray=False,
+def launch(*, wsi=False, pace=False, control=False, alloc_stats=False, scratch_stats=False,
+           gpu_queue=False, sync_normal=False, conversion_trace=False,
+           conversion_meta=False, heap_sample=False, memory_trace=False, gpu_color=False, fex_lifetime=False, steam_tray=False,
            helper_mib=None, four_images=False, blit_timing=False, profiled=False, cache_stats=False, link_stats=False,
            l1_layout=False, tray_clock=False, prefer_sysmem=False, pace_2816=False, pace_tail=False):
+    if heap_sample and (not conversion_meta or not gpu_color or conversion_trace):
+        raise ValueError("Heap samples require --conversion-meta and --gpu-color")
+    require_scratch_stats(scratch_stats, alloc_stats, wsi, pace, control=control, gpu_queue=gpu_queue,
+                          pace_2816=pace_2816, pace_tail=pace_tail, blit_timing=blit_timing, four_images=four_images,
+                          profiled=profiled, prefer_sysmem=prefer_sysmem, sync_normal=sync_normal)
     require_prefer_sysmem(prefer_sysmem, profiled=profiled, gpu_queue=gpu_queue, alloc_stats=alloc_stats)
     if tray_clock and not (steam_tray and alloc_stats):
         raise ValueError("Clock samples require the allocation diagnostic and tray launcher")
@@ -471,7 +505,8 @@ def launch(*, wsi=False, pace=False, control=False, alloc_stats=False, gpu_queue
         raise ValueError("Restore native resolution before starting")
     for name in LIBS:
         expected = sha(alternate(name, diagnostic=wsi or control, pace=pace, alloc_stats=alloc_stats,
-                                 gpu_queue=gpu_queue, pace_2816=pace_2816, pace_tail=pace_tail)[0])
+                                 scratch_stats=scratch_stats, gpu_queue=gpu_queue,
+                                 pace_2816=pace_2816, pace_tail=pace_tail)[0])
         target = f"{SYSTEM32}/{name}"
         private(LOCAL_PREFIX + f'test ! -L {target}; test "$(sha256sum {target} | cut -d" " -f1)" = {expected}')
     # Measurement flags live only in this launch's private hardware profile.
@@ -491,8 +526,13 @@ grep -oE '"graphicsDriverConfig" *: *"[^"]*"' {HOME}/.container""").strip()
         if not match:
             raise ValueError("Missing or ambiguous container graphics configuration")
         instance = normal_sync(instance, match[1])
+    video_options = {}
+    if gpu_color:
+        video_options["gpu_color"] = True
+    if heap_sample:
+        video_options["heap_sample"] = True
     entry, name = prepare(instance, conversion_trace=conversion_trace, conversion_meta=conversion_meta,
-                          **({"gpu_color": True} if gpu_color else {}))
+                          **video_options)
     directory = private(f"""
 test -d {SAVE} && test ! -L {SAVE} || exit 1
 for mark in finish ready; do
@@ -534,7 +574,8 @@ cp -p "{CFG}" "$backup/UserCfg.opt"
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    scratch_requested = any(arg.startswith("--sc") and "--scratch-stats".startswith(arg) for arg in sys.argv[1:])
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=not scratch_requested)
     actions = {"install": install, "restore": restore, "launch": launch, "probe": probe}
     parser.add_argument("action", choices=actions)
     timing = parser.add_mutually_exclusive_group()
@@ -542,6 +583,8 @@ if __name__ == "__main__":
     parser.add_argument("--pace", action="store_true", help="pace a bounded startup burst of graphics allocations")
     parser.add_argument("--alloc-stats", action="store_true",
                         help="use the pinned allocation diagnostic with install or launch --pace --wsi")
+    parser.add_argument("--scratch-stats", action="store_true",
+                        help="measure idle scratch pools with install or launch --alloc-stats --pace --wsi")
     pacing = parser.add_mutually_exclusive_group()
     pacing.add_argument("--tail-pace", dest="pace_tail", action="store_true",
                         help="use the 2816 MiB diagnostic with 32 MiB/s after 1536 MiB")
@@ -574,6 +617,8 @@ if __name__ == "__main__":
                        help="report the first two converters downstream of the hardware decoder")
     video.add_argument("--conversion-meta", action="store_true",
                        help="report negotiated converter metadata across GStreamer bins")
+    parser.add_argument("--heap-sample", action="store_true",
+                        help="record sparse Bionic heap samples during hardware playback")
     parser.add_argument("--memory-trace", action="store_true",
                         help="log Vulkan heap sizes in the existing private vkd3d log for this run")
     parser.add_argument("--four-images", action="store_true",
@@ -585,6 +630,20 @@ if __name__ == "__main__":
     parser.add_argument("--turnip-prefer-sysmem", action="store_true",
                         help="prefer system-memory rendering in Turnip autotune for this launch")
     args = parser.parse_args()
+    if args.heap_sample and (args.action != "launch" or not args.conversion_meta or not args.gpu_color or
+                             "--heap-sample" not in sys.argv[1:]):
+        parser.error("--heap-sample requires launch --conversion-meta --gpu-color")
+    if args.scratch_stats:
+        if args.action not in ("install", "launch"):
+            parser.error("--scratch-stats only applies to install and launch")
+        try:
+            require_scratch_stats(True, args.alloc_stats, args.wsi, args.pace, control=args.control,
+                                  pace_2816=args.pace_2816, pace_tail=args.pace_tail, gpu_queue=args.gpu_queue,
+                                  blit_timing=args.blit_timing, four_images=args.four_images,
+                                  profiled=args.turnip_profiled, prefer_sysmem=args.turnip_prefer_sysmem,
+                                  sync_normal=args.sync_normal)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.turnip_prefer_sysmem:
         if args.action != "launch":
             parser.error("--turnip-prefer-sysmem only applies to launch")
@@ -625,15 +684,17 @@ if __name__ == "__main__":
         parser.error("DLL options only apply to install and launch")
     try:
         if args.action == "launch":
-            launch(wsi=args.wsi, pace=args.pace, control=args.control, alloc_stats=args.alloc_stats, gpu_queue=args.gpu_queue,
+            launch(wsi=args.wsi, pace=args.pace, control=args.control, alloc_stats=args.alloc_stats,
+                   scratch_stats=args.scratch_stats, gpu_queue=args.gpu_queue,
                    sync_normal=args.sync_normal, pace_2816=args.pace_2816, pace_tail=args.pace_tail,
-                   conversion_trace=args.conversion_trace, conversion_meta=args.conversion_meta,
+                   conversion_trace=args.conversion_trace, conversion_meta=args.conversion_meta, heap_sample=args.heap_sample,
                    memory_trace=args.memory_trace, gpu_color=args.gpu_color, fex_lifetime=args.fex_lifetime,
                    steam_tray=args.steam_tray, helper_mib=args.helper_mib, four_images=args.four_images,
                    blit_timing=args.blit_timing, profiled=args.turnip_profiled, prefer_sysmem=args.turnip_prefer_sysmem, cache_stats=args.cache_stats,
                    link_stats=args.link_stats, l1_layout=args.l1_layout, tray_clock=args.tray_clock)
         elif args.action == "install":
-            install(wsi=args.wsi, pace=args.pace, control=args.control, alloc_stats=args.alloc_stats, gpu_queue=args.gpu_queue,
+            install(wsi=args.wsi, pace=args.pace, control=args.control, alloc_stats=args.alloc_stats,
+                    scratch_stats=args.scratch_stats, gpu_queue=args.gpu_queue,
                     fex_lifetime=args.fex_lifetime, helper_mib=args.helper_mib, cache_stats=args.cache_stats,
                     link_stats=args.link_stats, l1_layout=args.l1_layout, pace_2816=args.pace_2816, pace_tail=args.pace_tail)
         else:

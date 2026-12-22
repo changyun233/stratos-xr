@@ -4,6 +4,15 @@ cd "$(dirname "$0")/.."
 export PATH="$PWD/build/fibers/toolchain/bin:$PATH"
 
 out=build/window-alloc-stats
+scratch=0
+if (( $# )); then
+    if [[ $# != 1 || $1 != --scratch-stats ]]; then
+        printf 'Usage: %s [--scratch-stats]\n' "$0" >&2
+        exit 2
+    fi
+    out=build/window-scratch-stats
+    scratch=1
+fi
 src=$out/src
 upstream=external/Proton/vkd3d-proton
 revision=b5cecb26d2854208bb63d221357095168710c516
@@ -28,6 +37,9 @@ key=$(cat "$src/libs/vkd3d/device.c" patches/vkd3d-proton/turnip-rov.patch | sha
 sed -i "s/@VCS_TAG@/${key:0:16}/g" "$src/vkd3d_build.h.in"
 sed -i "s/@VCS_TAG@/${revision:0:12}-stratos-${key:0:8}/g" "$src/vkd3d_version.h.in"
 patch -d "$src" --batch --forward --fuzz=0 -p1 < patches/vkd3d-proton/window-alloc-stats.patch
+if (( scratch )); then
+    patch -d "$src" --batch --forward --fuzz=0 -p1 < patches/vkd3d-proton/window-scratch-stats.patch
+fi
 sed -e 's/x86_64-w64-mingw32-/arm64ec-w64-mingw32-/g' -e "s/'x86_64'/'aarch64'/g" \
     -e 's/-gcc/-clang/g' -e 's/-g++/-clang++/g' "$src/build-win64.txt" > "$out/arm64ec.txt"
 
@@ -42,17 +54,19 @@ ninja -C "$out/obj" -j"${JOBS:-10}" libs/d3d12core/d3d12core.dll
 staged=$(mktemp "$out/d3d12core.dll.XXXXXXXX")
 trap 'rm -f -- "$staged"' EXIT
 cp "$out/obj/libs/d3d12core/d3d12core.dll" "$staged"
-python3 -B - "$staged" <<'PY'
+python3 -B - "$staged" "$scratch" <<'PY'
 from pathlib import Path
 import sys
 
-from scripts.window_1080 import ALLOC_STATS_MARKER, ALLOC_STATS_SHA256, sha
+from scripts.window_1080 import ALLOC_STATS_MARKER, ALLOC_STATS_SHA256, SCRATCH_STATS_MARKER, SCRATCH_STATS_SHA256, sha
 
 data = Path(sys.argv[1]).read_bytes()
+scratch = sys.argv[2] == "1"
 markers = (b"VKD3D_WINDOW_PRESENT", b"VKD3D_WINDOW_PACE", b"VKD3D_WINDOW_WSI", ALLOC_STATS_MARKER)
-if not data.startswith(b"MZ") or any(marker + b"\0" not in data for marker in markers):
+if (not data.startswith(b"MZ") or any(marker + b"\0" not in data for marker in markers)
+        or (SCRATCH_STATS_MARKER in data) != scratch):
     sys.exit("Expected the paced WSI allocation diagnostic DLL")
-if sha(data) != ALLOC_STATS_SHA256:
+if sha(data) != (SCRATCH_STATS_SHA256 if scratch else ALLOC_STATS_SHA256):
     sys.exit(f"The allocation diagnostic build does not match the pinned hash: {sha(data)}")
 PY
 mv -fT "$staged" "$out/d3d12core.dll"

@@ -54,3 +54,5 @@ bash tests/test-window-heap-sample.sh
 [插件补丁](../patches/gstreamer/stratos-heap-sample.patch)仅应用于独立目录 `build/gst-stratos-heap`。沿用硬件 AVC 和转换元数据。建立专用注册表时校验插件摘要，保持原始硬解输出格式。只在本次配置提供 `STRATOS_HEAP_SAMPLE=1`、Bionic 程序名匹配游戏且新增至少 600 个已交付帧后，利用原有统计时机取一次进程内的 `mallinfo`，进程内各实例至少间隔五秒。查询位于当前帧交付后、解码器下一次工作前，记录调用耗时；不会主动释放或调整堆。宿主测试使用合成的帧队列、时钟和堆数字，未解码视频。
 
 同一日志中的 `heap-sample 1` 后面依次为累计交付帧、单调时钟微秒、查询耗时微秒、arena、hblkhd、uordblks、fordblks、keepcost。后五列为 Bionic 报告的字节值。空闲块不保证处于可立即归还的物理页内。计数范围不含其他进程的堆；也不能完整覆盖 Wine 的虚拟分配、FEX 工作区、GPU 以及硬解组件的缓冲。程序名不匹配、视频播放结束或帧处理停顿时可能没有记录，缺失不作零值。应与同次运行的 [VMA 分组](WINDOW_VMA_GROUPS.md)对照。
+
+启动实机候选时，在原先已核验的普通窗口 launch 参数中同时指定 `--heap-sample --gpu-color --conversion-meta`。不需要对基线 DLL 更改安装参数。省略 `--heap-sample` 即可在下一启动使用原插件。独立构建 SHA-256 为 `6363f27a00ca776d82c9d9fdc1a6d939a477fabb3a22fc5c1898279137cdc5c0`。取样版仅作内存诊断，测帧率仍使用常规硬件配置。

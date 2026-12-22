@@ -1,0 +1,290 @@
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -1266,6 +1266,11 @@
+ void vkd3d_free_device_memory(struct d3d12_device *device,
+         const struct vkd3d_device_memory_allocation *allocation);
+ #ifdef _WIN32
++struct window_alloc_trace;
++void vkd3d_window_scratch_put(struct window_alloc_trace *trace, unsigned int kind, uint64_t bytes);
++void vkd3d_window_scratch_take(struct window_alloc_trace *trace, unsigned int kind, uint64_t bytes);
++void vkd3d_window_scratch_created(struct window_alloc_trace *trace, unsigned int kind);
++void vkd3d_window_scratch_drained(struct window_alloc_trace *trace, unsigned int kind);
+ void vkd3d_window_alloc_init(struct d3d12_device *device);
+ void vkd3d_window_alloc_present(struct d3d12_device *device);
+ void vkd3d_window_alloc_cleanup(struct d3d12_device *device);
+diff --git a/libs/vkd3d/memory.c b/libs/vkd3d/memory.c
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -23,12 +23,21 @@
+
+ #ifdef _WIN32
+ #include "window_alloc_stats.h"
++#include "window_scratch_stats.h"
++
++_Static_assert(VKD3D_SCRATCH_POOL_KIND_DEVICE_STORAGE == 0 && VKD3D_SCRATCH_POOL_KIND_INDIRECT_PREPROCESS == 1 &&
++        VKD3D_SCRATCH_POOL_KIND_UNIFORM_UPLOAD == 2 && VKD3D_SCRATCH_POOL_KIND_COUNT == WINDOW_SCRATCH_KINDS,
++        "Update the scratch CSV layout when adding pool kinds.");
+
+ struct window_alloc_trace
+ {
+     SRWLOCK counters_lock, output_lock;
+     struct window_alloc_counters counters;
+-    HANDLE file;
++    HANDLE file, scratch_file;
++    LONG stream_id;
++    uint64_t opened_ms, last_scratch_ms;
++    struct window_scratch_idle scratch[WINDOW_SCRATCH_KINDS];
++    uint64_t scratch_created[WINDOW_SCRATCH_KINDS];
+     uint64_t last_output_ms, samples;
+     bool pace_exhaustion_reported; /* Protected by memory_info.budget_lock. */
+ };
+@@ -47,6 +56,82 @@
+         InitializeSRWLock(&trace->output_lock);
+         device->window_alloc_trace = trace;
+     }
++}
++
++/* Get/return already hold the device mutex. Creation succeeds outside that lock. */
++void vkd3d_window_scratch_put(struct window_alloc_trace *trace, unsigned int kind, uint64_t bytes)
++{
++    window_scratch_put(&trace->scratch[kind], bytes);
++}
++
++void vkd3d_window_scratch_take(struct window_alloc_trace *trace, unsigned int kind, uint64_t bytes)
++{
++    window_scratch_take(&trace->scratch[kind], bytes);
++}
++
++void vkd3d_window_scratch_created(struct window_alloc_trace *trace, unsigned int kind)
++{
++    vkd3d_atomic_uint64_increment(&trace->scratch_created[kind], vkd3d_memory_order_relaxed);
++}
++
++/* With exclusive device lifetime ownership, each cached object has just been destroyed. */
++void vkd3d_window_scratch_drained(struct window_alloc_trace *trace, unsigned int kind)
++{
++    window_scratch_drained(&trace->scratch[kind]);
++}
++
++static void vkd3d_window_scratch_emit(struct d3d12_device *device, struct window_alloc_trace *trace,
++        uint64_t ticks_ms, bool final)
++{
++    struct window_scratch_sample pools[WINDOW_SCRATCH_KINDS];
++    char path[MAX_PATH], row[640];
++    unsigned int i;
++    uint64_t stamp_ns;
++    DWORD written;
++    size_t length;
++    int len;
++
++    if (trace->scratch_file == INVALID_HANDLE_VALUE ||
++            !window_scratch_due(!!trace->scratch_file, final, ticks_ms, trace->last_scratch_ms))
++        return;
++
++    /* The Windows pthread mutex wraps SRWLOCK. All pool modifications take it exclusively.
++     * Normal sampling skips contention. Final emission already owns the drained device exclusively. */
++    if (!final && !TryAcquireSRWLockShared(&device->mutex.lock))
++        return;
++    stamp_ns = vkd3d_get_current_time_ns();
++    for (i = 0; i < WINDOW_SCRATCH_KINDS; ++i)
++    {
++        pools[i].idle = trace->scratch[i];
++        pools[i].created = vkd3d_atomic_uint64_load_explicit(&trace->scratch_created[i], vkd3d_memory_order_relaxed);
++    }
++    if (!final)
++        ReleaseSRWLockShared(&device->mutex.lock);
++
++    if (!trace->scratch_file)
++    {
++        len = snprintf(path, sizeof(path), "C:\\stratos-xr\\window-scratch-%lu-%ld-%"PRIu64".csv",
++                GetCurrentProcessId(), trace->stream_id, trace->opened_ms);
++        if (len < 0 || (size_t)len >= sizeof(path))
++            goto fail;
++        trace->scratch_file = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
++        if (trace->scratch_file == INVALID_HANDLE_VALUE ||
++                !WriteFile(trace->scratch_file, window_scratch_header, sizeof(window_scratch_header) - 1, &written, NULL) ||
++                written != sizeof(window_scratch_header) - 1)
++            goto fail;
++    }
++
++    length = window_scratch_row(row, sizeof(row), pools, stamp_ns, trace->samples, final);
++    if (!length || !WriteFile(trace->scratch_file, row, (DWORD)length, &written, NULL) || written != length)
++        goto fail;
++    trace->last_scratch_ms = ticks_ms;
++    return;
++
++fail:
++    WARN("Window scratch statistics output failed.\n");
++    if (trace->scratch_file && trace->scratch_file != INVALID_HANDLE_VALUE)
++        CloseHandle(trace->scratch_file);
++    trace->scratch_file = INVALID_HANDLE_VALUE;
+ }
+
+ /* File access is restricted to an existing successful Present or teardown.
+@@ -77,8 +162,10 @@
+
+     if (!trace->file)
+     {
++        trace->stream_id = InterlockedIncrement(&next_trace);
++        trace->opened_ms = ticks_ms;
+         path_length = snprintf(path, sizeof(path), "C:\\stratos-xr\\window-alloc-%lu-%ld-%"PRIu64".csv",
+-                GetCurrentProcessId(), InterlockedIncrement(&next_trace), ticks_ms);
++                GetCurrentProcessId(), trace->stream_id, trace->opened_ms);
+         if (path_length < 0 || path_length >= (int)sizeof(path))
+             goto fail;
+         trace->file = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+@@ -94,6 +181,7 @@
+         goto fail;
+     trace->last_output_ms = ticks_ms;
+     ++trace->samples;
++    vkd3d_window_scratch_emit(device, trace, ticks_ms, final);
+     return;
+
+ fail:
+@@ -124,6 +212,8 @@
+     vkd3d_window_alloc_emit(device, trace, true);
+     if (trace->file && trace->file != INVALID_HANDLE_VALUE)
+         CloseHandle(trace->file);
++    if (trace->scratch_file && trace->scratch_file != INVALID_HANDLE_VALUE)
++        CloseHandle(trace->scratch_file);
+     device->window_alloc_trace = NULL;
+     vkd3d_free(trace);
+ }
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -4160,6 +4160,10 @@
+     }
+
+     scratch->offset = 0;
++#ifdef _WIN32
++    if (device->window_alloc_trace)
++        vkd3d_window_scratch_created(device->window_alloc_trace, kind);
++#endif
+     return S_OK;
+ }
+
+@@ -4195,6 +4199,10 @@
+         {
+             *scratch = *candidate;
+             scratch->offset = 0;
++#ifdef _WIN32
++            if (device->window_alloc_trace)
++                vkd3d_window_scratch_take(device->window_alloc_trace, kind, scratch->allocation.device_allocation.size);
++#endif
+             pool->scratch_buffers[i - 1] = pool->scratch_buffers[--pool->scratch_buffer_count];
+             pthread_mutex_unlock(&device->mutex);
+             return S_OK;
+@@ -4215,6 +4223,10 @@
+             pool->scratch_buffer_count < pool->scratch_buffer_size)
+     {
+         pool->scratch_buffers[pool->scratch_buffer_count++] = *scratch;
++#ifdef _WIN32
++        if (device->window_alloc_trace)
++            vkd3d_window_scratch_put(device->window_alloc_trace, kind, scratch->allocation.device_allocation.size);
++#endif
+         if (pool->scratch_buffer_count > pool->high_water_mark)
+         {
+             pool->high_water_mark = pool->scratch_buffer_count;
+@@ -4676,6 +4688,12 @@
+ #endif
+
+ #ifdef _WIN32
++    if (device->window_alloc_trace)
++    {
++        /* The scratch pools are destroyed and the present workers have now drained. */
++        for (i = 0; i < VKD3D_SCRATCH_POOL_KIND_COUNT; ++i)
++            vkd3d_window_scratch_drained(device->window_alloc_trace, i);
++    }
+     vkd3d_window_alloc_cleanup(device);
+ #endif
+     vkd3d_free((void *)device->vk_info.extension_names);
+diff --git a/libs/vkd3d/window_scratch_stats.h b/libs/vkd3d/window_scratch_stats.h
+new file mode 100644
+--- /dev/null
++++ b/libs/vkd3d/window_scratch_stats.h
+@@ -0,0 +1,83 @@
++#ifndef VKD3D_WINDOW_SCRATCH_STATS_H
++#define VKD3D_WINDOW_SCRATCH_STATS_H
++
++#include <inttypes.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++
++#define WINDOW_SCRATCH_KINDS 3
++#define WINDOW_SCRATCH_INTERVAL_MS 5000
++
++/* Guarded by the existing device pool mutex, or exclusively owned on destruction. */
++struct window_scratch_idle
++{
++    uint64_t count, bytes, peak_count, peak_bytes, reused;
++};
++
++struct window_scratch_sample
++{
++    struct window_scratch_idle idle;
++    uint64_t created;
++};
++
++static inline void window_scratch_put(struct window_scratch_idle *pool, uint64_t bytes)
++{
++    ++pool->count;
++    pool->bytes += bytes;
++    if (pool->count > pool->peak_count)
++        pool->peak_count = pool->count;
++    if (pool->bytes > pool->peak_bytes)
++        pool->peak_bytes = pool->bytes;
++}
++
++static inline void window_scratch_take(struct window_scratch_idle *pool, uint64_t bytes)
++{
++    --pool->count;
++    pool->bytes -= bytes;
++    ++pool->reused;
++}
++
++static inline void window_scratch_drained(struct window_scratch_idle *pool)
++{
++    pool->count = 0;
++    pool->bytes = 0;
++}
++
++static inline bool window_scratch_due(bool opened, bool final, uint64_t now_ms, uint64_t previous_ms)
++{
++    return final || !opened || now_ms - previous_ms >= WINDOW_SCRATCH_INTERVAL_MS;
++}
++
++#define WINDOW_SCRATCH_COLUMNS(prefix) "," prefix "_idle," prefix "_idle_B," prefix "_peak_idle," \
++        prefix "_peak_idle_B," prefix "_reuse," prefix "_created"
++static const char window_scratch_header[] = "timestamp_ns,alloc_sample,final"
++        WINDOW_SCRATCH_COLUMNS("storage") WINDOW_SCRATCH_COLUMNS("indirect") WINDOW_SCRATCH_COLUMNS("uniform") "\n";
++#undef WINDOW_SCRATCH_COLUMNS
++
++static inline size_t window_scratch_row(char *out, size_t capacity,
++        const struct window_scratch_sample pools[WINDOW_SCRATCH_KINDS],
++        uint64_t stamp_ns, uint64_t sample, bool final)
++{
++    size_t used;
++    unsigned int i;
++    int len = snprintf(out, capacity, "%"PRIu64",%"PRIu64",%u", stamp_ns, sample, (unsigned int)final);
++    if (len < 0 || (size_t)len >= capacity)
++        return 0;
++    used = (size_t)len;
++    for (i = 0; i < WINDOW_SCRATCH_KINDS; ++i)
++    {
++        const struct window_scratch_idle *p = &pools[i].idle;
++        len = snprintf(out + used, capacity - used, ",%"PRIu64",%"PRIu64",%"PRIu64",%"PRIu64",%"PRIu64",%"PRIu64,
++                p->count, p->bytes, p->peak_count, p->peak_bytes, p->reused, pools[i].created);
++        if (len < 0 || (size_t)len >= capacity - used)
++            return 0;
++        used += (size_t)len;
++    }
++    if (capacity - used < 2)
++        return 0;
++    out[used++] = '\n';
++    out[used] = '\0';
++    return used;
++}
++#endif
