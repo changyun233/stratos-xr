@@ -18,6 +18,8 @@ fi
     -DSTRATOS_FOCUS tools/msfs-window.c -o build/StratosFocus.exe -lshlwapi -luser32 -lkernel32
 "${compiler[@]}" -std=c11 -O2 -Wall -Wextra -nostdlib -mwindows -Wl,-e,mainCRTStartup \
     -DSTRATOS_VR_TOGGLE tools/msfs-window.c -o build/StratosToggleVR.exe -lshlwapi -luser32 -lkernel32
+"${compiler[@]}" -std=c11 -O2 -Wall -Wextra -nostdlib -mwindows -Wl,-e,mainCRTStartup \
+    -DSTRATOS_VR_TOGGLE -DSTRATOS_VR_CENTER tools/msfs-window.c -o build/StratosCenterVR.exe -lshlwapi -luser32 -lkernel32
 shaders=external/Proton/vkd3d-proton/tests/shaders/sm_advanced/headers
 if [[ -f "$shaders/cs_quad_vote.h" ]]; then
     "${compiler[@]}" -std=c11 -O2 -Wall -Wextra -nostdlib -mwindows -Wl,-e,mainCRTStartup \

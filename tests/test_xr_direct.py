@@ -1,0 +1,106 @@
+import unittest
+from unittest.mock import Mock, patch
+
+from scripts import xr_direct as xr
+
+REPORT = "XR submit frames=2070 views=4 fps=73.46\nending test"
+LOG = "StratosXR frames=2100 views=4 released=2098\nxrDestroyInstance success"
+HOST = """v3 bridge connected
+v3 draw success: drawn=1800 frame=1853 views=4 eye0=960x888 acquire=1 release=1
+v3 xrEndFrame success: submitted=2100 drawn=2081 frame=2143 projections=2"""
+
+
+class DirectTest(unittest.TestCase):
+    def test_quad(self):
+        self.assertTrue(xr.verified(REPORT, LOG, HOST, 4))
+        self.assertFalse(xr.verified(REPORT, LOG, HOST, 2))
+
+    def test_reject_incomplete(self):
+        for bad in ("", HOST + "\nv3 bridge connected", HOST.replace("release=1", "release=0"),
+                    HOST.replace("projections=2", "projections=1")):
+            self.assertFalse(xr.verified(REPORT, LOG, bad, 4))
+        self.assertFalse(xr.verified(REPORT, LOG.replace("released=2098", "released=0"), HOST, 4))
+        self.assertFalse(xr.verified(REPORT, LOG.splitlines()[0], HOST, 4))
+
+    def test_preload(self):
+        p = Mock()
+        p.private.return_value = "/data/user/0/com.winlator.cmod"
+        p.shell.return_value = "package:/data/app/test/base.apk"
+        libs = xr.environment(p)["LD_PRELOAD"].split(":")
+        self.assertEqual(libs[-2], "/data/app/test/lib/arm64/libmap_merge_shim.so")
+        self.assertTrue(libs[-1].endswith("/libstratos_turnip_ahb.so"))
+
+    def test_probes(self):
+        for name in ("net", "html"):
+            packet = xr.vr.packet(name)
+            self.assertLessEqual(len(packet), 64)
+            self.assertTrue(packet.endswith(b"Probe.exe"))
+            self.assertNotIn(b"2537590", packet)
+
+    def test_game_guard(self):
+        with patch.object(xr.vr, "verify_track2_artifacts"), patch.object(
+                xr.vr, "device", side_effect=RuntimeError) as device, patch.object(xr.steam, "install") as install:
+            with self.assertRaises(RuntimeError):
+                xr.game(Mock())
+            self.assertIn(".verified-stratos", device.call_args.args[0])
+            self.assertIn("ActiveRuntime", device.call_args.args[0])
+            install.assert_not_called()
+
+    @patch.object(xr.time, "sleep")
+    def test_wait_for_game(self, sleep):
+        with patch.object(xr.vr, "device", side_effect=["", "ready\n", ""]) as device:
+            xr.wait_game()
+            sleep.assert_called_once_with(1)
+            self.assertIn("dxgi.maxDeviceMemory=4096", device.call_args_list[0].args[0])
+            device.assert_called_with(xr.vr.MAP)
+
+    @patch.object(xr.time, "sleep")
+    def test_activity_without_title(self, sleep):
+        with patch.object(xr.vr, "device", return_value=""):
+            with self.assertRaises(SystemExit):
+                xr.wait_game()
+
+    @patch.object(xr.subprocess, "check_output", return_value="1000")
+    @patch.object(xr.time, "sleep")
+    def test_swapchain_guard(self, sleep, boot):
+        for status in ("", "ended"):
+            with patch.object(xr.vr, "device", return_value=status):
+                with self.assertRaises(SystemExit):
+                    xr.wait_swapchain(1)
+        with patch.object(xr.vr, "device", return_value="graphics") as device:
+            xr.wait_swapchain(1)
+            self.assertIn('stat -c %Y', device.call_args.args[0])
+
+    def test_webview_requires_known_original(self):
+        p = Mock()
+        p.base = "files/user/stratos-xr"
+        p.private.return_value = "bad  ValveAPI.dll"
+        data = bytes(64) + b"Wine builtin DLL\0"
+        with patch.object(xr.vr, "device"), patch("pathlib.Path.read_bytes", return_value=data):
+            with self.assertRaisesRegex(ValueError, "Unrecognized"):
+                xr.webview_environment(p, {})
+            p.put.assert_not_called()
+
+    def test_webview_only_uses_private_directory(self):
+        p = Mock()
+        p.base = "files/user/stratos-xr"
+        data = bytes(64) + b"Wine builtin DLL\0"
+        p.private.side_effect = ["71b391fe9f3e2006cbc81a5c75eef3eb4186012deabfdb2c8b7e8d4850ecf640",
+                                 xr.hashlib.sha256(data).hexdigest(), "/private"]
+        env = {"WINEDLLOVERRIDES": "stratos_xr=b"}
+        with patch.object(xr.vr, "device"), patch("pathlib.Path.read_bytes", return_value=data):
+            xr.webview_environment(p, env)
+        p.put.assert_any_call("files/user/stratos-xr/vr/direct/client/surface.pending", data)
+        self.assertEqual(env["WINEDLLPATH"], "/private/files/user/stratos-xr/vr/direct/client")
+        self.assertEqual(env["WINEDLLOVERRIDES"], "stratos_xr=b")
+
+    @patch.object(xr.time, "sleep")
+    def test_webview_stage_order(self, sleep):
+        with patch.object(xr.vr, "device", side_effect=["", "active"]) as device:
+            xr.activate_webview()
+            cmd = device.call_args.args[0]
+            self.assertLess(cmd.index("Steam_BLoggedOn=1"), cmd.index("mv surface.pending"))
+            sleep.assert_called_once()
+        with patch.object(xr.vr, "device", return_value="stopped"):
+            with self.assertRaises(SystemExit):
+                xr.activate_webview()

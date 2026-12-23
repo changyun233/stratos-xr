@@ -144,7 +144,9 @@ fi
 rm -f "$vr/.verified-stratos"
 '''
 PROBES = {"hello": ("hello_xr.exe", b"-g D3D12", "hello.txt"),
-          "handshake": ("Handshake.exe", b"", "packet.txt")}
+          "handshake": ("Handshake.exe", b"", "packet.txt"),
+          "net": (r"direct\NetProbe.exe", b"", "connectivity.txt"),
+          "html": (r"direct\HtmlProbe.exe", b"", "html-probe.txt")}
 
 
 def device(command, data=None):
@@ -154,7 +156,7 @@ def device(command, data=None):
 
 
 def packet(action):
-    # Exactly the two fixed probes via WinlatorXR's local WinHandler.exec protocol.
+    # Only fixed probes via WinlatorXR's local WinHandler.exec protocol.
     exe, args, _ = PROBES[action]
     name = ("C:\\stratos-xr\\vr\\" + exe).encode("ascii")
     msg = struct.pack("<BIII", 2, len(name) + len(args) + 8, len(name), len(args)) + name + args

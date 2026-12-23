@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
-# Query the same prefix and desktop as the running title. Only toggle-vr sends input.
+# Query the same prefix and desktop as the running title. Only toggle-vr and center-vr send input.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 case "${1:-window}" in
     window) exe=StratosWindow.exe; report=window.txt ;;
     focus) exe=StratosFocus.exe; report=window.txt ;;
+    center-vr) exe=StratosCenterVR.exe; report=window.txt ;;
     toggle-vr) exe=StratosToggleVR.exe; report=window.txt ;;
     mirror-small) exe=StratosMirror.exe; report=mirror.txt ;;
     mirror-restore) exe=StratosRestore.exe; report=mirror.txt ;;
     sm67) exe=StratosSM67.exe; report=sm67.txt ;;
     progress|watch|foreground) exe= ;;
-    *) echo 'Usage: scripts/live-probe.sh [window|focus|foreground|sm67|progress|watch|toggle-vr|mirror-small|mirror-restore] [SERIAL]' >&2; exit 2 ;;
+    *) echo 'Usage: scripts/live-probe.sh [window|focus|foreground|sm67|progress|watch|center-vr|toggle-vr|mirror-small|mirror-restore] [SERIAL]' >&2; exit 2 ;;
 esac
 serial=${2:-$(adb get-serialno)}
 device=(adb -s "$serial")
@@ -24,7 +25,7 @@ if [[ ${1:-window} == foreground ]]; then
     "${device[@]}" shell -T sh -es "$pid" < tools/android/window-focus.sh
     exit
 fi
-if [[ $exe == StratosToggleVR.exe || $exe == StratosMirror.exe || $exe == StratosRestore.exe ]]; then
+if [[ $exe == StratosCenterVR.exe || $exe == StratosToggleVR.exe || $exe == StratosMirror.exe || $exe == StratosRestore.exe ]]; then
     "${device[@]}" "${app[@]}" sh -es <<'GUARD'
 cd files/imagefs/home
 test "$(readlink xuser)" = ./xuser-4
@@ -155,6 +156,7 @@ env LD_LIBRARY_PATH="$dir/usr/lib:/system/lib64" \
     "$proton/bin/wine" "C:\\stratos-xr\\$2" >"$base/$3.log" 2>&1 || result=$?
 cat "$base/$3"
 if test "$2" = StratosFocus.exe; then grep -qx gameFocused=yes "$base/$3" || exit 1; fi
+if test "$2" = StratosCenterVR.exe; then grep -q '^Shift sent' "$base/$3" || exit 1; fi
 if test "$2" = StratosToggleVR.exe; then grep -q '^Ctrl+Tab sent' "$base/$3" || exit 1; fi
 test -s "$base/$3"
 exit "$result"

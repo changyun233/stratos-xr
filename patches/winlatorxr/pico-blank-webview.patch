@@ -1,0 +1,26 @@
+--- a/app/src/main/java/com/winlator/xr/XrActivity.java
++++ b/app/src/main/java/com/winlator/xr/XrActivity.java
+@@ -51,6 +51,7 @@
+     private static XrActivity instance;
+     private static XrInput xrInput;
+     private static volatile boolean xrShutDown = false;
++    private StratosBlankWebView blankWebView;
+     private boolean closing = false;
+     private boolean exitRequestHandled = false;
+
+@@ -171,6 +172,7 @@
+         sendManufacturer(Build.MANUFACTURER.toUpperCase());
+
+         instance = this;
++        blankWebView = StratosBlankWebView.start(this);
+         if (xrInput == null) {
+             xrInput = new XrInput();
+         }
+@@ -247,6 +249,7 @@
+
+     @Override
+     public synchronized void onDestroy() {
++        if (blankWebView != null) blankWebView.close();
+         super.onDestroy();
+         closeSession();
+     }

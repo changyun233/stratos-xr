@@ -123,6 +123,19 @@ static BOOL CALLBACK inspect(HWND hwnd, LPARAM unused)
                 handled = TRUE;
                 line("gameFocused=yes\n");
 #else
+#ifdef STRATOS_VR_CENTER
+                INPUT key = {0};
+                key.type = INPUT_KEYBOARD;
+                key.ki.wVk = VK_LSHIFT;
+                key.ki.wScan = MapVirtualKeyW(VK_LSHIFT, MAPVK_VK_TO_VSC);
+                handled = TRUE;
+                if (SendInput(1, &key, sizeof(key))) {
+                    Sleep(400);
+                    key.ki.dwFlags = KEYEVENTF_KEYUP;
+                    if (SendInput(1, &key, sizeof(key))) line("Shift sent to game\n");
+                    else SendInput(1, &key, sizeof(key));
+                }
+#else
                 INPUT keys[4] = {0};
                 for (int i = 0; i < 4; ++i) keys[i].type = INPUT_KEYBOARD;
                 keys[0].ki.wVk = keys[3].ki.wVk = VK_CONTROL;
@@ -141,6 +154,7 @@ static BOOL CALLBACK inspect(HWND hwnd, LPARAM unused)
                     wsprintfA(buf, "keyEvents=%u error=%lu\n", down + up, err);
                     line(buf);
                 }
+#endif
 #endif
             }
         }

@@ -36,6 +36,7 @@ static void check_host(HINTERNET session, const wchar_t *host, const char *label
 
 void mainCRTStartup(void)
 {
+#ifndef STRATOS_NET_ONLY
     static const WCHAR image[] = L"C:\\stratos-xr\\dockhost.exe";
     static WCHAR cmd[] = L"C:\\stratos-xr\\dockhost.exe";
     static STARTUPINFOW si;
@@ -45,8 +46,12 @@ void mainCRTStartup(void)
         ExitProcess(1);
     CloseHandle(pi.hThread);
     if (WaitForSingleObject(pi.hProcess, 18000) != WAIT_TIMEOUT) goto done;
+#endif
     report = CreateFileA("C:\\stratos-xr\\connectivity.txt", GENERIC_WRITE, FILE_SHARE_READ,
                          NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+#ifdef STRATOS_NET_ONLY
+    if (report == INVALID_HANDLE_VALUE) ExitProcess(1);
+#else
     if (report == INVALID_HANDLE_VALUE) goto done;
     WCHAR mode[8];
     if (GetEnvironmentVariableW(L"WINE_OPEN_WITH_ANDROID_BROWSER", mode, 8) == 1 && mode[0] == '1') {
@@ -55,6 +60,7 @@ void mainCRTStartup(void)
                                                 NULL, NULL, SW_SHOWNORMAL);
         line(result > 32 ? "browser=requested" : "browser=dispatch-failed");
     } else line("browser=disabled");
+#endif
     HINTERNET session = WinHttpOpen(L"StratosXR connectivity probe", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
     if (session && WinHttpSetTimeouts(session, 4500, 4500, 4500, 4500)) {
         check_host(session, L"login.live.com", "live");
@@ -62,6 +68,11 @@ void mainCRTStartup(void)
         check_host(session, L"xsts.auth.xboxlive.com", "xsts");
     } else line("winHttpSetup=failed");
     if (session) WinHttpCloseHandle(session);
+#ifdef STRATOS_NET_ONLY
+    line("finished");
+    CloseHandle(report);
+    ExitProcess(0);
+#else
     CloseHandle(report);
 done:
     WaitForSingleObject(pi.hProcess, INFINITE);
@@ -69,4 +80,5 @@ done:
     GetExitCodeProcess(pi.hProcess, &result);
     CloseHandle(pi.hProcess);
     ExitProcess(result);
+#endif
 }

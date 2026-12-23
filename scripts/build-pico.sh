@@ -91,6 +91,8 @@ elif [[ $work == build/wxr-quad-xr ]]; then
     cp tools/xr_host/qcom_blockmatch_mv_spv.h "$work/app/src/main/cpp/xr/"
     patch --batch --forward --fuzz=0 -d "$work" -p1 <patches/winlatorxr/pico-exclusive-prime.patch
     patch --batch --forward --fuzz=0 -d "$work" -p1 <patches/winlatorxr/pico-quad-sr-depth.patch
+    cp tools/android/StratosBlankWebView.java "$work/app/src/main/java/com/winlator/xr/"
+    patch --batch --forward --fuzz=0 -d "$work" -p1 <patches/winlatorxr/pico-blank-webview.patch
 elif [[ $work == build/wxr-observe ]]; then
     java_src="$work/app/src/main/java/com/winlator/cmod"
     sed -i 's/\r$//' "$java_src/"{renderer/{GLRenderer,GPUImage,Texture},xserver/{Drawable,XServer,extensions/{DRI3Extension,PresentExtension,SyncExtension}}}.java
