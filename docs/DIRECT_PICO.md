@@ -1,0 +1,101 @@
+# PICO Space Pro 上的 D3D12 Direct 实测
+
+2026-12-24，B3110，Proton 11 ARM64EC，Turnip Gen8 V37，独立测试容器 xuser-4。仅用于已有 Steam Win32 测试环境。
+
+渲染线程绑核仅在 `--exclusive-prime` 构建中启用。本轮 `--quad-xr` 实测未启用该选项。
+
+## 观察结果
+
+Khronos hello_xr 1.1.49 使用 `-g D3D12`。双视图对照和四视图都在约 30 秒后正常销毁实例。四视图为每眼一张 960×888 外围图和一张 1440×1440 中心图，双缓冲共 8 个 AHB。宿主使用两个投影层。PICO 空间截图能看到蓝色方块。日志记录了 acquire 和 release 栅栏以及实际绘制和 xrEndFrame 成功。
+
+| 四视图样本 | 宿主提交到第 2100 帧时的新绘制数 | 客户端最后一个统计窗口 | 头显 |
+| --- | ---: | --- | --- |
+| 佩戴复测 | 2081 | 73.46 fps，P95 14.47 ms | headMoved=1，眼动有效标志 0xf |
+| 冷启动脚本 | 2083 | 74.44 fps，P95 14.35 ms | headMoved=0，未检测到有效眼动 |
+
+客户端统计计量应用提交。宿主约 72 Hz，可能复用旧帧。没有测出眼动延迟、深度插帧收益或游戏帧率。本机证据在未纳入版本控制的 build/direct-runs/ 下，包括 quad-live*.txt、hello-quad-pico.png、cold.log 和 cold-host.txt。
+
+## 复现
+
+先按仓库说明准备好已通过 SM 6.7 和旧 VR 验证的 xuser-4、轻量 Steam、游戏文件和匹配的 VKD3D AHB 构建。使用一台已授权的设备。升级 APK 后检查快捷方式引用的原生库路径。先关闭 WinlatorXR，等待同步和 wineserver 退出。
+
+```bash
+bash scripts/build-pico.sh --quad-xr --offline
+adb install -r build/wxr-quad-xr/app/build/outputs/apk/debug/app-debug.apk
+bash scripts/build-stratos-xr-bridge.sh
+bash scripts/build-turnip-ahb-enabler.sh
+bash scripts/build-hello-xr.sh
+bash scripts/build-html-probe.sh
+python3 scripts/xr_direct.py
+```
+
+可在四视图前单独运行 `python3 scripts/xr_direct.py --stereo` 做双视图对照。每轮结束后关闭残留显示和 Wine。只有四视图验证通过才创建游戏放行标记。Wine 下仅指定 XR_RUNTIME_JSON 不能保证加载目标运行时，样例先等待启动器验证 HKLM 的 64 位 ActiveRuntime。
+
+```bash
+python3 scripts/xr_direct.py --game
+bash scripts/live-probe.sh progress
+bash scripts/live-probe.sh window
+```
+
+启动器检查 Steam 已报告运行、游戏进程存在、两个 shim 和 UMA 限额有效，随后等待当前进程启动时间之后的交换链创建记录。另查独立的 stratos_xr.log、同一宿主进程的新连接和帧计数。旧的样例日志会归档。完成认证后方能验证飞行。不要把 2D 交换链当成 VR 会话。
+
+## 无桌面 CEF 的认证排查
+
+Steam 版本 1769731672，游戏构建 27379955。首轮登录 Steam 并创建 1920×1080 D3D12 交换链，AceApp 窗口 1280×720。选择连接 Xbox Network 后卡在 0% 的 Authentication in progress (8/22)。窗口消息有响应，未出现登录窗口。切换 VR 未发现游戏的 Direct 会话。约 13 分钟后正常关闭窗口。
+
+冷启动复测中，曾有一次轻量客户端在启动游戏前退出，另一次游戏在交换链出现前退出，原因未确定。随后一次延后诊断，01:55:49 再次观察到 1920×1080 交换链创建，窗口有响应，两个探针结果与首次相同。诊断命令现在拒绝在本轮交换链记录出现前运行。
+
+等待游戏窗口稳定后，分别运行以下命令。诊断失败会返回非零状态。
+
+```bash
+python3 scripts/xr_direct.py --network-probe
+python3 scripts/xr_direct.py --html-probe
+```
+
+* 同环境 WinHTTP 匿名 HEAD 请求 Live、Xbox 和 XSTS 根路径均返回 404，仅确认收到了 HTTPS 响应。
+* Wine ShellExecuteW 的保留测试地址由 Android 接收并丢弃。此测试不负责处理登录回调。
+* 游戏二进制含 STEAMHTMLSURFACE_INTERFACE_VERSION_005。独立探针使用无 AppID 的 SteamClient021 管道，global_user=1，html005=1，html_init=0，release_pipe=1。不能由此推断游戏进程内每个方法的返回值。轻量客户端现有日志中没有浏览器创建或绘制回调证据。
+* 对照[主机上的方法跟踪](PHASE1.md)，仍需在轻量端确认 Init、CreateBrowser、HTML_BrowserReady_t 和 HTML_NeedsPaint_t。单独打开外部浏览器缺少游戏等待的内嵌页面回调。探针不读取账号、登录地址或响应正文，不启动桌面 Steam，也不以游戏 AppID 创建第二个会话。
+
+## 测试配置
+
+启用后保留 StratosXR 供后续测试。xuser-4 下 C:\stratos-xr\vr\direct 的 previous 保存旧运行时路径，本次为 meter.json。d3d12core.before 和 steam.before 分别备份 system32 的 d3d12core.dll 和桌面的 StratosSteam.desktop。恢复前需确认游戏和 Steam 已退出，使用该前缀的 Wine reg.exe 将 HKLM\Software\Khronos\OpenXR\1 的 ActiveRuntime 设回 previous 中的值，待 Wine 退出后再恢复上述两个文件。旧 vr.py restore 以原始 wineopenxr 为目标，不能代替这一步。
+
+## 可选的 Android WebView 适配层
+
+仅限现有 xuser-4 的 Steam Win32 测试构建。使用带 pico-blank-webview 补丁的 quad-xr APK，先复测四视图，退出样例后执行以下命令。
+
+```bash
+bash scripts/build-webview-client.sh
+bash tests/test-html-surface.sh
+python3 scripts/xr_direct.py --game-webview
+```
+
+启动器核对轻量客户端 steamclient64.dll 的 SHA-256，在测试前缀的 vr/direct/client 下暂存原版客户端和适配层。游戏目录、游戏的 steam_api64.dll 和 Proton 安装目录保持原样。启动器在 Dock 已加载原生客户端后才将浏览器后端发布到该快捷方式的 WINEDLLPATH。游戏通过原版 Steam API 动态加载客户端。此方式不改写 Wine 注册表。适配层按 SDK 1.56 转发 SteamClient020 的接口，只在取得 HTML Surface 005 时使用 Android 后端。Steam、Xbox 的账号验证和许可仍由原始软件负责。
+
+首个方案尝试在 Wine 中为游戏提供 Steam API 兼容库。独立真机探针经原版 flat API 成功完成 Init、BrowserReady 和 Shutdown，但游戏反复在 SteamAPI_Init 前退出，完整保留原版 1,069 个导出名和序号也未解决。当前游戏启动路径不使用此方案。
+
+此实验针对已经由本人登录过的前缀。WebView 只加载 about:blank，禁用网络、脚本、文件和内容访问。它在 Android 确认创建后才通过游戏的 RunCallbacks 交付 BrowserReady。诊断日志只记录方法名和状态。若出现 LoadURL，说明游戏请求导航，此版本不支持交互式登录。不可将浏览器就绪当成认证成功。
+
+Android 的日志标签为 StratosWebView，容器日志为 C:\stratos-xr\vr\direct\surface.log。下一次正常运行 `--game` 会移除启用标志并重建不带适配层的轻量快捷方式。原始接口探针 `--html-probe` 只适用于原版轻量路径。
+
+### 2026-12-24 无桌面 CEF 的成功实测
+
+在同一 xuser-4 前缀，使用此前由本人完成关联的账号。约 02:18:36 启动游戏，02:19:22 创建 D3D12 交换链。选择连接 Xbox Network 后，02:20:14.920 Android 报告空白文档就绪。实际游戏日志依次出现两次 Init、CreateBrowser、DispatchBrowserReady、DeliveredBrowserReady、SetKeyFocus、FreeBrowserReady、SetSize、RemoveBrowser，未调用 LoadURL。退出时出现 Shutdown。
+
+最初的客户端适配能取出结果，游戏却没有设置焦点或尺寸。修正了两个时序问题。创建完成后留出 180 ms 让调用方注册回调。Steam_GetAPICallResult 以独立的 consumed 标志记录取用，保持 SteamAPICallCompleted_t 中的调用编号有效，直至 Steam_FreeLastCallback。两项一同实测，未分别测量其影响。离线回归覆盖了取用后调用编号仍有效和错误管道无法取出结果。
+
+8/22 时第三、四组资源挂载继续进行，第四组用时 106.53 秒。第 8435 帧的 HangDetector 后游戏继续前进。约 02:23:50 进入启动设置，保留当时选中的最低画质、全程辅助与默认飞行员。游戏随后识别已有账号，约 02:25:13 在主菜单中看到地球、自由飞行和活动。使用以下命令进行复测，切入后看到复位提示再执行第二个输入操作。
+
+```bash
+bash scripts/build-probe.sh
+bash scripts/live-probe.sh toggle-vr
+bash scripts/live-probe.sh center-vr
+# 需要返回平面菜单时再次切换
+bash scripts/live-probe.sh toggle-vr
+```
+
+* 游戏自行选择两视图，各一条 960×888、DXGI 格式 29 的颜色交换链，单投影层。未创建深度交换链。没有桌面 Steam 网页进程。
+* 02:25:27.165 Direct v3 连接，宿主第 1 帧和第 900 帧的绘制时间分别为 02:25:27.648、02:26:44.219。899 个间隔共 76.571 秒，约 11.74 FPS。第 900 次 xrEndFrame 成功时已有 898 次新绘制。游戏侧最后一个采样点为 1050 帧、1048 次归还。02:26:53.201 断开，xrDestroyInstance 成功，回到平面菜单。
+* VR 期间可用内存采样最低约 619 MiB，游戏换出约 4.5 GiB。低于飞行需要的 1.2 GiB 余量，未起飞。未验证座舱、游戏四视图、深度插帧和佩戴时的游戏眼动。游戏退出时报告 SAVE_SAVE_GAME_PROCESS 和 GAME_WORLDMAP，退出码为 0，轻量宿主正常关闭。
+* 本地证据在 build/direct-runs/ 下，包括 client-2.txt、msfs-game-host.txt、msfs-game-runtime.txt、webview-watch.txt 和 msfs-webview-vr.png。原始截图可能含游戏昵称，不纳入版本库。

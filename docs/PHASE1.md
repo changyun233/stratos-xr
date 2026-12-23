@@ -1,5 +1,7 @@
 # Phase 1 真机记录与复现
 
+[无桌面 CEF 复用 Xbox 会话并进入主菜单的最新真机验证](DIRECT_PICO.md#2026-12-24-无桌面-cef-的成功实测)使用独立容器 4 的已有会话。首次交互式登录仍需另行支持。
+
 2026-12-21 在 PICO Space Pro（B3110，swan，Android 16 / PICO OS 6.3.3）的[独立测试容器](#pico-上的第二次独立测试)中完成 Steam 登录、Xbox 认证并进入 MSFS 2024 的 2D 主界面。头显内已确认自由飞行等菜单按钮和背景正常显示。下表记录默认轻量容器，该路径点击 Xbox 关联后仍停在 `Authentication in process`。尚未验证 Xbox 冷启动复用、自由飞行或原生立体 VR。
 
 | 验证项 | 结果 |

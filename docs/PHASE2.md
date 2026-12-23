@@ -1,5 +1,7 @@
 # PICO 上的 D3D12 OpenXR 试验
 
+[2026-12-24 MSFS 实机 Direct v3 与无桌面 CEF 登录结果](DIRECT_PICO.md#2026-12-24-无桌面-cef-的成功实测)记录了独立的双视图主菜单实测。
+
 2026-12-21，在 [Phase 1 的独立测试容器](PHASE1.md#pico-上的第二次独立测试) 中使用 Steam Win32 版 MSFS 2024 和 PICO Space Pro。以下是双眼兼容性测试。尚未完成飞行验收、眼动四视图、AHB 直连和深度补帧。
 
 ## 已测到的边界

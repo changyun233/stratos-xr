@@ -1,5 +1,7 @@
 # StratosXR Zero-Copy OpenXR Bridge (`bridge/`)
 
+[2026-12-24 真机四视图结果、复现步骤和轻量 Steam 认证诊断](../docs/DIRECT_PICO.md)
+
 本目录存放连接容器内 **Proton 11 `stratos_xr` / `vkd3d-proton`** 与宿主侧 **PICO OS 6 Native OpenXR (`libxr.so` / `libopenxr_loader.so`)** 的 `WXR_DIRECT_V3` 零拷贝 Quad-Views 桥接协议与双端实现。
 
 [历史 2D/预览实测路径](../docs/PHASE2.md) 使用 OXRWXR v41。PICO OS 6.4.0 / Adreno 840 的 SR 与插帧实机调研结论见 [PICO_QUALCOMM_SR_INTERP.md](../docs/PICO_QUALCOMM_SR_INTERP.md)。
