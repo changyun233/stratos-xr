@@ -1,0 +1,78 @@
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -93,6 +93,18 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
+ #ifdef _WIN32
+     VK_EXTENSION(KHR_EXTERNAL_MEMORY_WIN32, KHR_external_memory_win32),
+     VK_EXTENSION(KHR_EXTERNAL_SEMAPHORE_WIN32, KHR_external_semaphore_win32),
++#endif
++#ifdef VK_ANDROID_external_memory_android_hardware_buffer
++    VK_EXTENSION(ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER, ANDROID_external_memory_android_hardware_buffer),
++#endif
++#ifdef VK_EXT_queue_family_foreign
++    VK_EXTENSION(EXT_QUEUE_FAMILY_FOREIGN, EXT_queue_family_foreign),
++#endif
++#ifdef VK_KHR_external_semaphore_fd
++    VK_EXTENSION(KHR_EXTERNAL_SEMAPHORE_FD, KHR_external_semaphore_fd),
++#endif
++#ifdef VK_KHR_external_memory_fd
++    VK_EXTENSION(KHR_EXTERNAL_MEMORY_FD, KHR_external_memory_fd),
+ #endif
+     /* EXT extensions */
+     VK_EXTENSION(EXT_CONDITIONAL_RENDERING, EXT_conditional_rendering),
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -4140,8 +4140,8 @@ HRESULT d3d12_resource_create_borrowed(struct d3d12_device *device, const D3D12_
+     heap_props.Type = D3D12_HEAP_TYPE_DEFAULT;
+     heap_props.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+     heap_props.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+-    heap_props.CreationNodeMask = 0;
+-    heap_props.VisibleNodeMask = 0;
++    heap_props.CreationNodeMask = 1;
++    heap_props.VisibleNodeMask = 1;
+
+     hr = d3d12_resource_create(device, VKD3D_RESOURCE_PLACED | VKD3D_RESOURCE_EXTERNAL,
+             desc, &heap_props, D3D12_HEAP_FLAG_SHARED, D3D12_RESOURCE_STATE_COMMON, NULL, 0, NULL, &object);
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -136,6 +136,10 @@ struct vkd3d_vulkan_info
+     bool KHR_fragment_shader_barycentric;
+     bool KHR_external_memory_win32;
+     bool KHR_external_semaphore_win32;
++    bool ANDROID_external_memory_android_hardware_buffer;
++    bool EXT_queue_family_foreign;
++    bool KHR_external_semaphore_fd;
++    bool KHR_external_memory_fd;
+     bool KHR_present_wait;
+     bool KHR_present_id;
+     bool KHR_maintenance5;
+diff --git a/libs/vkd3d/vulkan_procs.h b/libs/vkd3d/vulkan_procs.h
+--- a/libs/vkd3d/vulkan_procs.h
++++ b/libs/vkd3d/vulkan_procs.h
+@@ -242,6 +242,24 @@ VK_DEVICE_EXT_PFN(vkGetSemaphoreWin32HandleKHR)
+ VK_DEVICE_EXT_PFN(vkImportSemaphoreWin32HandleKHR)
+ #endif
+
++#ifdef VK_ANDROID_external_memory_android_hardware_buffer
++/* VK_ANDROID_external_memory_android_hardware_buffer */
++VK_DEVICE_EXT_PFN(vkGetAndroidHardwareBufferPropertiesANDROID)
++VK_DEVICE_EXT_PFN(vkGetMemoryAndroidHardwareBufferANDROID)
++#endif
++
++#ifdef VK_KHR_external_semaphore_fd
++/* VK_KHR_external_semaphore_fd */
++VK_DEVICE_EXT_PFN(vkGetSemaphoreFdKHR)
++VK_DEVICE_EXT_PFN(vkImportSemaphoreFdKHR)
++#endif
++
++#ifdef VK_KHR_external_memory_fd
++/* VK_KHR_external_memory_fd */
++VK_DEVICE_EXT_PFN(vkGetMemoryFdKHR)
++VK_DEVICE_EXT_PFN(vkGetMemoryFdPropertiesKHR)
++#endif
++
+ /* VK_EXT_conditional_rendering */
+ VK_DEVICE_EXT_PFN(vkCmdBeginConditionalRenderingEXT)
+ VK_DEVICE_EXT_PFN(vkCmdEndConditionalRenderingEXT)

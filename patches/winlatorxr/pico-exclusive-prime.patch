@@ -1,0 +1,126 @@
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -16,6 +16,9 @@
+     <uses-feature
+         android:name="oculus.software.handtracking"
+         android:required="false" />
++    <uses-feature
++        android:name="picovr.software.eyetracking"
++        android:required="false" />
+
+     <!-- Permissions (unique, no duplicates) -->
+     <uses-permission android:name="android.permission.INTERNET" />
+@@ -38,6 +41,7 @@
+     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
+     <uses-permission android:name="org.khronos.openxr.permission.OPENXR"/>
+     <uses-permission android:name="org.khronos.openxr.permission.OPENXR_SYSTEM"/>
++    <uses-permission android:name="com.picovr.permission.EYE_TRACKING"/>
+
+     <application
+         android:label="@string/app_name"
+@@ -105,9 +109,12 @@
+             android:process=":vr_process"
+             android:theme="@style/AppThemeFullscreen">
+             <meta-data android:name="pvr.app.type" android:value="vr" />
++            <meta-data android:name="pvr.app.splash" android:value="0" />
++            <meta-data android:name="enable_eyetracking" android:value="1" />
+             <intent-filter>
+                 <action android:name="android.intent.action.VIEW" />
+                 <category android:name="com.oculus.intent.category.VR" />
++                <category android:name="com.picovr.intent.category.VR" />
+             </intent-filter>
+         </activity>
+
+--- a/app/src/main/cpp/CMakeLists.txt
++++ b/app/src/main/cpp/CMakeLists.txt
+@@ -35,6 +35,7 @@
+         xr/main.cpp
+         xr/math.c
+         xr/oneeuro.c
++        xr/xr_prime_pin.c
+         xr/renderer.c
+ )
+
+--- a/app/src/main/cpp/xr/renderer.c
++++ b/app/src/main/cpp/xr/renderer.c
+@@ -26,7 +26,9 @@
+ #include "renderer.h"
+ #include "direct_app.h"
++#include "xr_prime_pin.h"
+ #include <jni.h>
+ #include <stdbool.h>
++#include <unistd.h>
+
+ #if XR_USE_GRAPHICS_API_OPENGL_ES
+ #include <GLES3/gl3.h>
+@@ -967,16 +969,48 @@
+             OXR(pfnPerfSettingsSetPerformanceLevelEXT(engine->Session, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, cpuLevel));
+             OXR(pfnPerfSettingsSetPerformanceLevelEXT(engine->Session, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, gpuLevel));
+
++#ifdef STRATOS_EXCLUSIVE_PRIME
++            if (engine->RenderThreadId == 0) {
++                engine->RenderThreadId = gettid();
++            }
++
++#endif
+             PFN_xrSetAndroidApplicationThreadKHR pfnSetAndroidApplicationThreadKHR = NULL;
+             OXR(xrGetInstanceProcAddr(engine->Instance, "xrSetAndroidApplicationThreadKHR",
+                                       (PFN_xrVoidFunction*)(&pfnSetAndroidApplicationThreadKHR)));
+
++#ifndef STRATOS_EXCLUSIVE_PRIME
+             OXR(pfnSetAndroidApplicationThreadKHR(engine->Session,
+                                                   XR_ANDROID_THREAD_TYPE_APPLICATION_MAIN_KHR,
+                                                   engine->MainThreadId));
+             OXR(pfnSetAndroidApplicationThreadKHR(engine->Session,
+                                                   XR_ANDROID_THREAD_TYPE_RENDERER_MAIN_KHR,
+                                                   engine->RenderThreadId));
++#else
++            if (pfnSetAndroidApplicationThreadKHR != NULL) {
++                OXR(pfnSetAndroidApplicationThreadKHR(engine->Session,
++                                                      XR_ANDROID_THREAD_TYPE_APPLICATION_MAIN_KHR,
++                                                      engine->MainThreadId));
++                OXR(pfnSetAndroidApplicationThreadKHR(engine->Session,
++                                                      XR_ANDROID_THREAD_TYPE_RENDERER_MAIN_KHR,
++                                                      engine->RenderThreadId));
++            }
++
++            if (engine->PlatformFlag[PLATFORM_CONTROLLER_PICO]) {
++                uint32_t msfs_pid = stratos_find_wine_msfs_pid();
++                if (msfs_pid != 0) {
++                    StratosPrimePinResult pin_res;
++                    int pin_rc = stratos_prime_pin_apply(engine->Instance, engine->Session,
++                                                         msfs_pid, STRATOS_PRIME_CPU_MASK, &pin_res);
++                    __android_log_print(ANDROID_LOG_INFO, "StratosXR",
++                                        "prime_pin rc=%d pid=%u main=%u(xr=%d,mask=0x%x,pin=%u) rend=%u(xr=%d,mask=0x%x,pin=%u) resolved=%u",
++                                        pin_rc, msfs_pid,
++                                        pin_res.winmain_tid, pin_res.winmain_xr_result, pin_res.winmain_actual_mask, pin_res.winmain_pinned,
++                                        pin_res.render_tid, pin_res.render_xr_result, pin_res.render_actual_mask, pin_res.render_pinned,
++                                        pin_res.resolved_xr_fn);
++                }
++            }
++#endif
+         }
+ #endif
+     }
+--- a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
++++ b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+@@ -1762,9 +1762,16 @@
+             if ("2537590".equals(envVars.get("MADEIRA_STEAM_HOST_APPID"))) {
+-                if (shortcut != null && shortcut.file.equals(new File(container.getDesktopDirXuser(), "StratosSteam.desktop"))) {
++                boolean isStratosSteam = shortcut != null && shortcut.file.equals(new File(container.getDesktopDirXuser(), "StratosSteam.desktop"));
++                if (isStratosSteam || this instanceof com.winlator.xr.XrActivity) {
+                     wineRequestHandler = null;
+-                    stratosBrowser = StratosBrowser.start(this);
+-                    if (stratosBrowser != null) envVars.put("WINE_OPEN_WITH_ANDROID_BROWSER", "1");
++                    File xboxCallback = new File(getFilesDir(),
++                            "imagefs/home/xuser-" + container.id + "/.wine/drive_c/stratos-xr/xbox-oauth-callback.txt");
++                    stratosBrowser = StratosBrowser.start(this, xboxCallback);
++                    if (stratosBrowser != null) {
++                        envVars.put("WINE_OPEN_WITH_ANDROID_BROWSER", "1");
++                        int cbPort = stratosBrowser.getCallbackPort();
++                        if (cbPort > 0) envVars.put("STRATOS_XBOX_OAUTH_CALLBACK_PORT", String.valueOf(cbPort));
++                    }
+                 }
+                 // EnvVars.putAll splits on spaces. Supply the full install path directly.
+                 envVars.put("MADEIRA_STEAM_HOST_EXPECTED_INSTALL",
+                         "C:\\Program Files (x86)\\Steam\\steamapps\\common\\MSFS2024");

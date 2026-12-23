@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """D3D12 OpenXR validation inside the already running isolated WinlatorXR test."""
 import argparse
+import hashlib
+import json
 from pathlib import Path
 import re
 import shlex
@@ -11,6 +13,23 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "build/xr"
+STRATOS_XR_JSON = r"C:\stratos-xr\vr\stratos_xr.json"
+SR_MODES = {"off": 0, "pico-sr": 1, "pico-sharpen": 2, "sgsr1": 3}
+INTERP_MODES = {"ptw-depth": 0, "qcom-appsw": 1}
+TRACK2_ARTIFACTS = {
+    "d3d12core.dll": ROOT / "build/vkd3d-ahb/d3d12core.dll",
+    "libstratos_turnip_ahb.so": ROOT / "build/turnip-ahb/libstratos_turnip_ahb.so",
+    "stratos_xr.dll": ROOT / "build/xr-bridge/aarch64-windows/stratos_xr.dll",
+    "stratos_xr.so": ROOT / "build/xr-bridge/aarch64-unix/stratos_xr.so",
+    "stratos_xr.json": ROOT / "build/xr-bridge/stratos_xr.json",
+}
+TRACK2_PINNED_SHA256 = {
+    "d3d12core.dll": "bc728ad94902b809441f4ef13d736b18e5189891dd77bb07618bf07a0e5c60c1",
+    "libstratos_turnip_ahb.so": "2d30a59f84a2cbd719a7498853a8defc737fed57b2e5b568ebd876a84ebf81ed",
+    "stratos_xr.dll": "04a3dbb8595c4f522a494e9b4870bb2fda227ce7be598b6798b67f15b9030c4d",
+    "stratos_xr.so": "08e846218aedc305c25ec05bdf02680b336aaf2b9a6c0756e5e28617a934817a",
+    "stratos_xr.json": "28a5e31007b0e9e3c0f5bd01374124da08c82b52a929538176bd5810c1c9e3ae",
+}
 HOME = r'''
 set -eu
 umask 077
@@ -49,10 +68,11 @@ key='HKLM\Software\Khronos\OpenXR\1'
 orig='C:\openxr\wineopenxr64.json'
 plain='C:\stratos-xr\vr\runtime.json'
 meter='C:\stratos-xr\vr\meter.json'
+stratos_xr='C:\stratos-xr\vr\stratos_xr.json'
 runtime() { wine_reg query "$key" /v ActiveRuntime |tr -d '\r' |awk '/ActiveRuntime/ {print $NF}'; }
 cur=$(runtime)
 case "$cur" in
-    "$orig"|"$plain"|"$meter") ;;
+    "$orig"|"$plain"|"$meter"|"$stratos_xr") ;;
     *) echo 'Unrecognized active OpenXR runtime.' >&2; exit 1 ;;
 esac
 '''
@@ -97,12 +117,31 @@ test "$(cat .stratos-xr-original)" = "$orig"
 test "$(cat .wine/.stratos-previous-d)" = /storage/emulated/0/Download
 wine_reg add "$key" /v ActiveRuntime /t REG_SZ /d "$orig" /f >/dev/null
 test "$(runtime)" = "$orig"
+for k in 'HKCU\Software\Wine\DllOverrides' 'HKCU\Software\Wine\AppDefaults\hello_xr.exe\DllOverrides'; do
+    wine_reg delete "$k" /v stratos_xr /f >/dev/null 2>&1 || true
+done
+(
 cd .wine/dosdevices
 if test "$(readlink d:)" = ../stratos-drive-d; then
     ln -s /storage/emulated/0/Download .stratos-d-next
     mv -T .stratos-d-next d:
 fi
 test "$(readlink d:)" = /storage/emulated/0/Download
+)
+if test -f "$vr/d3d12core.stock"; then
+    cp -p "$vr/d3d12core.stock" .wine/drive_c/windows/system32/d3d12core.dll
+fi
+# Remove only the builtin copies that prepare_track2 itself created.
+if test -f "$vr/.stratos-xr-had-builtin-pe-proton"; then
+    rm -f "$proton/lib/wine/aarch64-windows/stratos_xr.dll" "$vr/.stratos-xr-had-builtin-pe-proton"
+fi
+if test -f "$vr/.stratos-xr-had-builtin-pe-system32"; then
+    rm -f .wine/drive_c/windows/system32/stratos_xr.dll "$vr/.stratos-xr-had-builtin-pe-system32"
+fi
+if test -f "$vr/.stratos-xr-had-builtin-unix-proton"; then
+    rm -f "$proton/lib/wine/aarch64-unix/stratos_xr.so" "$vr/.stratos-xr-had-builtin-unix-proton"
+fi
+rm -f "$vr/.verified-stratos"
 '''
 PROBES = {"hello": ("hello_xr.exe", b"-g D3D12", "hello.txt"),
           "handshake": ("Handshake.exe", b"", "packet.txt")}
@@ -130,6 +169,16 @@ def verify(report):
                 and "ending test" in report and "xrDestroyInstance: SUCCESS" in report
                 and "blitD3D12ToPreview: Copied" in report
                 and re.search(r'^total=[1-9]\d* n=[1-9]\d* ms=[\d.]+ fps=[1-9]', report, re.M))
+
+
+def verify_stratos(report, log):
+    """Verify a hello_xr D3D12 run through the StratosXR runtime (no legacy openxr_wxr.log).
+
+    The runtime appends 'StratosXR frames=N views=V ...' lines to C:\\stratos-xr\\vr\\stratos_xr.log.
+    """
+    frames = [int(n) for n in re.findall(r'StratosXR frames=(\d+)', log)]
+    return bool(frames and max(frames) >= 150 and "ending test" in report
+                and re.search(r'xrDestroyInstance[^\n]*(?:SUCCESS|success|ok)', report + log))
 
 
 def summary(report):
@@ -224,6 +273,128 @@ done
         print(f"{path}  {count} bytes  {kind}")
 
 
+def verify_track2_artifacts(artifacts=None, expected_sha256=None):
+    """Verify local Track 2 zero-copy bridge artifacts, binary headers, and pinned SHA-256s."""
+    table = TRACK2_ARTIFACTS if artifacts is None else artifacts
+    pinned = TRACK2_PINNED_SHA256 if (artifacts is None and expected_sha256 is None) else (expected_sha256 or {})
+    digests = {}
+    for name, path in table.items():
+        if not path.is_file():
+            raise ValueError(f"Missing Track 2 artifact {name}: {path}")
+        data = path.read_bytes()
+        if name.endswith(".dll"):
+            if data[:2] != b"MZ":
+                raise ValueError(f"{name} is not a PE image")
+            if name == "stratos_xr.dll" and data[64:81] != b"Wine builtin DLL\0":
+                raise ValueError("stratos_xr.dll missing Wine builtin DLL stamp at offset 64")
+        elif name.endswith(".so"):
+            if data[:4] != b"\x7fELF":
+                raise ValueError(f"{name} is not an ELF shared object")
+        elif name.endswith(".json"):
+            parsed = json.loads(data.decode("utf-8"))
+            if "runtime" not in parsed:
+                raise ValueError(f"{name} missing OpenXR runtime block")
+        digest = hashlib.sha256(data).hexdigest()
+        if name in pinned and pinned[name] != digest:
+            raise ValueError(f"{name} SHA-256 mismatch: expected {pinned[name]}, got {digest}")
+        sha_file = path.parent / "sha256.txt"
+        if sha_file.is_file():
+            for line in sha_file.read_text().splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and Path(parts[1]).name == name and parts[0] != digest:
+                    raise ValueError(f"{name} SHA-256 mismatch against {sha_file}")
+        digests[name] = digest
+    return digests
+
+
+def track2_env(sr_mode="sgsr1", interp_mode="ptw-depth", remote_ahb_so=None):
+    """Build opt-in Track 2 environment overrides for StratosXR AHB zero-copy VR."""
+    if sr_mode not in SR_MODES:
+        raise ValueError(f"Unsupported sr_mode: {sr_mode}")
+    if interp_mode not in INTERP_MODES:
+        raise ValueError(f"Unsupported interp_mode: {interp_mode}")
+    env = {
+        "STRATOS_XR_AHB": "1",
+        "STRATOS_XR_SR_MODE": str(SR_MODES[sr_mode]),
+        "STRATOS_XR_INTERP_MODE": str(INTERP_MODES[interp_mode]),
+        "XR_RUNTIME_JSON": STRATOS_XR_JSON,
+    }
+    if interp_mode == "qcom-appsw":
+        env["STRATOS_XR_SPACEWARP"] = "1"
+    if remote_ahb_so:
+        env["LD_PRELOAD"] = remote_ahb_so
+    return env
+
+
+# Track 2 on-device staging. Wine only attaches stratos_xr.so (unixlib) when stratos_xr.dll is
+# loaded as a *builtin* from system32 and both halves sit in lib/wine/aarch64-{windows,unix}.
+TRACK2_BUILTINS = r'''
+pe_p="$proton/lib/wine/aarch64-windows/stratos_xr.dll"
+pe_s=.wine/drive_c/windows/system32/stratos_xr.dll
+so_p="$proton/lib/wine/aarch64-unix/stratos_xr.so"
+test -d "$proton/lib/wine/aarch64-windows" && test -d "$proton/lib/wine/aarch64-unix"
+test ! -L "$pe_p" && test ! -L "$pe_s" && test ! -L "$so_p"
+if ! test -e "$pe_p"; then touch "$vr/.stratos-xr-had-builtin-pe-proton"; fi
+if ! test -e "$pe_s"; then touch "$vr/.stratos-xr-had-builtin-pe-system32"; fi
+if ! test -e "$so_p"; then touch "$vr/.stratos-xr-had-builtin-unix-proton"; fi
+cp "$vr/aarch64-windows/stratos_xr.dll" "$pe_p.tmp" && mv -f "$pe_p.tmp" "$pe_p"
+cp "$vr/aarch64-windows/stratos_xr.dll" "$pe_s.tmp" && mv -f "$pe_s.tmp" "$pe_s"
+cp "$vr/aarch64-unix/stratos_xr.so" "$so_p.tmp" && mv -f "$so_p.tmp" "$so_p"
+cmp "$vr/aarch64-windows/stratos_xr.dll" "$pe_p"
+cmp "$vr/aarch64-windows/stratos_xr.dll" "$pe_s"
+cmp "$vr/aarch64-unix/stratos_xr.so" "$so_p"
+'''
+TRACK2_REGISTRY = r'''
+if ! test -f .stratos-xr-original; then
+    test "$cur" = "$orig"
+    printf '%s\n' "$cur" > .stratos-xr-original
+fi
+test "$(cat .stratos-xr-original)" = "$orig"
+wine_reg add 'HKCU\Software\Wine\DllOverrides' /v stratos_xr /t REG_SZ /d builtin /f >/dev/null
+for lib in stratos_xr openxr_loader d3d11 dxgi d3d12 d3d12core d3dcompiler_47; do
+    mode=native,builtin
+    if test "$lib" = stratos_xr; then mode=builtin; fi
+    wine_reg add 'HKCU\Software\Wine\AppDefaults\hello_xr.exe\DllOverrides' /v "$lib" /t REG_SZ /d "$mode" /f >/dev/null
+done
+wine_reg add "$key" /v ActiveRuntime /t REG_SZ /d "$stratos_xr" /f >/dev/null
+test "$(runtime)" = "$stratos_xr"
+'''
+
+
+def prepare_track2(sr_mode="sgsr1", interp_mode="ptw-depth"):
+    digests = verify_track2_artifacts()
+    device(IDLE + WINE + MAP + FILES)
+    # hello_xr.exe: stage the locally built probe when present, otherwise require the one on the device.
+    local_hello = OUT / "hello_xr.exe"
+    if local_hello.is_file():
+        blob = local_hello.read_bytes()
+        device(IDLE + 'test -f "$vr/.stratos-test"; cat > "$vr/hello_xr.exe.tmp" && mv -f "$vr/hello_xr.exe.tmp" "$vr/hello_xr.exe"', blob)
+    device('test -s "$vr/hello_xr.exe"')
+    device(IDLE + r'''
+test -f "$vr/.stratos-test"
+mkdir -p "$vr/aarch64-windows" "$vr/aarch64-unix"
+if ! test -f "$vr/d3d12core.stock"; then
+    cp -p .wine/drive_c/windows/system32/d3d12core.dll "$vr/d3d12core.stock"
+fi
+''')
+    uploads = (
+        ("d3d12core.dll", ".wine/drive_c/windows/system32/d3d12core.dll"),
+        ("stratos_xr.dll", "$vr/aarch64-windows/stratos_xr.dll"),
+        ("stratos_xr.so", "$vr/aarch64-unix/stratos_xr.so"),
+        ("stratos_xr.json", "$vr/stratos_xr.json"),
+        ("libstratos_turnip_ahb.so", "$vr/libstratos_turnip_ahb.so"),
+    )
+    for name, dest in uploads:
+        blob = TRACK2_ARTIFACTS[name].read_bytes()
+        expected = digests[name]
+        device(IDLE + f'cat > "{dest}.tmp" && test "$(sha256sum "{dest}.tmp" | cut -c1-64)" = {expected} && mv -f "{dest}.tmp" "{dest}"', blob)
+    device(IDLE + TRACK2_BUILTINS)
+    device(IDLE + WINE + TRACK2_REGISTRY)
+    ahb_so = device('echo "$image/home/xuser-4/$vr/libstratos_turnip_ahb.so"').strip()
+    env = track2_env(sr_mode, interp_mode, ahb_so)
+    print(json.dumps({"runtime": STRATOS_XR_JSON, "sr_mode": sr_mode, "interp_mode": interp_mode, "env": env, "digests": digests}, indent=2))
+
+
 def prepare():
     files = {f: (OUT / f).read_bytes() for f in (
         "runtime.json", "meter.json", "meter.dll", "openxr_wxr.dll", "hello_xr.exe", "Handshake.exe")}
@@ -233,6 +404,33 @@ def prepare():
                f'cat > {name}.tmp && mv {name}.tmp {name}', blob)
     device(IDLE + WINE + PREPARE)
     print("OpenXR meter enabled in the isolated test prefix.", flush=True)
+
+
+def run_stratos_hello():
+    """hello_xr -g D3D12 through the StratosXR runtime (prepare --stratos-ahb first)."""
+    _, _, report = PROBES["hello"]
+    device(IDLE + WINE + r'''
+test -f "$vr/.stratos-test"
+test "$cur" = "$stratos_xr"
+test -s "$vr/aarch64-windows/stratos_xr.dll"
+test -s "$vr/hello_xr.exe"
+test "$(readlink .wine/dosdevices/d:)" = ../stratos-drive-d
+cd "$vr"
+for f in sample.frames stratos_xr.log ''' + report + r''' ; do
+    if test -f "$f"; then mv "$f" "$f.previous"; fi
+done
+toybox nc -4 -u -q 1 -w 1 127.0.0.1 7946
+''', packet("hello"))
+    for _ in range(28):
+        time.sleep(2)
+        text = device(f'if test -s "$vr/{report}"; then tail -8 "$vr/{report}"; fi')
+        if "ending test" in text:
+            log = device('if test -s "$vr/stratos_xr.log"; then tail -16 "$vr/stratos_xr.log"; fi')
+            if verify_stratos(text, log):
+                print(text + log)
+                device('touch "$vr/.verified-stratos"')
+                return
+    raise ValueError("No verified StratosXR completion. Do not launch the game in VR.")
 
 
 def run(action):
@@ -270,9 +468,19 @@ if test -s "$vr/sample.frames"; then tail -2 "$vr/sample.frames"; fi
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["prepare", "resume", "hello", "handshake", "status", "measure", "cache", "restore"])
-    action = parser.parse_args().action
+    parser.add_argument("--stratos-ahb", action="store_true",
+                        help="Prepare or inspect the Track 2 AHB zero-copy Quad-Views runtime profile")
+    parser.add_argument("--sr-mode", choices=tuple(SR_MODES), default="sgsr1",
+                        help="Track 2 super-resolution / sharpen mode (default: sgsr1)")
+    parser.add_argument("--interp-mode", choices=tuple(INTERP_MODES), default="ptw-depth",
+                        help="Track 2 frame interpolation mode (default: ptw-depth)")
+    args = parser.parse_args()
+    action = args.action
     if action == "prepare":
-        prepare()
+        if args.stratos_ahb:
+            prepare_track2(sr_mode=args.sr_mode, interp_mode=args.interp_mode)
+        else:
+            prepare()
     elif action == "resume":
         device(IDLE + WINE + r'''
 test -f "$vr/.stratos-test"
@@ -284,7 +492,7 @@ test -s "$vr/openxr_wxr.dll"
         print("Verified OpenXR runtime and session D: mapping")
     elif action == "restore":
         device(IDLE + WINE + RESTORE)
-        print("Restored active runtime and D: mapping")
+        print("Restored active runtime, D: mapping, d3d12core.dll and StratosXR builtin staging")
     elif action == "cache":
         cache_status()
     elif action == "measure":
@@ -313,7 +521,10 @@ else
 fi
 '''))
     else:
-        run(action)
+        if action == "hello" and args.stratos_ahb:
+            run_stratos_hello()
+        else:
+            run(action)
 
 
 if __name__ == "__main__":

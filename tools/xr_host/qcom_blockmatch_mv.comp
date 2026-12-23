@@ -1,0 +1,116 @@
+#version 450
+/*
+ * qcom_blockmatch_mv.comp — Adreno 840 VK_QCOM_image_processing2 Hardware
+ * Block-Match Gather Motion Vector Estimator for PICO XR_FB_space_warp (Stage B).
+ *
+ * Uses OpImageBlockMatchGatherSSDQCOM (`textureBlockMatchGatherSSDQCOM`), which
+ * per official Khronos spec evaluates 4 consecutive horizontal target offsets:
+ *   .x = SSD(target + (0,0), ref)
+ *   .y = SSD(target + (1,0), ref)
+ *   .z = SSD(target + (2,0), ref)
+ *   .w = SSD(target + (3,0), ref)
+ *
+ * Unrolled with explicit constant offsets to avoid Adreno E031.50.31.01 compiler
+ * hoisting/miscompilation inside nested loops around OpImageBlockMatchGatherSSDQCOM.
+ */
+#extension GL_QCOM_image_processing2 : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_target_luma;
+layout(set = 0, binding = 1) uniform sampler2D u_ref_luma;
+layout(set = 0, binding = 2) uniform sampler2D u_depth_cur;
+layout(set = 0, binding = 3) uniform sampler2D u_depth_prev;
+layout(set = 0, binding = 4, rg16f) uniform writeonly image2D u_mv_out;
+/* Separate normal-sampled binding for gradient guard (QCOM forbids mixing normal sample on BlockMatch bindings). */
+layout(set = 0, binding = 5) uniform sampler2D u_target_grad;
+
+layout(push_constant) uniform PushConstants {
+    uvec2 image_size;
+    uvec2 block_size;       /* e.g. 4x4 */
+    uvec2 search_radius;    /* metadata (unrolled 16x16 window: dx in [-8,+7], dy in [-8,+7]) */
+    float max_ssd;          /* per-pixel normalized SSD confidence threshold */
+    float max_depth_delta;  /* normalized depth discontinuity threshold */
+    float max_text_grad;    /* cockpit high-frequency gradient guard */
+    uint  use_depth;        /* 0 = luma only, 1 = check depth discontinuity */
+    uint  raw_mode;         /* 0 = guarded MV, 1 = (norm_ssd, raw_ssd), 2 = unguarded MV */
+} pc;
+
+#define BM_TAP(DX, DY) \
+    do { \
+        ivec2 tb = clamp(ref_org + ivec2((DX), (DY)), ivec2(0), max_tgt); \
+        vec4 g = textureBlockMatchGatherSSDQCOM( \
+            u_target_luma, uvec2(tb), \
+            u_ref_luma, uvec2(ref_org), \
+            pc.block_size); \
+        if (g.x < best_ssd) { best_ssd = g.x; best_mv = ref_org - (tb + ivec2(0, 0)); } \
+        if (g.y < best_ssd) { best_ssd = g.y; best_mv = ref_org - (tb + ivec2(1, 0)); } \
+        if (g.z < best_ssd) { best_ssd = g.z; best_mv = ref_org - (tb + ivec2(2, 0)); } \
+        if (g.w < best_ssd) { best_ssd = g.w; best_mv = ref_org - (tb + ivec2(3, 0)); } \
+    } while (false)
+
+#define BM_ROW(DY) \
+    BM_TAP(-8, (DY)); BM_TAP(-4, (DY)); BM_TAP(0, (DY)); BM_TAP(4, (DY));
+
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy;
+    if (p.x >= pc.image_size.x || p.y >= pc.image_size.y)
+        return;
+
+    ivec2 ip = ivec2(p);
+    ivec2 max_tgt = max(ivec2(0), ivec2(pc.image_size) - ivec2(pc.block_size) - ivec2(4, 1));
+    ivec2 max_ref = max(ivec2(0), ivec2(pc.image_size) - ivec2(pc.block_size) - ivec2(1, 1));
+    ivec2 ref_org = clamp(ip, ivec2(0), max_ref);
+
+    float best_ssd = 1e30;
+    ivec2 best_mv = ivec2(0, 0);
+
+    BM_ROW(-8) BM_ROW(-7) BM_ROW(-6) BM_ROW(-5)
+    BM_ROW(-4) BM_ROW(-3) BM_ROW(-2) BM_ROW(-1)
+    BM_ROW( 0) BM_ROW( 1) BM_ROW( 2) BM_ROW( 3)
+    BM_ROW( 4) BM_ROW( 5) BM_ROW( 6) BM_ROW( 7)
+
+    float norm_ssd = best_ssd / max(1.0, float(pc.block_size.x * pc.block_size.y));
+
+    if (pc.raw_mode == 1u) {
+        imageStore(u_mv_out, ip, vec4(norm_ssd, best_ssd, 0.0, 0.0));
+        return;
+    }
+    if (pc.raw_mode == 2u) {
+        imageStore(u_mv_out, ip, vec4(vec2(best_mv), 0.0, 0.0));
+        return;
+    }
+
+    /* Guard 1: Normalized SSD confidence check */
+    if (norm_ssd > pc.max_ssd) {
+        imageStore(u_mv_out, ip, vec4(0.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    /* Guard 2: High-frequency cockpit text/bezel edge protection (symmetric 4-neighbor max gradient) */
+    vec2 inv_sz = 1.0 / vec2(pc.image_size);
+    vec2 uv = (vec2(p) + 0.5) * inv_sz;
+    float c0 = texture(u_target_grad, uv).r;
+    float cxp = texture(u_target_grad, uv + vec2(inv_sz.x, 0.0)).r;
+    float cxm = texture(u_target_grad, uv - vec2(inv_sz.x, 0.0)).r;
+    float cyp = texture(u_target_grad, uv + vec2(0.0, inv_sz.y)).r;
+    float cym = texture(u_target_grad, uv - vec2(0.0, inv_sz.y)).r;
+    float grad = max(max(abs(cxp - c0), abs(cxm - c0)), max(abs(cyp - c0), abs(cym - c0)));
+    if (grad > pc.max_text_grad) {
+        imageStore(u_mv_out, ip, vec4(0.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    /* Guard 3: Depth discontinuity / disocclusion fallback */
+    if (pc.use_depth != 0u) {
+        float d_cur = texture(u_depth_cur, uv).r;
+        vec2 tgt_uv = (vec2(ref_org - best_mv) + 0.5) * inv_sz;
+        float d_prev = texture(u_depth_prev, clamp(tgt_uv, vec2(0.0), vec2(1.0))).r;
+        if (abs(d_cur - d_prev) > pc.max_depth_delta) {
+            imageStore(u_mv_out, ip, vec4(0.0, 0.0, 0.0, 0.0));
+            return;
+        }
+    }
+
+    imageStore(u_mv_out, ip, vec4(vec2(best_mv), 0.0, 0.0));
+}

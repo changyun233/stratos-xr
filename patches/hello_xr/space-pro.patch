@@ -1,13 +1,36 @@
 --- a/main.cpp
 +++ b/main.cpp
-@@ -289,7 +289,16 @@
+@@ -118,6 +118,11 @@
+
+     try {
+         options.ParseStrings();
++#ifdef _WIN32
++        if (getenv("STRATOS_XR_AHB") && !strcmp(getenv("STRATOS_XR_AHB"), "1") &&
++            !getenv("STRATOS_XR_STEREO_PROBE"))
++            options.Parsed.ViewConfigType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_QUAD_VARJO;
++#endif
+     } catch (std::invalid_argument& ia) {
+         Log::Write(Log::Level::Error, ia.what());
+         ShowHelp();
+@@ -289,7 +294,27 @@
  }
  #else
  int main(int argc, char* argv[]) {
 +    if (!freopen("C:\\stratos-xr\\vr\\hello.txt", "w", stdout)) return 2;
 +    std::cout << std::unitbuf;
 +    std::clog.rdbuf(std::cout.rdbuf());
-+    SetEnvironmentVariableA("XR_RUNTIME_JSON", "C:\\stratos-xr\\vr\\meter.json");
++    const bool direct = getenv("STRATOS_XR_AHB") && !strcmp(getenv("STRATOS_XR_AHB"), "1");
++    SetEnvironmentVariableA("XR_RUNTIME_JSON", direct ? "C:\\stratos-xr\\vr\\stratos_xr.json" : "C:\\stratos-xr\\vr\\meter.json");
++    std::cout << "hello_xr runtime=" << (direct ? "stratos_xr" : "meter") << std::endl;
++    freopen("C:\\stratos-xr\\vr\\loader.txt", "w", stderr);
++    if (direct && getenv("STRATOS_XR_WAIT_REGISTRY")) {
++        // Wine's elevated loader ignores XR_RUNTIME_JSON. The launcher sets and verifies HKLM first.
++        for (unsigned retry = 0; retry < 200; ++retry) {
++            if (GetFileAttributesA("C:\\stratos-xr\\vr\\direct\\registry-ready") != INVALID_FILE_ATTRIBUTES) break;
++            if (retry == 199) return 3;
++            Sleep(100);
++        }
++    }
      try {
 +        // Exit only this probe if the runtime blocks in a frame call.
 +        std::thread([] {
@@ -17,10 +40,10 @@
          // Parse command-line arguments into Options.
          std::shared_ptr<Options> options = std::make_shared<Options>();
          if (!UpdateOptionsFromCommandLine(*options, argc, argv)) {
-@@ -298,15 +307,9 @@
- 
+@@ -298,15 +323,9 @@
+
          std::shared_ptr<PlatformData> data = std::make_shared<PlatformData>();
- 
+
 -        // Spawn a thread to wait for a keypress
 -        static bool quitKeyPressed = false;
 -        auto exitPollingThread = std::thread{[] {
@@ -36,17 +59,17 @@
          bool requestRestart = false;
          do {
              // Create platform-specific implementation.
-@@ -331,6 +334,7 @@
+@@ -331,6 +350,7 @@
              program->CreateSwapchains();
- 
+
              while (!quitKeyPressed) {
 +                if (std::chrono::steady_clock::now() >= deadline) break;
                  bool exitRenderLoop = false;
                  program->PollEvents(&exitRenderLoop, &requestRestart);
                  if (exitRenderLoop) {
-@@ -338,7 +342,11 @@
+@@ -338,7 +358,11 @@
                  }
- 
+
                  if (program->IsSessionRunning()) {
 +                    static bool first=true;
 +                    if(first) std::cout<<"PollActions"<<std::endl;
@@ -56,42 +79,64 @@
                      program->RenderFrame();
                  } else {
                      // Throttle loop since xrWaitFrame won't be called.
-@@ -346,6 +354,7 @@
+@@ -346,6 +370,7 @@
                  }
              }
- 
+
 +            std::cout << "ending test" << std::endl;
          } while (!quitKeyPressed && requestRestart);
- 
+
          return 0;
 --- a/d3d_common.cpp
 +++ b/d3d_common.cpp
 @@ -9,7 +9,7 @@
- 
+
  #include <common/xr_linear.h>
  #include <DirectXColors.h>
 -#include <D3Dcompiler.h>
 +#include <d3dcompiler.h>
- 
+
  #include "d3d_common.h"
- 
+
 --- a/graphicsplugin_d3d12.cpp
 +++ b/graphicsplugin_d3d12.cpp
 @@ -12,7 +12,7 @@
- 
+
  #include <common/xr_linear.h>
  #include <DirectXColors.h>
 -#include <D3Dcompiler.h>
 +#include <d3dcompiler.h>
- 
+
  #include "d3d_common.h"
- 
+
 --- a/openxr_program.cpp
 +++ b/openxr_program.cpp
+@@ -187,6 +187,8 @@
+         std::transform(graphicsExtensions.begin(), graphicsExtensions.end(), std::back_inserter(extensions),
+                        [](const std::string& ext) { return ext.c_str(); });
+
++        if (m_options->Parsed.ViewConfigType == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_QUAD_VARJO)
++            extensions.push_back("XR_VARJO_quad_views");
+         XrInstanceCreateInfo createInfo{XR_TYPE_INSTANCE_CREATE_INFO};
+         createInfo.next = m_platformPlugin->GetInstanceCreateExtension();
+         createInfo.enabledExtensionCount = (uint32_t)extensions.size();
+@@ -592,10 +594,8 @@
+                                          systemProperties.trackingProperties.orientationTracking == XR_TRUE ? "True" : "False",
+                                          systemProperties.trackingProperties.positionTracking == XR_TRUE ? "True" : "False"));
+
+-        // Note: No other view configurations exist at the time this code was written. If this
+-        // condition is not met, the project will need to be audited to see how support should be
+-        // added.
+-        CHECK_MSG(m_options->Parsed.ViewConfigType == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
++        CHECK_MSG(m_options->Parsed.ViewConfigType == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO ||
++                      m_options->Parsed.ViewConfigType == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_QUAD_VARJO,
+                   "Unsupported view configuration type");
+
+         // Query and cache view configuration views.
 @@ -644,6 +644,8 @@
                             Fmt("Creating swapchain for view %d with dimensions Width=%d Height=%d SampleCount=%d", i,
                                 vp.recommendedImageRectWidth, vp.recommendedImageRectHeight, vp.recommendedSwapchainSampleCount));
- 
+
 +                CHECK(vp.recommendedImageRectWidth > 0 && vp.recommendedImageRectWidth <= 1440);
 +                CHECK(vp.recommendedImageRectHeight > 0 && vp.recommendedImageRectHeight <= 1440);
                  // Create the swapchain.
@@ -100,20 +145,20 @@
 @@ -862,14 +864,17 @@
          }
      }
- 
+
 +    bool headMoved = false;
      void RenderFrame() override {
          CHECK(m_session != XR_NULL_HANDLE);
- 
+
          XrFrameWaitInfo frameWaitInfo{XR_TYPE_FRAME_WAIT_INFO};
          XrFrameState frameState{XR_TYPE_FRAME_STATE};
 +        { static bool first = true; if (first) std::cout << "xrWaitFrame" << std::endl; first = false; }
          CHECK_XRCMD(xrWaitFrame(m_session, &frameWaitInfo, &frameState));
- 
+
          XrFrameBeginInfo frameBeginInfo{XR_TYPE_FRAME_BEGIN_INFO};
 +        { static bool first = true; if (first) std::cout << "xrBeginFrame" << std::endl; first = false; }
          CHECK_XRCMD(xrBeginFrame(m_session, &frameBeginInfo));
- 
+
          std::vector<XrCompositionLayerBaseHeader*> layers;
 @@ -886,7 +891,27 @@
          frameEndInfo.environmentBlendMode = m_options->Parsed.EnvironmentBlendMode;
@@ -141,12 +186,12 @@
 +                        frames, layer.viewCount, ms ? 1000.0 * n / ms : 0, pct(50), pct(95), pct(99), int(headMoved)));
 +        }
      }
- 
+
      bool RenderLayer(XrTime predictedDisplayTime, std::vector<XrCompositionLayerProjectionView>& projectionLayerViews,
 @@ -902,8 +927,10 @@
          viewLocateInfo.displayTime = predictedDisplayTime;
          viewLocateInfo.space = m_appSpace;
- 
+
 +        { static bool first = true; if (first) std::cout << "xrLocateViews" << std::endl; first = false; }
          res = xrLocateViews(m_session, &viewLocateInfo, &viewState, viewCapacityInput, &viewCountOutput, m_views.data());
          CHECK_XRRESULT(res, "xrLocateViews");
@@ -157,37 +202,37 @@
 @@ -913,6 +940,11 @@
          CHECK(viewCountOutput == m_configViews.size());
          CHECK(viewCountOutput == m_swapchains.size());
- 
-+        CHECK(viewCountOutput == 2);
+
++        CHECK(viewCountOutput == (m_options->Parsed.ViewConfigType == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_QUAD_VARJO ? 4u : 2u));
 +        const auto& orientation = m_views[0].pose.orientation;
 +        static const XrQuaternionf first = orientation;
 +        const float dot = first.x*orientation.x + first.y*orientation.y + first.z*orientation.z + first.w*orientation.w;
 +        if (std::abs(dot) < 0.9998f) headMoved = true;
          projectionLayerViews.resize(viewCountOutput);
- 
+
          // For each locatable space that we want to visualize, render a 25cm cube.
 @@ -963,10 +995,12 @@
              XrSwapchainImageAcquireInfo acquireInfo{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
- 
+
              uint32_t swapchainImageIndex;
 +            { static bool first = true; if (first) std::cout << "xrAcquireSwapchainImage" << std::endl; first = false; }
              CHECK_XRCMD(xrAcquireSwapchainImage(viewSwapchain.handle, &acquireInfo, &swapchainImageIndex));
- 
+
              XrSwapchainImageWaitInfo waitInfo{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
              waitInfo.timeout = XR_INFINITE_DURATION;
 +            { static bool first = true; if (first) std::cout << "xrWaitSwapchainImage" << std::endl; first = false; }
              CHECK_XRCMD(xrWaitSwapchainImage(viewSwapchain.handle, &waitInfo));
- 
+
              projectionLayerViews[i] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
 @@ -977,9 +1011,11 @@
              projectionLayerViews[i].subImage.imageRect.extent = {viewSwapchain.width, viewSwapchain.height};
- 
+
              const XrSwapchainImageBaseHeader* const swapchainImage = m_swapchainImages[viewSwapchain.handle][swapchainImageIndex];
 +            { static bool first = true; if (first) std::cout << "RenderView" << std::endl; first = false; }
              m_graphicsPlugin->RenderView(projectionLayerViews[i], swapchainImage, m_colorSwapchainFormat, cubes);
- 
+
              XrSwapchainImageReleaseInfo releaseInfo{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
 +            { static bool first = true; if (first) std::cout << "xrReleaseSwapchainImage" << std::endl; first = false; }
              CHECK_XRCMD(xrReleaseSwapchainImage(viewSwapchain.handle, &releaseInfo));
          }
- 
+

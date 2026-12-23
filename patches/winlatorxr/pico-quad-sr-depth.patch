@@ -1,0 +1,861 @@
+--- a/app/src/main/cpp/CMakeLists.txt	2026-12-24 00:24:54.109158573 +0800
++++ b/app/src/main/cpp/CMakeLists.txt	2026-12-24 00:25:43.562756235 +0800
+@@ -38,11 +38,14 @@
+         xr/math.c
+         xr/oneeuro.c
+         xr/xr_prime_pin.c
++        xr/stratos_quad_sgsr1.c
++        xr/qcom_spacewarp_mv.c
+         xr/renderer.c
+ )
+
+ target_link_libraries(xr
+         log
++        dl
+         openxr_loader
+         EGL
+         GLESv3
+--- a/app/src/main/cpp/xr/engine.h	2026-12-24 00:24:54.086024074 +0800
++++ b/app/src/main/cpp/xr/engine.h	2026-12-24 00:56:26.888589468 +0800
+@@ -42,7 +42,7 @@
+ };
+ enum
+ {
+-  XrMaxLayerCount = 9  // 5 of the app's, plus the direct transport's quads
++  XrMaxLayerCount = 12  // env + glow + 2 quad-view projections + 4 quads + overlay + margin
+ };
+ enum
+ {
+@@ -60,6 +60,9 @@
+   PLATFORM_EXTENSION_LAYER_SETTINGS,
+   PLATFORM_EXTENSION_EQUIRECT,
+   PLATFORM_EXTENSION_VISIBILITY_MASK,
++  PLATFORM_EXTENSION_DEPTH,
++  PLATFORM_EXTENSION_EYE_GAZE,
++  PLATFORM_EXTENSION_SPACE_WARP,
+   PLATFORM_MAX
+ };
+
+@@ -106,3 +109,11 @@
+ void XrEngineEnter(struct XrEngine* engine);
+ void XrEngineLeave(struct XrEngine* engine);
+ void XrEngineWaitForFrame(struct XrEngine* engine);
++int XrEngineGetGazeShmFd(void);
++/* Luna eye gaze (XR_EXT_eye_gaze_interaction). Create BEFORE the input module's single
++ * xrAttachSessionActionSets, attach XrEngineEyeGazeActionSet() with it, then create the space. */
++bool XrEngineEyeGazeCreateActions(struct XrEngine* engine);
++XrActionSet XrEngineEyeGazeActionSet(void);
++void XrEngineEyeGazeCreateSpace(struct XrEngine* engine);
++void XrEngineEyeGazeDestroy(void);
++void XrEngineUpdateGazeShm(struct XrEngine* engine);
+--- a/app/src/main/cpp/xr/engine.c	2026-12-24 00:24:54.107388847 +0800
++++ b/app/src/main/cpp/xr/engine.c	2026-12-24 00:56:41.013642240 +0800
+@@ -18,10 +18,51 @@
+  */
+
+ #include "engine.h"
++#include "wxr_direct_v3.h"
+
+ #include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
++#include <sys/mman.h>
++#include <sys/syscall.h>
++#include <fcntl.h>
++
++#ifndef MFD_CLOEXEC
++#define MFD_CLOEXEC 0x0001U
++#endif
++#ifndef XR_FB_SPACE_WARP_EXTENSION_NAME
++#define XR_FB_SPACE_WARP_EXTENSION_NAME "XR_FB_space_warp"
++#endif
++
++static int g_gaze_shm_fd = -1;
++static struct stratos_xr_gaze_shm* g_gaze_shm = NULL;
++
++static void ensure_gaze_shm(void) {
++    if (g_gaze_shm != NULL) return;
++#ifdef __NR_memfd_create
++    int fd = (int)syscall(__NR_memfd_create, "stratos_xr_gaze", MFD_CLOEXEC);
++#else
++    int fd = -1;
++#endif
++    if (fd < 0) return;
++    if (ftruncate(fd, (off_t)sizeof(struct stratos_xr_gaze_shm)) != 0) {
++        close(fd);
++        return;
++    }
++    void* map = mmap(NULL, sizeof(struct stratos_xr_gaze_shm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    if (map == MAP_FAILED) {
++        close(fd);
++        return;
++    }
++    memset(map, 0, sizeof(struct stratos_xr_gaze_shm));
++    g_gaze_shm = (struct stratos_xr_gaze_shm*)map;
++    g_gaze_shm_fd = fd;
++}
++
++int XrEngineGetGazeShmFd(void) {
++    ensure_gaze_shm();
++    return g_gaze_shm_fd;
++}
+
+ static bool XrEngineHasExtension(const XrExtensionProperties* available, uint32_t count, const char* name)
+ {
+@@ -121,6 +162,18 @@
+                     engine->PlatformFlag[PLATFORM_EXTENSION_VISIBILITY_MASK] = true;
+                     extensions[count++] = XR_KHR_VISIBILITY_MASK_EXTENSION_NAME;
+                 }
++                if (XrEngineHasExtension(available, available_count, XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME)) {
++                    engine->PlatformFlag[PLATFORM_EXTENSION_DEPTH] = true;
++                    extensions[count++] = XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME;
++                }
++                if (XrEngineHasExtension(available, available_count, XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME)) {
++                    engine->PlatformFlag[PLATFORM_EXTENSION_EYE_GAZE] = true;
++                    extensions[count++] = XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME;
++                }
++                if (XrEngineHasExtension(available, available_count, XR_FB_SPACE_WARP_EXTENSION_NAME)) {
++                    engine->PlatformFlag[PLATFORM_EXTENSION_SPACE_WARP] = true;
++                    extensions[count++] = XR_FB_SPACE_WARP_EXTENSION_NAME;
++                }
+             }
+             free(available);
+         }
+@@ -257,6 +310,7 @@
+ {
+     if (engine->Session)
+     {
++        XrEngineEyeGazeDestroy();
+         OXR(xrDestroySpace(engine->HeadSpace));
+         // StageSpace is optional.
+         if (engine->StageSpace != XR_NULL_HANDLE)
+@@ -283,4 +337,166 @@
+     OXR(xrWaitFrame(engine->Session, &wait_frame_info, &frame_state));
+     engine->PredictedDisplayTime = frame_state.predictedDisplayTime;
+     engine->PredictedDisplayPeriod = frame_state.predictedDisplayPeriod;
++    /* The gaze/head sample is published from XrInputUpdate, right after xrSyncActions. */
++}
++
++/* ------------------------------------------------------------------------
++ * Luna eye gaze (XR_EXT_eye_gaze_interaction): one internal action set holding a single pose
++ * action bound to /user/eyes_ext/input/gaze_ext/pose. The set is created before the input
++ * module's ONE xrAttachSessionActionSets call and attached together with it (a session accepts
++ * only a single attach), then synced with the controller set every frame.
++ * Every failure path degrades to gaze_valid = 0 (centre foveation on the container side).
++ * ------------------------------------------------------------------------ */
++static XrActionSet g_eye_gaze_set = XR_NULL_HANDLE;
++static XrAction g_eye_gaze_action = XR_NULL_HANDLE;
++static XrSpace g_eye_gaze_space = XR_NULL_HANDLE;
++static bool g_has_eye_gaze_ext = false;
++static uint32_t g_gaze_sync_frames = 0;
++
++bool XrEngineEyeGazeCreateActions(struct XrEngine* engine)
++{
++    g_has_eye_gaze_ext = false;
++    g_eye_gaze_set = XR_NULL_HANDLE;
++    g_eye_gaze_action = XR_NULL_HANDLE;
++    g_eye_gaze_space = XR_NULL_HANDLE;
++    if (!engine->PlatformFlag[PLATFORM_EXTENSION_EYE_GAZE] || engine->Session == XR_NULL_HANDLE)
++        return false;
++
++    // The extension can be advertised on a system without eye tracking hardware.
++    XrSystemEyeGazeInteractionPropertiesEXT gaze_props = {XR_TYPE_SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT};
++    XrSystemProperties system_props = {XR_TYPE_SYSTEM_PROPERTIES};
++    system_props.next = &gaze_props;
++    if (XR_FAILED(xrGetSystemProperties(engine->Instance, engine->SystemId, &system_props)) ||
++        !gaze_props.supportsEyeGazeInteraction) {
++        __android_log_print(ANDROID_LOG_INFO, "StratosXR", "eye gaze: system reports no eye tracking, centre foveation");
++        return false;
++    }
++
++    XrActionSetCreateInfo set_info = {XR_TYPE_ACTION_SET_CREATE_INFO};
++    strcpy(set_info.actionSetName, "stratos_eye_gaze_set");
++    strcpy(set_info.localizedActionSetName, "Stratos eye gaze");
++    set_info.priority = 0;
++    if (XR_FAILED(xrCreateActionSet(engine->Instance, &set_info, &g_eye_gaze_set))) {
++        g_eye_gaze_set = XR_NULL_HANDLE;
++        return false;
++    }
++
++    XrActionCreateInfo action_info = {XR_TYPE_ACTION_CREATE_INFO};
++    action_info.actionType = XR_ACTION_TYPE_POSE_INPUT;
++    strcpy(action_info.actionName, "stratos_eye_gaze_pose");
++    strcpy(action_info.localizedActionName, "Stratos eye gaze pose");
++    if (XR_FAILED(xrCreateAction(g_eye_gaze_set, &action_info, &g_eye_gaze_action))) {
++        xrDestroyActionSet(g_eye_gaze_set);
++        g_eye_gaze_set = XR_NULL_HANDLE;
++        g_eye_gaze_action = XR_NULL_HANDLE;
++        return false;
++    }
++
++    XrPath profile_path = XR_NULL_PATH, binding_path = XR_NULL_PATH;
++    XrActionSuggestedBinding binding;
++    XrInteractionProfileSuggestedBinding suggested = {XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
++    bool ok = XR_SUCCEEDED(xrStringToPath(engine->Instance, "/interaction_profiles/ext/eye_gaze_interaction", &profile_path)) &&
++              XR_SUCCEEDED(xrStringToPath(engine->Instance, "/user/eyes_ext/input/gaze_ext/pose", &binding_path));
++    if (ok) {
++        binding.action = g_eye_gaze_action;
++        binding.binding = binding_path;
++        suggested.interactionProfile = profile_path;
++        suggested.suggestedBindings = &binding;
++        suggested.countSuggestedBindings = 1;
++        ok = XR_SUCCEEDED(xrSuggestInteractionProfileBindings(engine->Instance, &suggested));
++    }
++    if (!ok) {
++        xrDestroyActionSet(g_eye_gaze_set);
++        g_eye_gaze_set = XR_NULL_HANDLE;
++        g_eye_gaze_action = XR_NULL_HANDLE;
++        __android_log_print(ANDROID_LOG_INFO, "StratosXR", "eye gaze: binding rejected, centre foveation");
++        return false;
++    }
++    g_has_eye_gaze_ext = true;
++    return true;
++}
++
++XrActionSet XrEngineEyeGazeActionSet(void)
++{
++    return g_has_eye_gaze_ext ? g_eye_gaze_set : XR_NULL_HANDLE;
++}
++
++// Call AFTER the (single) xrAttachSessionActionSets that included XrEngineEyeGazeActionSet().
++void XrEngineEyeGazeCreateSpace(struct XrEngine* engine)
++{
++    if (!g_has_eye_gaze_ext || g_eye_gaze_action == XR_NULL_HANDLE || g_eye_gaze_space != XR_NULL_HANDLE)
++        return;
++    XrActionSpaceCreateInfo space_info = {XR_TYPE_ACTION_SPACE_CREATE_INFO};
++    space_info.action = g_eye_gaze_action;
++    space_info.subactionPath = XR_NULL_PATH;
++    space_info.poseInActionSpace.orientation.w = 1.0f;
++    if (XR_FAILED(xrCreateActionSpace(engine->Session, &space_info, &g_eye_gaze_space))) {
++        g_eye_gaze_space = XR_NULL_HANDLE;
++        g_has_eye_gaze_ext = false;
++    }
++}
++
++void XrEngineEyeGazeDestroy(void)
++{
++    if (g_eye_gaze_space != XR_NULL_HANDLE) xrDestroySpace(g_eye_gaze_space);
++    g_eye_gaze_space = XR_NULL_HANDLE;
++    // Actions/sets are children of the instance; the session is gone or going, so only drop our handles.
++    g_eye_gaze_action = XR_NULL_HANDLE;
++    g_eye_gaze_set = XR_NULL_HANDLE;
++    g_has_eye_gaze_ext = false;
++}
++
++// Publish head pose + Luna gaze (both in the VIEW space frame for gaze) to the seqlock page.
++// Call once per frame, after xrSyncActions.
++void XrEngineUpdateGazeShm(struct XrEngine* engine)
++{
++    ensure_gaze_shm();
++    if (g_gaze_shm == NULL) return;
++
++    struct stratos_xr_gaze_shm sample;
++    memset(&sample, 0, sizeof(sample));
++    sample.session_active = 1u;
++    sample.predicted_display_time = engine->PredictedDisplayTime;
++    sample.display_period = engine->PredictedDisplayPeriod;
++    sample.refresh_hz_x100 = engine->PredictedDisplayPeriod > 0
++        ? (uint32_t)(100000000000.0 / (double)engine->PredictedDisplayPeriod) : 9000u;
++    sample.ipd_meters = 0.064f;
++    sample.head_orientation[3] = 1.0f;
++    sample.gaze_orientation[3] = 1.0f;
++
++    if (engine->HeadSpace != XR_NULL_HANDLE && engine->CurrentSpace != XR_NULL_HANDLE) {
++        XrSpaceLocation loc = { XR_TYPE_SPACE_LOCATION };
++        if (XR_SUCCEEDED(xrLocateSpace(engine->HeadSpace, engine->CurrentSpace,
++                                       engine->PredictedDisplayTime, &loc)) &&
++            (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) {
++            sample.head_orientation[0] = loc.pose.orientation.x;
++            sample.head_orientation[1] = loc.pose.orientation.y;
++            sample.head_orientation[2] = loc.pose.orientation.z;
++            sample.head_orientation[3] = loc.pose.orientation.w;
++            sample.head_position[0] = loc.pose.position.x;
++            sample.head_position[1] = loc.pose.position.y;
++            sample.head_position[2] = loc.pose.position.z;
++        }
++    }
++
++    if (g_has_eye_gaze_ext && g_eye_gaze_space != XR_NULL_HANDLE && engine->HeadSpace != XR_NULL_HANDLE) {
++        // Gaze relative to the VIEW (head) space: that is the frame the foveal inset is shifted in.
++        XrSpaceLocation gaze_loc = { XR_TYPE_SPACE_LOCATION };
++        XrResult r = xrLocateSpace(g_eye_gaze_space, engine->HeadSpace, engine->PredictedDisplayTime, &gaze_loc);
++        if (XR_SUCCEEDED(r) && (gaze_loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) {
++            sample.gaze_valid = 1u;
++            sample.gaze_orientation[0] = gaze_loc.pose.orientation.x;
++            sample.gaze_orientation[1] = gaze_loc.pose.orientation.y;
++            sample.gaze_orientation[2] = gaze_loc.pose.orientation.z;
++            sample.gaze_orientation[3] = gaze_loc.pose.orientation.w;
++            sample.gaze_position[0] = gaze_loc.pose.position.x;
++            sample.gaze_position[1] = gaze_loc.pose.position.y;
++            sample.gaze_position[2] = gaze_loc.pose.position.z;
++        }
++        if ((g_gaze_sync_frames++ % 600u) == 0u) {
++            __android_log_print(ANDROID_LOG_INFO, "StratosXR", "eye gaze: locate=%d flags=0x%x valid=%u",
++                                (int)r, (unsigned)gaze_loc.locationFlags, sample.gaze_valid);
++        }
++    }
++    stratos_gaze_shm_write(g_gaze_shm, &sample);
+ }
+--- a/app/src/main/cpp/xr/direct.h	2026-12-24 00:24:54.088048635 +0800
++++ b/app/src/main/cpp/xr/direct.h	2026-12-24 00:25:43.581756132 +0800
+@@ -40,6 +40,7 @@
+ #define WXR_DIRECT_MAX_VIEWS 2
+ #define WXR_DIRECT_MAX_QUADS 4
+ #define WXR_DIRECT_MAX_FDS (WXR_DIRECT_MAX_VIEWS + WXR_DIRECT_MAX_QUADS)
++#define WXR_DIRECT_QUAD_MAX_VIEWS 4
+
+ enum wxr_direct_type {
+     WXR_DIRECT_HELLO  = 1,
+--- a/app/src/main/cpp/xr/direct.c
++++ b/app/src/main/cpp/xr/direct.c
+@@ -27,6 +27,9 @@
+ #include "direct_app.h"
+ #include "framebuffer.h"
+ #include "math.h"
++#include "wxr_direct_v3.h"
++#include "stratos_quad_sgsr1.h"
++#include "qcom_spacewarp_mv.h"
+
+ #include <EGL/egl.h>
+ #include <EGL/eglext.h>
+@@ -54,6 +57,7 @@
+  * render thread. Entries of an older generation are released there too. */
+ static struct buffer {
+     uint32_t slot, layer, generation;
++    uint32_t width, height;     /* the AHardwareBuffer's real size (v3 views are sub-rects of it) */
+     AHardwareBuffer* buffer;
+     EGLImageKHR image;
+     GLuint texture, fbo;
+@@ -63,10 +67,22 @@
+
+ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+ static struct wxr_direct_frame g_frame;
+-static int g_frame_fds[WXR_DIRECT_MAX_FDS];
++static int g_frame_fds[WXR_DIRECT_V3_MAX_FDS];
+ static int g_frame_fd_count;
+ static bool g_has_frame;
+ static double g_frame_time;
++static struct wxr_v3_frame g_v3_frame;
++static bool g_has_v3_frame;
++static bool g_v3_shown_valid;
++static unsigned g_v3_draws, g_v3_submissions;
++static double g_v3_window;
++static unsigned g_v3_window_draws;
++static float g_v3_fps;
++static int g_v3_conn = -1;
++static void send_v3_release(uint64_t frame_id, uint32_t ring_index, int rel_fd);
++static struct stratos_quad_sgsr1_prog g_sgsr1;
++static bool g_sgsr1_init_done;
++static struct stratos_qcom_mv_ctx* g_qcom_mv;
+
+ static XrSpace (*g_resolve_space)(uint64_t);
+
+@@ -100,6 +116,8 @@
+         memset(b, 0, sizeof(*b));
+         b->slot = msg->slot;
+         b->layer = msg->layer;
++        b->width = msg->width;
++        b->height = msg->height;
+         b->generation = g_generation;
+         b->buffer = buffer;
+     } else {
+@@ -163,13 +181,17 @@
+         struct wxr_direct_hello hello;
+         struct wxr_direct_buffer buffer;
+         struct wxr_direct_frame frame;
++        struct wxr_v3_hello v3_hello;
++        struct wxr_v3_buffer v3_buffer;
++        struct wxr_v3_frame v3_frame;
+     } msg;
+-    char control[CMSG_SPACE(sizeof(int) * WXR_DIRECT_MAX_FDS)];
++    char control[CMSG_SPACE(sizeof(int) * WXR_DIRECT_V3_MAX_FDS)];
++    bool is_v3 = false;
+
+     for (;;) {
+         struct iovec iov = { &msg, sizeof(msg) };
+         struct msghdr hdr = { 0 };
+-        int fds[WXR_DIRECT_MAX_FDS], fd_count = 0;
++        int fds[WXR_DIRECT_V3_MAX_FDS], fd_count = 0;
+         ssize_t size;
+
+         hdr.msg_iov = &iov;
+@@ -185,9 +207,97 @@
+             for (int i = 0; i < n; i++) {
+                 int fd;
+                 memcpy(&fd, CMSG_DATA(c) + i * sizeof(int), sizeof(int));
+-                if (fd_count < WXR_DIRECT_MAX_FDS) fds[fd_count++] = fd;
++                if (fd_count < WXR_DIRECT_V3_MAX_FDS) fds[fd_count++] = fd;
+                 else close(fd);
+             }
++        }
++
++        if (size == (ssize_t)sizeof(msg.v3_hello) && msg.v3_hello.hdr.version == WXR_DIRECT_V3_VERSION &&
++            msg.v3_hello.hdr.type == WXR_DIRECT_V3_HELLO) {
++            is_v3 = true;
++            pthread_mutex_lock(&g_lock);
++            g_v3_conn = conn;
++            g_v3_draws = g_v3_submissions = g_v3_window_draws = 0;
++            g_v3_window = now_ms();
++            g_v3_fps = 0;
++            g_v3_shown_valid = false;
++            pthread_mutex_unlock(&g_lock);
++            int shm_fd = XrEngineGetGazeShmFd();
++            struct wxr_v3_welcome welcome = {
++                .hdr = { WXR_DIRECT_V3_WELCOME, WXR_DIRECT_V3_VERSION,
++                         sizeof(welcome) - sizeof(welcome.hdr), 0 },
++                .has_gaze_shm = shm_fd >= 0 ? 1u : 0u,
++                .display_width = 3840u,
++                .display_height = 3552u,
++                .reserved = 0u,
++            };
++            char wctrl[CMSG_SPACE(sizeof(int))];
++            struct iovec wiov = { &welcome, sizeof(welcome) };
++            struct msghdr whdr = { 0 };
++            whdr.msg_iov = &wiov;
++            whdr.msg_iovlen = 1;
++            if (shm_fd >= 0) {
++                memset(wctrl, 0, sizeof(wctrl));
++                whdr.msg_control = wctrl;
++                whdr.msg_controllen = sizeof(wctrl);
++                struct cmsghdr* wc = CMSG_FIRSTHDR(&whdr);
++                wc->cmsg_level = SOL_SOCKET;
++                wc->cmsg_type = SCM_RIGHTS;
++                wc->cmsg_len = CMSG_LEN(sizeof(int));
++                memcpy(CMSG_DATA(wc), &shm_fd, sizeof(int));
++            }
++            sendmsg(conn, &whdr, MSG_NOSIGNAL);
++            LOG("v3 bridge connected: pid %u (gaze_shm=%u)", msg.v3_hello.pid, welcome.has_gaze_shm);
++            for (int i = 0; i < fd_count; i++) close(fds[i]);
++            continue;
++        }
++        if (is_v3 && size == (ssize_t)sizeof(msg.v3_buffer) &&
++            msg.v3_buffer.hdr.type == WXR_DIRECT_V3_BUFFER) {
++            AHardwareBuffer* buffer = NULL;
++            if (AHardwareBuffer_recvHandleFromUnixSocket(conn, &buffer) || !buffer) {
++                LOG("v3 slot %u layer %u: AHB did not arrive", msg.v3_buffer.slot, msg.v3_buffer.layer);
++                for (int i = 0; i < fd_count; i++) close(fds[i]);
++                return;
++            }
++            struct wxr_direct_buffer bmsg = {
++                { WXR_DIRECT_BUFFER, sizeof(bmsg) },
++                msg.v3_buffer.slot, msg.v3_buffer.layer,
++                msg.v3_buffer.width, msg.v3_buffer.height,
++            };
++            add_buffer(&bmsg, buffer);
++            for (int i = 0; i < fd_count; i++) close(fds[i]);
++            continue;
++        }
++        if (is_v3 && size == (ssize_t)sizeof(msg.v3_frame) &&
++            msg.v3_frame.hdr.type == WXR_DIRECT_V3_FRAME) {
++            pthread_mutex_lock(&g_lock);
++            /* The bridge exports a single queue fence shared by all views. */
++            if ((hdr.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
++                msg.v3_frame.hdr.version != WXR_DIRECT_V3_VERSION ||
++                msg.v3_frame.ring_index >= WXR_DIRECT_V3_RING_SIZE ||
++                msg.v3_frame.fd_count != (uint32_t)fd_count || fd_count > 1) {
++                pthread_mutex_unlock(&g_lock);
++                for (int i = 0; i < fd_count; i++) close(fds[i]);
++                return;
++            }
++            if (g_has_v3_frame) {
++                /* No GL reads. Return the producer fence to protect its pending writes. */
++                send_v3_release(g_v3_frame.frame_id, g_v3_frame.ring_index,
++                                g_frame_fd_count ? g_frame_fds[0] : -1);
++                g_frame_fd_count = 0;
++            }
++            drop_frame_locked();
++            g_v3_frame = msg.v3_frame;
++            if (fd_count > 0) {
++                memcpy(g_frame_fds, fds, sizeof(int) * (size_t)fd_count);
++                g_frame_fd_count = fd_count;
++                fd_count = 0;
++            }
++            g_has_v3_frame = true;
++            g_frame_time = now_ms();
++            pthread_mutex_unlock(&g_lock);
++            for (int i = 0; i < fd_count; i++) close(fds[i]);
++            continue;
+         }
+
+         if (size < (ssize_t)sizeof(msg.header) || msg.header.size != (uint32_t)size) {
+@@ -250,6 +360,11 @@
+         int conn = accept4(server, NULL, NULL, SOCK_CLOEXEC);
+         if (conn < 0) continue;
+         serve(conn);
++        pthread_mutex_lock(&g_lock);
++        g_v3_conn = -1;
++        g_v3_shown_valid = false;
++        g_has_v3_frame = false;
++        pthread_mutex_unlock(&g_lock);
+         close(conn);
+         reset();  /* a new game process sends its buffers again */
+         LOG("bridge disconnected");
+@@ -700,12 +815,231 @@
+     bool recent;
+     pthread_mutex_lock(&g_lock);
+     recent = g_frame_time > 0 && now_ms() - g_frame_time < FRAME_TIMEOUT_MS;
++    bool v3 = g_v3_shown_valid;
+     pthread_mutex_unlock(&g_lock);
++    if (v3) return recent;
+     return recent && g_shown_valid && g_resolve_space &&
+            (!g_shown.view_count || g_resolve_space(g_shown.space) != XR_NULL_HANDLE);
+ }
+
+ float XrDirectFps(void)
+ {
+-    return XrDirectIsActive() ? g_fps : 0.0f;
+-}
++    if (!XrDirectIsActive()) return 0.0f;
++    pthread_mutex_lock(&g_lock);
++    float fps = g_v3_shown_valid ? g_v3_fps : g_fps;
++    pthread_mutex_unlock(&g_lock);
++    return fps;
++}
++
++static struct XrFramebuffer g_v3_eyes[WXR_DIRECT_V3_MAX_VIEWS];
++static int g_v3_eye_w[WXR_DIRECT_V3_MAX_VIEWS], g_v3_eye_h[WXR_DIRECT_V3_MAX_VIEWS];
++static struct wxr_v3_frame g_v3_shown;
++
++static bool ensure_v3_eye(XrSession session, uint32_t idx, int w, int h)
++{
++    if (w <= 0 || h <= 0 || idx >= WXR_DIRECT_V3_MAX_VIEWS) return false;
++    if (g_v3_eye_w[idx] == w && g_v3_eye_h[idx] == h) return true;
++    if (g_v3_eye_w[idx]) XrFramebufferDestroy(&g_v3_eyes[idx]);
++    g_v3_eye_w[idx] = g_v3_eye_h[idx] = 0;
++    if (!XrFramebufferCreate(&g_v3_eyes[idx], session, w, h)) return false;
++    g_v3_eye_w[idx] = w;
++    g_v3_eye_h[idx] = h;
++    return true;
++}
++
++static void send_v3_release(uint64_t frame_id, uint32_t ring_index, int rel_fd)
++{
++    if (g_v3_conn < 0) {
++        if (rel_fd >= 0) close(rel_fd);
++        return;
++    }
++    struct wxr_v3_release rel = {
++        .hdr = { WXR_DIRECT_V3_RELEASE, WXR_DIRECT_V3_VERSION, sizeof(rel) - sizeof(rel.hdr), 0 },
++        .frame_id = frame_id,
++        .ring_index = ring_index,
++        .has_sync_fd = rel_fd >= 0 ? 1u : 0u,
++        .status = 0u,
++        .reserved = 0u,
++    };
++    char ctrl[CMSG_SPACE(sizeof(int))];
++    struct iovec iov = { &rel, sizeof(rel) };
++    struct msghdr mh = { 0 };
++    mh.msg_iov = &iov;
++    mh.msg_iovlen = 1;
++    if (rel_fd >= 0) {
++        memset(ctrl, 0, sizeof(ctrl));
++        mh.msg_control = ctrl;
++        mh.msg_controllen = sizeof(ctrl);
++        struct cmsghdr* c = CMSG_FIRSTHDR(&mh);
++        c->cmsg_level = SOL_SOCKET;
++        c->cmsg_type = SCM_RIGHTS;
++        c->cmsg_len = CMSG_LEN(sizeof(int));
++        memcpy(CMSG_DATA(c), &rel_fd, sizeof(int));
++    }
++    if (sendmsg(g_v3_conn, &mh, MSG_NOSIGNAL | MSG_DONTWAIT) != sizeof(rel))
++        shutdown(g_v3_conn, SHUT_RDWR);
++    if (rel_fd >= 0) close(rel_fd);
++}
++
++void XrDirectV3Submitted(XrResult result, int layers)
++{
++    pthread_mutex_lock(&g_lock);
++    if (result != XR_SUCCESS)
++        LOG("v3 xrEndFrame failed: %d", (int)result);
++    else if (g_v3_shown_valid && (++g_v3_submissions == 1 || g_v3_submissions % 300 == 0))
++        LOG("v3 xrEndFrame success: submitted=%u drawn=%u frame=%llu projections=%d",
++            g_v3_submissions, g_v3_draws, (unsigned long long)g_v3_shown.frame_id, layers);
++    pthread_mutex_unlock(&g_lock);
++}
++
++int XrDirectBuildQuadLayers(XrSession session, XrSpace space,
++                            XrCompositionLayerProjection* layers_out,
++                            XrCompositionLayerProjectionView* views_out,
++                            uint32_t* out_sr_mode,
++                            uint32_t* out_interp_mode)
++{
++    struct wxr_v3_frame frame;
++    int fds[WXR_DIRECT_V3_MAX_FDS];
++    int fd_count = 0;
++    bool fresh = false, recent;
++
++    if (out_sr_mode) *out_sr_mode = WXR_SR_OFF;
++    if (out_interp_mode) *out_interp_mode = WXR_INTERP_NONE;
++    if (!load_egl() || space == XR_NULL_HANDLE) return 0;
++    pthread_mutex_lock(&g_lock);
++    bool active = g_v3_conn >= 0;
++    pthread_mutex_unlock(&g_lock);
++    if (!active) return 0;
++    if (!g_sgsr1_init_done) {
++        g_sgsr1_init_done = true;
++        stratos_quad_sgsr1_init(&g_sgsr1);
++    }
++    if (!g_qcom_mv && stratos_qcom_mv_env_enabled()) {
++        g_qcom_mv = stratos_qcom_mv_create(240, 222, 4, 8);
++    }
++
++    pthread_mutex_lock(&g_lock);
++    collect_locked();
++    recent = g_frame_time > 0 && now_ms() - g_frame_time < FRAME_TIMEOUT_MS;
++    if (g_has_v3_frame) {
++        frame = g_v3_frame;
++        fd_count = g_frame_fd_count;
++        if (fd_count > 0) memcpy(fds, g_frame_fds, sizeof(int) * (size_t)fd_count);
++        g_frame_fd_count = 0;
++        g_has_v3_frame = false;
++        fresh = true;
++    }
++    if (fresh) {
++        bool ok = g_sgsr1.program && (frame.view_count == 2u || frame.view_count == 4u);
++        struct buffer* src[WXR_DIRECT_V3_MAX_VIEWS] = { 0 };
++        for (uint32_t v = 0; ok && v < frame.view_count; v++) {
++            src[v] = find_buffer(frame.views[v].color_slot, frame.views[v].color_layer);
++            const int32_t *r = frame.views[v].rect;
++            ok = src[v] && r[0] >= 0 && r[1] >= 0 && r[2] > 0 && r[3] > 0 &&
++                 (uint32_t)r[0] + (uint32_t)r[2] <= src[v]->width &&
++                 (uint32_t)r[1] + (uint32_t)r[3] <= src[v]->height &&
++                 ensure_v3_eye(session, v, r[2], r[3]);
++            if (!ok) LOG("v3 unavailable view=%u slot=%u layer=%u rect=%d,%d %dx%d",
++                         v, frame.views[v].color_slot, frame.views[v].color_layer, r[0], r[1], r[2], r[3]);
++        }
++        EGLDisplay dpy = eglGetCurrentDisplay();
++        if (ok && fd_count) {
++            ok = stratos_egl_wait_acquire_fd(dpy, fds[0]) == 0;
++            fds[0] = -1;
++            if (!ok) {
++                LOG("v3 acquire fence failed");
++                shutdown(g_v3_conn, SHUT_RDWR);
++            }
++        }
++        if (ok) {
++            float feather = stratos_feather_frac_from_deg(STRATOS_DEFAULT_FEATHER_DEG, STRATOS_DEFAULT_INSET_FOV_DEG);
++            int use_sgsr = (frame.sr_mode == WXR_SR_SGSR1) ? 1 : 0;
++            for (uint32_t v = 0; v < frame.view_count; v++) {
++                struct XrFramebuffer *target = &g_v3_eyes[v];
++                XrSwapchainImageAcquireInfo acquire = { XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
++                XrSwapchainImageWaitInfo wait = { XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, NULL, XR_INFINITE_DURATION };
++                XrResult result = xrAcquireSwapchainImage(target->Handle, &acquire, &target->SwapchainIndex);
++                if (result == XR_SUCCESS) result = xrWaitSwapchainImage(target->Handle, &wait);
++                if (result != XR_SUCCESS) {
++                    LOG("v3 acquire/wait failed view=%u result=%d", v, result);
++                    ok = false;
++                    break;
++                }
++                XrFramebufferSetCurrent(target);
++                int opaque = (frame.views[v].is_foveal == 0u) ? 1 : 0;
++                /* A mono (arraySize 1) swapchain carries both eyes side by side in one buffer: rect is
++                 * the eye's sub-window of it, so the shader samples against the buffer's real size. */
++                int draw = stratos_quad_sgsr1_draw(&g_sgsr1, src[v]->texture,
++                                        src[v]->width ? (int)src[v]->width : abs(frame.views[v].rect[2]),
++                                        src[v]->height ? (int)src[v]->height : abs(frame.views[v].rect[3]),
++                                        frame.views[v].rect,
++                                        g_v3_eye_w[v], g_v3_eye_h[v],
++                                        use_sgsr,
++                                        opaque ? 0.0f : feather,
++                                        2.0f,
++                                        opaque);
++                GLenum error = glGetError();
++                XrSwapchainImageReleaseInfo release = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
++                result = xrReleaseSwapchainImage(target->Handle, &release);
++                if (draw || error || result != XR_SUCCESS) {
++                    LOG("v3 draw failed view=%u draw=%d gl=0x%x release=%d", v, draw, error, result);
++                    ok = false;
++                    break;
++                }
++            }
++            glBindFramebuffer(GL_FRAMEBUFFER, 0);
++            int rel_fd = stratos_egl_export_release_fd(dpy);
++            if (rel_fd < 0) glFinish(); /* only on native fence export failure */
++            send_v3_release(frame.frame_id, frame.ring_index, rel_fd);
++            g_v3_shown_valid = ok;
++            if (ok) {
++                g_v3_shown = frame;
++                double now = now_ms();
++                g_v3_window_draws++;
++                if (now - g_v3_window >= 1000.0) {
++                    g_v3_fps = (float)(1000.0 * g_v3_window_draws / (now - g_v3_window));
++                    g_v3_window = now;
++                    g_v3_window_draws = 0;
++                }
++                if (++g_v3_draws == 1 || g_v3_draws % 300 == 0)
++                    LOG("v3 draw success: drawn=%u frame=%llu views=%u eye0=%dx%d acquire=%d release=%d fps=%.2f",
++                        g_v3_draws, (unsigned long long)frame.frame_id, frame.view_count,
++                        g_v3_eye_w[0], g_v3_eye_h[0], fd_count, rel_fd >= 0, g_v3_fps);
++            }
++        } else if (!fd_count || fds[0] >= 0) {
++            send_v3_release(frame.frame_id, frame.ring_index, fd_count ? fds[0] : -1);
++        }
++    }
++    bool show = recent && g_v3_shown_valid;
++    pthread_mutex_unlock(&g_lock);
++    if (!show) return 0;
++
++    if (out_sr_mode) *out_sr_mode = g_v3_shown.sr_mode;
++    if (out_interp_mode) *out_interp_mode = g_v3_shown.interp_mode;
++
++    int layer_count = (g_v3_shown.view_count == 4u) ? 2 : 1;
++    for (int l = 0; l < layer_count; l++) {
++        uint32_t base = (uint32_t)(l * 2);
++        memset(&layers_out[l], 0, sizeof(layers_out[l]));
++        layers_out[l].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION;
++        layers_out[l].space = space;
++        layers_out[l].viewCount = 2;
++        layers_out[l].views = &views_out[base];
++        if (l == 1) layers_out[l].layerFlags |= XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT |
++                                                   XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
++        for (uint32_t e = 0; e < 2; e++) {
++            uint32_t v = base + e;
++            const struct wxr_v3_view* in = &g_v3_shown.views[v];
++            memset(&views_out[v], 0, sizeof(views_out[v]));
++            views_out[v].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
++            memcpy(&views_out[v].pose.orientation, in->orientation, sizeof(in->orientation));
++            memcpy(&views_out[v].pose.position, in->position, sizeof(in->position));
++            memcpy(&views_out[v].fov, in->fov, sizeof(in->fov));
++            views_out[v].subImage.swapchain = g_v3_eyes[v].Handle;
++            views_out[v].subImage.imageRect.extent.width = g_v3_eye_w[v];
++            views_out[v].subImage.imageRect.extent.height = g_v3_eye_h[v];
++            XrQuaternionfNormalize(&views_out[v].pose.orientation);
++        }
++    }
++    return layer_count;
++}
+--- a/app/src/main/cpp/xr/input.c	2026-12-24 00:55:47.024433552 +0800
++++ b/app/src/main/cpp/xr/input.c	2026-12-24 00:56:27.195926407 +0800
+@@ -125,9 +125,15 @@
+     XrSessionActionSetsAttachInfo attach_info = {};
+     attach_info.type = XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO;
+     attach_info.next = NULL;
++    // A session takes ONE xrAttachSessionActionSets call: the Luna eye gaze set rides along.
++    XrActionSet attach_sets[2] = { input->ActionSet, XR_NULL_HANDLE };
+     attach_info.countActionSets = 1;
+-    attach_info.actionSets = &input->ActionSet;
++    if (XrEngineEyeGazeCreateActions(engine)) {
++        attach_sets[attach_info.countActionSets++] = XrEngineEyeGazeActionSet();
++    }
++    attach_info.actionSets = attach_sets;
+     OXR(xrAttachSessionActionSets(engine->Session, &attach_info));
++    XrEngineEyeGazeCreateSpace(engine);
+
+     // Enumerate actions
+     char string_buffer[256];
+@@ -220,16 +226,24 @@
+ void XrInputUpdate(struct XrEngine* engine, struct XrInput* input)
+ {
+     // sync action data
+-    XrActiveActionSet activeActionSet = {};
+-    activeActionSet.actionSet = input->ActionSet;
+-    activeActionSet.subactionPath = XR_NULL_PATH;
++    XrActiveActionSet activeActionSets[2] = {};
++    activeActionSets[0].actionSet = input->ActionSet;
++    activeActionSets[0].subactionPath = XR_NULL_PATH;
++    uint32_t active_count = 1;
++    if (XrEngineEyeGazeActionSet() != XR_NULL_HANDLE) {
++        activeActionSets[active_count].actionSet = XrEngineEyeGazeActionSet();
++        activeActionSets[active_count].subactionPath = XR_NULL_PATH;
++        active_count++;
++    }
+
+     XrActionsSyncInfo sync_info = {};
+     sync_info.type = XR_TYPE_ACTIONS_SYNC_INFO;
+     sync_info.next = NULL;
+-    sync_info.countActiveActionSets = 1;
+-    sync_info.activeActionSets = &activeActionSet;
++    sync_info.countActiveActionSets = active_count;
++    sync_info.activeActionSets = activeActionSets;
+     OXR(xrSyncActions(engine->Session, &sync_info));
++    // Luna gaze + head pose are located right after the sync and published to the container.
++    XrEngineUpdateGazeShm(engine);
+
+     // query input action states
+     XrActionStateGetInfo get_info = {};
+--- a/app/src/main/cpp/xr/renderer.c
++++ b/app/src/main/cpp/xr/renderer.c
+@@ -25,7 +25,14 @@
+ #include "math.h"
+ #include "renderer.h"
+ #include "direct_app.h"
++#include "stratos_quad_sgsr1.h"
+ #include "xr_prime_pin.h"
++extern void XrDirectV3Submitted(XrResult result, int layers);
++extern int XrDirectBuildQuadLayers(XrSession session, XrSpace space,
++                                   XrCompositionLayerProjection* layers_out,
++                                   XrCompositionLayerProjectionView* views_out,
++                                   uint32_t* out_sr_mode,
++                                   uint32_t* out_interp_mode);
+ #include <jni.h>
+ #include <stdbool.h>
+ #include <unistd.h>
+@@ -559,14 +566,45 @@
+
+     XrCompositionLayerProjectionView projection_layer_elements[2] = {};
+     XrCompositionLayerProjectionView direct_views[2] = {};
++    XrCompositionLayerProjectionView quad_views[4] = {};
++    XrCompositionLayerProjection quad_layers[2] = {};
++    XrCompositionLayerSettingsFB quad_layer_settings[2] = {};
+     XrCompositionLayerProjection direct_layer;
+     XrCompositionLayerQuad direct_quads[WXR_DIRECT_MAX_QUADS];
+     int direct_quad_count = 0;
++    uint32_t quad_sr_mode = 0, quad_interp_mode = 0;
+     struct XrFramebuffer* framebuffer = &renderer->Framebuffer[0];
+     XrDirectOpaqueEyes = renderer->ConfigInt[CONFIG_PASSTHROUGH];
+-    bool direct = renderer->ConfigInt[CONFIG_VR] &&
+-                  XrDirectBuildLayer(engine->Session, &direct_layer, direct_views, direct_quads, &direct_quad_count);
+-    if (direct)
++    /* V3 uses the same CurrentSpace as the head pose in the gaze page. Its PE
++     * handles are private to the guest and never registered with legacy XrAPI. */
++    int quad_layer_count = XrDirectBuildQuadLayers(engine->Session, engine->CurrentSpace,
++        quad_layers, quad_views, &quad_sr_mode, &quad_interp_mode);
++    bool direct = false;
++    if (quad_layer_count > 0)
++    {
++        renderer->LayerCount = 0; /* no environment, glow or desktop preview over V3 */
++        struct stratos_pico_ls_state ls_state = { 0, 0 };
++        for (int ql = 0; ql < quad_layer_count && renderer->LayerCount < XrMaxLayerCount; ql++)
++        {
++            uint64_t ls_flags = stratos_pico_sanitize_layer_settings(
++                &ls_state, quad_sr_mode, sharpening_level >= 2, sharpening_level > 0);
++            if (engine->PlatformFlag[PLATFORM_EXTENSION_LAYER_SETTINGS] && ls_flags != 0)
++            {
++                quad_layer_settings[ql].type = XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB;
++                quad_layer_settings[ql].next = NULL;
++                quad_layer_settings[ql].layerFlags = ls_flags;
++                quad_layers[ql].next = &quad_layer_settings[ql];
++            }
++            renderer->Layers[renderer->LayerCount++].projection = quad_layers[ql];
++        }
++        direct = true;
++    }
++    else
++    {
++        direct = renderer->ConfigInt[CONFIG_VR] &&
++                 XrDirectBuildLayer(engine->Session, &direct_layer, direct_views, direct_quads, &direct_quad_count);
++    }
++    if (direct && quad_layer_count == 0)
+     {
+         // Blended so the outer-FOV passthrough shows around the eyes, whose alpha the copy forces to 1
+         if (XrDirectOpaqueEyes) direct_layer.layerFlags |= XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+@@ -576,7 +614,7 @@
+         if (direct_layer.viewCount) renderer->Layers[renderer->LayerCount++].projection = direct_layer;
+         for (int i = 0; i < direct_quad_count; i++) renderer->Layers[renderer->LayerCount++].quad = direct_quads[i];
+     }
+-    if (direct && !renderer->FramebufferDrawn)
++    if (quad_layer_count || (direct && !renderer->FramebufferDrawn))
+     {
+         // Nothing was drawn over the direct frames, so the screen swapchain is left out
+         renderer->ConfigFloat[CONFIG_MENU_YAW] = renderer->HmdOrientation.y;
+@@ -775,7 +813,9 @@
+     end_frame_info.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+     end_frame_info.layerCount = renderer->LayerCount;
+     end_frame_info.layers = layers;
+-    OXR(xrEndFrame(engine->Session, &end_frame_info));
++    XrResult end_result;
++    OXR(end_result = xrEndFrame(engine->Session, &end_frame_info));
++    if (quad_layer_count) XrDirectV3Submitted(end_result, quad_layer_count);
+
+     for (int eye = 0; eye < XrMaxNumEyes; eye++) {
+         struct XrFramebuffer* frameBuffer = &renderer->Framebuffer[eye];

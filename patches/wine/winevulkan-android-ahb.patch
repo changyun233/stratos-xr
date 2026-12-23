@@ -1,0 +1,22 @@
+--- a/dlls/winevulkan/make_vulkan
++++ b/dlls/winevulkan/make_vulkan
+@@ -130,9 +130,7 @@
+     "VK_EXT_image_drm_format_modifier",
+     "VK_EXT_metal_surface",
+     "VK_KHR_external_fence_fd",
+-    "VK_KHR_external_memory_fd",
+     "VK_EXT_external_memory_metal",
+-    "VK_KHR_external_semaphore_fd",
+     "VK_KHR_wayland_surface",
+     "VK_KHR_xlib_surface",
+     "VK_MVK_macos_surface",
+@@ -3276,7 +3274,8 @@
+                     self._process_require_enum(enum_elem, ext, only_aliased=True)
+
+             platform = ext.attrib.get("platform")
+-            if platform and platform != "win32" and platform not in UNEXPOSED_PLATFORMS:
++            if (platform and platform != "win32" and platform not in UNEXPOSED_PLATFORMS
++                    and ext_name != "VK_ANDROID_external_memory_android_hardware_buffer"):
+                 LOGGER.debug("Skipping extensions {0} for platform {1}".format(ext_name, platform))
+                 skipped_exts.append(ext_name)
+                 return
