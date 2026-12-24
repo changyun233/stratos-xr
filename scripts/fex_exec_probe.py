@@ -18,7 +18,7 @@ DIGEST = "8de22bea56c5327bf7e321d587b99dc228a1603fa18d597bb1fa53cf336d22a0"
 FOLDER = "exec-test-" + DIGEST[:16]
 EXE = probe.PROFILE + ".exe"
 OUTPUT = "exec-pages-test.bin"
-MODES = ("profile-causes", "private-exec")
+MODES = ("profile-causes", *profile.EXEC_MODES)
 
 
 def desktop(mode):
@@ -29,7 +29,7 @@ def desktop(mode):
     if entry.count(needle) != 1 or fex.EXEC_ENV in entry:
         raise ValueError("Unexpected launcher shape")
     entry = entry.replace(needle, FOLDER.encode() + b"\\" * 4 + needle)
-    if mode == "private-exec":
+    if mode in profile.EXEC_MODES:
         flag = fex.PROFILE_ENV + b"=1"
         if entry.count(flag) != 1:
             raise ValueError("Missing counter flag")
@@ -46,7 +46,7 @@ def assess(mode, data, counters):
         raise ValueError("Missing private compilation data")
     if mode not in MODES or (c["debug_enter"], c["debug_leave"], c["debug_change"]) != (8, 8, 80):
         raise ValueError("Unexpected debug lifecycle")
-    expected_partial = 64 if mode == "private-exec" else 0
+    expected_partial = 64 if mode in profile.EXEC_MODES else 0
     decisions = counters.get("exec_pages", {})
     if (decisions.get("partial", 0) != expected_partial or total - full != expected_partial
             or bool(decisions) != bool(expected_partial) or sum(decisions.values()) != expected_partial

@@ -48,7 +48,18 @@ case ${1:-reuse} in
         link=
         flags=(-DCMAKE_SHARED_LINKER_FLAGS=-Wl,--no-insert-timestamp)
         ;;
-    *) echo 'Usage: scripts/build-window-fex.sh [reuse|view|view-tuned|lifetime|helper64|cache-stats|link-stats|l1-layout|collect|core-lto]' >&2; exit 2 ;;
+    oryon-recycle|oryon-10x)
+        patches=(arm64ec-foz-view.patch block-links-lifetime.patch window-profile-stats.patch window-profile-causes.patch window-private-exec-pages.patch oryon-sve128-nogather.patch aot-bionic-fixes.patch)
+        prefix=../oryon-10x
+        if [[ $1 == oryon-recycle ]]; then
+            patches+=(block-links-recycle.patch)
+            prefix=../oryon-recycle
+        fi
+        link=
+        # Schedule the emulator for Oryon Gen3 without changing the target ISA, and emit deterministic timestamps.
+        flags=(-DCMAKE_C_FLAGS=-mtune=oryon-1 -DCMAKE_CXX_FLAGS=-mtune=oryon-1 -DCMAKE_SHARED_LINKER_FLAGS=-Wl,--no-insert-timestamp -DCMAKE_EXE_LINKER_FLAGS=-Wl,--no-insert-timestamp)
+        ;;
+    *) echo 'Usage: scripts/build-window-fex.sh [reuse|view|view-tuned|lifetime|helper64|cache-stats|link-stats|l1-layout|collect|oryon-10x|oryon-recycle|core-lto]' >&2; exit 2 ;;
 esac
 patch_dir=$PWD/../../patches/fex
 if [[ ! -f "$src/Source/Windows/ARM64EC/Module.cpp" ]] ||
@@ -67,7 +78,13 @@ cd "$out"
 cmake -G Ninja -S fex-src -B fexbuild -DCMAKE_TOOLCHAIN_FILE="$out/fex-src/Data/CMake/toolchain_mingw.cmake" \
     -DMINGW_TRIPLE=arm64ec-w64-mingw32 -DCMAKE_BUILD_TYPE=Release -DENABLE_LTO=False -DBUILD_TESTING=OFF \
     -DENABLE_ASSERTIONS=OFF -DBUILD_FEXCONFIG=OFF -DTUNE_CPU=generic -DTUNE_ARCH=generic "${flags[@]}"
-ninja -j"${JOBS:-8}" -C fexbuild arm64ecfex
+if [[ $prefix == ../oryon-10x || $prefix == ../oryon-recycle ]]; then
+    ninja -j"${JOBS:-8}" -C fexbuild arm64ecfex FEXOfflineCompiler
+    grep -q -- '-mtune=oryon-1' fexbuild/build.ninja
+    printf 'Wine builtin DLL\0' | cmp -n 17 -i 0:64 - fexbuild/Bin/FEXOfflineCompiler64.exe
+else
+    ninja -j"${JOBS:-8}" -C fexbuild arm64ecfex
+fi
 if [[ $link == view-tuned-current ]]; then
     grep -q -- '-mtune=oryon-1' fexbuild/build.ninja
 fi

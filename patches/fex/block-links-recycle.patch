@@ -1,0 +1,116 @@
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -71,13 +71,49 @@
+     }
+   };
+
+-  // Use a monotonic buffer resource to allocate both the std::pmr::map and its members.
+-  // This allows us to quickly clear the block link map by clearing the monotonic allocator.
+-  // If we had allocated the block link map without the MBR, then clearing the map would require slowly
+-  // walking each block member and destructing objects.
+-  //
+-  // This makes `BlockLinks` look like a raw pointer that could memory leak, but since it is backed by the MBR, it won't.
+-  fextl::pmr::named_monotonic_page_buffer_resource BlockLinks_mbr;
++  // This registry owns its pages. Only the map writer recycles slots.
++  class LinkResource final : public std::pmr::memory_resource {
++    struct Slot {
++      Slot* Next;
++    };
++    fextl::pmr::named_monotonic_page_buffer_resource Arena {"FEXMem_BlockLinks"};
++    Slot* Free {};
++    size_t NodeSize {};
++    size_t NodeAlignment {};
++
++    void* do_allocate(size_t Bytes, size_t Alignment) override {
++      if (Free && Bytes == NodeSize && Alignment == NodeAlignment) {
++        auto* Result = Free;
++        Free = Free->Next;
++        return Result;
++      }
++      return Arena.allocate(Bytes, Alignment);
++    }
++
++    void do_deallocate(void* Ptr, size_t Bytes, size_t Alignment) override {
++      if (Bytes < sizeof(Slot) || Alignment < alignof(Slot)) {
++        return;
++      }
++      if (!NodeSize) {
++        NodeSize = Bytes;
++        NodeAlignment = Alignment;
++      }
++      if (Bytes == NodeSize && Alignment == NodeAlignment) {
++        Free = ::new (Ptr) Slot {Free};
++      }
++    }
++
++    bool do_is_equal(const std::pmr::memory_resource& Other) const noexcept override {
++      return this == &Other;
++    }
++
++  public:
++    void Reset() {
++      Free = nullptr;
++      NodeSize = NodeAlignment = 0;
++      Arena.rewind_to_first_page();
++    }
++  } BlockLinks_mbr;
+   using BlockLinksMapType = std::pmr::map<BlockLinkTag, FEXCore::Context::BlockDelinkerFunc>;
+   fextl::unique_ptr<std::pmr::polymorphic_allocator<std::byte>> BlockLinks_pma;
+   BlockLinksMapType* BlockLinks;
+--- a/FEXCore/Source/Interface/Core/LookupCache.cpp
++++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
+@@ -14,8 +14,7 @@
+ #include "Interface/Core/LookupCache.h"
+
+ namespace FEXCore {
+-GuestToHostMap::GuestToHostMap()
+-  : BlockLinks_mbr {"FEXMem_BlockLinks"} {
++GuestToHostMap::GuestToHostMap() {
+   BlockLinks_pma = fextl::make_unique<std::pmr::polymorphic_allocator<std::byte>>(&BlockLinks_mbr);
+   // Setup our PMR map.
+   BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
+@@ -108,7 +107,9 @@
+ }
+
+ void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken&) {
+-  // Allocate a new pointer from the BlockLinks pma again.
++  // Discard only this registry, never the executable code buffers.
++  BlockLinks_pma->delete_object(BlockLinks);
++  BlockLinks_mbr.Reset();
+   BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
+   // All code is gone, clear the block list
+   BlockList.clear();
+--- a/FEXCore/include/FEXCore/fextl/memory_resource.h
++++ b/FEXCore/include/FEXCore/fextl/memory_resource.h
+@@ -6,6 +6,7 @@
+ #include <FEXCore/fextl/allocator.h>
+ #include <FEXCore/fextl/list.h>
+
++#include <iterator>
+ #include <memory_resource>
+ #include <fmt/format.h>
+
+@@ -45,6 +46,23 @@
+
+     ~named_monotonic_page_buffer_resource() noexcept override {
+       release();
++    }
++
++    // The first allocation for the block-link registry fits in its first page.
++    // A very small or empty registry can be cleared repeatedly without a VM call.
++    void rewind_to_first_page() noexcept {
++      if (Buffers.empty() || Buffers.front().BufferSize != FEXCore::Utils::FEX_PAGE_SIZE) {
++        release();
++        return;
++      }
++      for (auto iter = std::next(Buffers.begin()); iter != Buffers.end();) {
++        FEXCore::Allocator::VirtualFree(iter->Buffer, iter->BufferSize);
++        iter = Buffers.erase(iter);
++      }
++      CurrentBuffer = Buffers.front().Buffer;
++      CurrentBufferRemaining = Buffers.front().BufferSize;
++      CurrentAllocationSize = FEXCore::AlignUp(CurrentBufferRemaining + (CurrentBufferRemaining >> 1),
++                                               FEXCore::Utils::FEX_PAGE_SIZE);
+     }
+
+     void release() noexcept {

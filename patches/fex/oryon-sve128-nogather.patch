@@ -1,0 +1,37 @@
+--- a/Source/Windows/Common/CPUFeatures.cpp
++++ b/Source/Windows/Common/CPUFeatures.cpp
+@@ -77,8 +77,8 @@
+
+   FEX::FetchHostFeatures(Features, HostFeatures, !IsWine, CTR, MIDR);
+
+-  // Force-disable SVE until wine/windows gain support for SVE context save/restore
+-  HostFeatures.SupportsSVE128 = false;
++  // Enable SVE2-128 when reported via Wine registry (CP 4020/4024); Proton 11 usr2_handler sets P2=0x155/P6=0xffff
++  HostFeatures.SupportsSVE128 = Features.Supports(::FEX::CPUFeatures::Feature::SVE2);
+   HostFeatures.SupportsSVE256 = false;
+
+   HostFeatures.SupportsCPUIndexInTPIDRRO = !IsWine;
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -1321,8 +1321,8 @@
+   std::optional<ARMEmitter::VRegister> VectorIndexHigh =
+     !Op->VectorIndexHigh.IsInvalid() ? std::make_optional(GetVReg(Op->VectorIndexHigh)) : std::nullopt;
+
+-  ///< If the host supports SVE and the offset scale matches SVE limitations then it can do an SVE style load.
+-  const bool SupportsSVELoad = (HostSupportsSVE128 || HostSupportsSVE256) &&
++  ///< Only use SVE gather on 256-bit SVE; 128-bit SVE2 gather is slower than scalar/NEON emulation on Oryon Gen3 (0.64x Prime).
++  const bool SupportsSVELoad = HostSupportsSVE256 &&
+                                (OffsetScale == 1 || OffsetScale == IR::OpSizeToSize(VectorIndexSize)) &&
+                                VectorIndexSize == IROp->ElementSize && Op->AddrSize == IR::OpSize::i64Bit;
+
+@@ -1411,8 +1411,8 @@
+   std::optional<ARMEmitter::VRegister> VectorIndexHigh =
+     !Op->VectorIndexHigh.IsInvalid() ? std::make_optional(GetVReg(Op->VectorIndexHigh)) : std::nullopt;
+
+-  ///< If the host supports SVE and the offset scale matches SVE limitations then it can do an SVE style load.
+-  const bool SupportsSVELoad = HostSupportsSVE128 && (OffsetScale == 1 || OffsetScale == 4) && Op->AddrSize == IR::OpSize::i64Bit;
++  ///< Only use SVE gather on 256-bit SVE; 128-bit SVE2 gather is slower than scalar/NEON emulation on Oryon Gen3 (0.64x Prime).
++  const bool SupportsSVELoad = HostSupportsSVE256 && (OffsetScale == 1 || OffsetScale == 4) && Op->AddrSize == IR::OpSize::i64Bit;
+
+   if (SupportsSVELoad) {
+     ARMEmitter::SVEModType ModType = ARMEmitter::SVEModType::MOD_NONE;

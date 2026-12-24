@@ -93,3 +93,120 @@ python3 -B scripts/window_1080.py launch --steam-tray --fex-private-exec --pace 
 # Roll back after normal exit, synchronization and archival.
 python3 -B scripts/window_fex.py install-lifetime
 ```
+
+## Direct VR and the Oryon link registry experiment
+
+Selective invalidation in the Oryon builds requires both `STRATOS_FEX_PROFILE_STATS=1` and
+`STRATOS_FEX_EXEC_PAGES=1`. The DLL creates a new private counter file before
+it can enable selective invalidation. A stale file prevents a new run.
+Direct verifies the pinned DLL, requires an unused counter path, and checks
+the STFXEPX1 header against the Win32 game PID after swapchain creation.
+A valid header with zero partial changes confirms initialization only.
+
+The optional `oryon-recycle` build differs from `oryon-10x` by
+[one patch](../patches/fex/block-links-recycle.patch). Each GuestToHostMap
+reuses erased link nodes of the same size and alignment under its write lock.
+A full clear destroys the registry and returns its arena except for an initial
+4 KiB page. Code buffers, invalidation criteria and delinker callbacks are
+unchanged. Separate maps do not share free lists. Neither Direct mode
+requests relaxed TSO, JSC JIT, disk cache or a desktop Steam client.
+
+### Local comparison on 2026-12-24
+
+Two builds of the ARM64EC recycle candidate produced the same DLL SHA-256
+`9e708ff42e2e6965345867cd15d87e11d6e63241827517eb193730bb3d7da543`.
+The host test compiles each build's actual FEX lookup code on x86-64 Linux.
+The synthetic test inserts 120,000 links per batch into the same map for 32
+batches. RSS covers only the named FEXMem_BlockLinks mappings at the end.
+Times are medians of thread CPU time for insertion plus removal per batch.
+
+| Removal | Original RSS KiB | Recycle RSS KiB | Original ms | Recycle ms |
+| --- | ---: | ---: | ---: | ---: |
+| Per destination | 211576 | 8028 | 7.921 | 7.026 |
+| Entire registry | 211576 | 4 | 5.810 | 6.698 |
+
+Full clear alone increased from 0.0004 to 0.7883 ms while holding the write
+lock. This tradeoff needs on-device measurements before changing defaults.
+The fixture never executes guest code. These figures cannot estimate game
+PSS, JIT rate or VR frame time.
+
+```sh
+bash scripts/build-window-fex.sh oryon-10x
+bash scripts/build-window-fex.sh oryon-recycle
+python3 -B tests/fex-recycle/run.py
+```
+
+### Reproducing the device comparison
+
+Use the isolated xuser-4 lifetime baseline with the original backup and
+installation marker present. For each build, start idle, verify the existing
+exception fixture, archive both outputs after Wine exits, then repeat the
+[Direct D3D12 sample](DIRECT_PICO.md) before the game. Example for the candidate
+with ANDROID_SERIAL set to the authorized headset and a fresh output path.
+
+```sh
+mode=oryon-recycle
+python3 -B scripts/window_fex.py install-"$mode"
+python3 -B scripts/fex_exec_probe.py "$mode"
+# After idle, archive the fixture and counters as above using its own PID.
+python3 -B scripts/xr_direct.py
+# Wait for the sample and wineserver to exit.
+python3 -B scripts/xr_direct.py --game-webview --fex-mode "$mode"
+python3 -B scripts/pico_boot.py --record build/direct-runs/recycle-boot.json
+# Use the Wine PID printed by xr_direct.py for this launch.
+python3 -B scripts/fex_profile_device.py --mode "$mode" --wine-pid "$wine_pid" watch \
+  build/direct-runs/recycle-boot.json build/direct-runs/recycle-samples \
+  --count 30 --interval 12 > build/direct-runs/recycle-samples.txt
+# After normal shutdown and sync, archive before changing the DLL.
+python3 -B scripts/fex_profile_device.py --mode "$mode" --wine-pid "$wine_pid" archive
+python3 -B scripts/window_fex.py install-lifetime
+```
+
+Use distinct output paths for each run. Compare counter deltas across the
+same mount boundaries, including emitted bytes, IR successes, partial changes
+and full flushes. Check PSS and SwapPss alongside host draw timestamps.
+The watch command creates a new directory and preserves the raw counter
+exports with their clock bounds. Each stdout row pairs an export with the
+following process-wide smaps rollup. Capture time adds to the interval.
+The memory readings exclude other processes and do not isolate FEX.
+
+### PICO Space Pro, 2026-12-24
+
+Both builds passed the private execution probe with the same digest,
+64 partial invalidations, 32 full invalidations, 3,435 successful IR
+translations and 1,884,384 emitted bytes. Both ran the four-view D3D12
+sample. The last sample reports gave 73.83 FPS and 14.46 ms P95 for
+recycle, 74.13 FPS and 14.31 ms P95 for 10x.
+
+The MSFS Steam runs used the lightweight client and WebView, with no desktop
+Steam CEF. Both verified the map shim and 4096/5120 MiB DXGI limits. In the
+game, select Start, enter the main menu, toggle VR and recenter. The game
+requested two 960 × 888 swapchains (format 29). This does not demonstrate
+four-view MSFS rendering.
+
+| Measurement | oryon-10x | oryon-recycle |
+| --- | ---: | ---: |
+| Fourth VFS list, seconds | 92.0335 | 88.7327 |
+| First to 900th new host draw in VR menu, seconds | 76.682 | 76.878 |
+| New draws/s, 899 intervals | 11.72 | 11.69 |
+| Lowest sampled menu MemAvailable, MiB | 1861 | 1684 |
+| Median game PSS, MiB | 1468.8 | 2137.9 |
+| Median game SwapPss, MiB | 4970.8 | 4485.7 |
+| Median paired PSS + SwapPss, MiB | 6439.3 | 6623.5 |
+| Successful IR translations between first and last menu samples | 443 | 40 |
+| Aggregate CompileBlock timer over those samples, seconds | 1.249 | 1.150 |
+| Time between those samples, seconds | 64.01 | 63.20 |
+
+Each column is one launch, with six memory samples in the draw window.
+The candidate ran first and spent longer at the Start screen. VR started
+at process age 466 s vs 307 s. Different paging histories and outstanding
+work confound the comparison. The paired sum represents process memory
+including swapped pages. It is not physical RAM usage. CompileBlock includes
+lookups and synchronization across threads. Neither run dropped counters.
+Both reached the C172 free-flight map. Candidate MemAvailable briefly fell
+to 1192 MiB there. These numbers exclude cockpit and flight rendering.
+
+Keep recycle opt-in. The allocation fixture shows a benefit under repeated
+link churn, but this game sample shows no observed reduction in process
+footprint or improvement in draw rate. Repeat with matched launch timing
+and a fixed scene before drawing conclusions about translation cost.

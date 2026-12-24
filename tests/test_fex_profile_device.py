@@ -38,7 +38,47 @@ def packet(payload, *, before=None, after=None):
             + struct.pack("<Q", epoch if after is None else after))
 
 
+class WatchTest(unittest.TestCase):
+    def test_rollup_preserves_swap_and_checks_identity(self):
+        with patch.object(device.pico_boot, "read_identity", return_value=ANDROID) as identify, \
+             patch.object(device.pico_boot, "shell", return_value=b"Pss: 123 kB\nSwapPss: 45 kB\n") as shell:
+            self.assertEqual(device.memory_sample(["adb"], ANDROID), (123, 45))
+            for raw in (b"Pss: 123 kB\n", b"Pss: 123 MB\nSwapPss: 45 kB\n",
+                        b"Pss: 123 kB\nPss: 0 kB\nSwapPss: 0 kB\n"):
+                shell.return_value = raw
+                with self.assertRaises(ValueError):
+                    device.memory_sample(["adb"], ANDROID)
+            identify.return_value = device.pico_boot.Identity(2073, 9000, 100, "27379955")
+            with self.assertRaisesRegex(ValueError, "Game changed"):
+                device.memory_sample(["adb"], ANDROID)
+
+    def test_watch_checks_profile_and_run_before_creating_output(self):
+        with TemporaryDirectory() as directory, patch.object(device.pico_boot, "read_identity", return_value=ANDROID):
+            dest = Path(directory) / "test"
+            for mode, count, interval in (("profile-stats", 1, 2), ("oryon-recycle", 0, 2),
+                                          ("oryon-10x", 1, 0)):
+                with self.assertRaises(ValueError):
+                    device.watch(["adb"], BOOT, WINE_PID, dest, mode, count, interval)
+            with self.assertRaisesRegex(ValueError, "Stale"):
+                device.watch(["adb"], BOOT | {"start_ticks": 9000}, WINE_PID, dest, "oryon-recycle", 1, 12)
+            self.assertFalse(dest.exists())
+
+
 class SnapshotTest(unittest.TestCase):
+    def test_oryon_variants_require_decisions_and_correct_pid(self):
+        raw = bytearray(page())
+        R.CAUSES_HEADER.pack_into(raw, R.CAUSES_OFFSET, R.CAUSES_MAGIC, 1, R.CAUSES_HEADER.size, *range(16))
+        for mode, digest in (("oryon-10x", device.fex.ORYON_10X_SHA256),
+                             ("oryon-recycle", device.fex.ORYON_RECYCLE_SHA256)):
+            self.assertIn(digest, device.snapshot_command(mode))
+            with self.assertRaises(ValueError):
+                device.decode(raw, WINE_PID, mode)
+            active = raw.copy()
+            R.EXEC_HEADER.pack_into(active, R.EXEC_OFFSET, R.EXEC_MAGIC, 1, R.EXEC_HEADER.size, *range(12))
+            self.assertIn("exec_pages", device.decode(active, WINE_PID, mode))
+            with self.assertRaises(ValueError):
+                device.decode(active, WINE_PID + 1, mode)
+
     def test_private_decision_header(self):
         raw = bytearray(page())
         R.EXEC_HEADER.pack_into(raw, R.EXEC_OFFSET, R.EXEC_MAGIC, 1, R.EXEC_HEADER.size, *range(12))

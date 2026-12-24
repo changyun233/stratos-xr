@@ -9,9 +9,9 @@ import subprocess
 import time
 
 if __package__:
-    from . import phase1, steam, vr
+    from . import phase1, steam, vr, window_fex, fex_profile_device
 else:
-    import phase1, steam, vr
+    import phase1, steam, vr, window_fex, fex_profile_device
 
 
 def environment(p):
@@ -123,7 +123,24 @@ if test -s surface.log; then mv surface.log "surface.$(date +%s).log"; fi
     overrides["WINEDLLPATH"] = p.private("pwd") + "/" + dest
 
 
-def game(p, *, webview=False):
+def verify_fex_profile(mode):
+    # An Android PID is not the Win32 PID stored in the FEX counters.
+    output = subprocess.check_output(["bash", str(vr.ROOT / "scripts/live-probe.sh"), "window"],
+                                     text=True, timeout=25)
+    match = re.search(r"^gamePid=([1-9][0-9]*) ", output, re.MULTILINE)
+    if not match:
+        raise ValueError("Cannot identify the current Wine game process")
+    pid = int(match[1])
+    _, counters = fex_profile_device.snapshot(["adb"], pid, mode)
+    print(f"FEX {mode} verified for Wine PID {pid}, partial invalidations={counters['exec_pages']['partial']}")
+
+
+def game(p, *, webview=False, fex_mode=None):
+    if fex_mode:
+        if fex_mode not in fex_profile_device.EXEC_MODES:
+            raise ValueError("Unsupported FEX execution profile")
+        window_fex.check_build(fex_mode)
+        window_fex.require_new_profile()
     digests = vr.verify_track2_artifacts()
     vr.device(r'''
 test -f "$vr/.verified-stratos" && test -s "$vr/direct/previous" || exit 1
@@ -155,6 +172,12 @@ if ! test -f "$vr/direct/steam.before"; then cp -p "$desktop" "$vr/direct/steam.
     overrides = environment(p)
     keys = ("WINEDLLOVERRIDES", "LD_PRELOAD", "XR_RUNTIME_JSON", "STRATOS_XR_AHB",
             "STRATOS_XR_SR_MODE", "STRATOS_XR_INTERP_MODE")
+    if fex_mode:
+        # Keep the original TSO and JSC settings in both arms of the comparison.
+        if "STRATOS_FEX_" in desktop or "FEX_PROFILESTATS=" in desktop:
+            raise ValueError("Conflicting FEX profile")
+        overrides.update(STRATOS_FEX_PROFILE_STATS="1", STRATOS_FEX_EXEC_PAGES="1")
+        keys += ("STRATOS_FEX_PROFILE_STATS", "STRATOS_FEX_EXEC_PAGES")
     if webview:
         webview_environment(p, overrides)
         desktop = desktop.replace("stratosDiagnostics=0", "stratosDiagnostics=1")
@@ -175,7 +198,8 @@ if test -f "$vr/stratos_xr.log"; then mv "$vr/stratos_xr.log" "$vr/direct/sample
     if webview:
         activate_webview()
     wait_game()
-    wait_swapchain()
+    if fex_mode:
+        verify_fex_profile(fex_mode)
 
 
 def activate_webview():
@@ -312,7 +336,11 @@ def main():
     mode.add_argument("--stereo", action="store_true")
     mode.add_argument("--html-probe", action="store_true")
     mode.add_argument("--network-probe", action="store_true")
+    parser.add_argument("--fex-mode", choices=fex_profile_device.EXEC_MODES,
+                        help="Require a preinstalled, verified FEX DLL and a fresh private profile")
     args = parser.parse_args()
+    if args.fex_mode and not args.game_webview:
+        parser.error("--fex-mode requires --game-webview")
     serial = subprocess.check_output(["adb", "get-serialno"], text=True).strip()
     if args.serial and args.serial != serial:
         raise ValueError("Set ANDROID_SERIAL to the target PICO device")
@@ -327,7 +355,7 @@ def main():
     if p.shell(phase1.ACTIVE_DISPLAY):
         raise ValueError("Close the previous WinlatorXR display first")
     if args.game or args.game_webview:
-        game(p, webview=args.game_webview)
+        game(p, webview=args.game_webview, fex_mode=args.fex_mode)
         return
     stage(p)
     env = environment(p)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export bounded FEX counters for the isolated 2D profile without game content."""
+"""Export bounded FEX counters for the isolated PICO profile without game content."""
 import argparse
 from dataclasses import asdict
 import importlib.util
@@ -29,14 +29,16 @@ test "$(stat -c %u "$f")" = "$(id -u)" || exit 1
 """
 # Protect slot membership with an epoch on the device. Individual counters
 # from the same live thread can still advance between reads.
-MODES = ("profile-stats", "profile-causes", "private-exec")
+EXEC_MODES = ("private-exec", "oryon-10x", "oryon-recycle")
+MODES = ("profile-stats", "profile-causes", *EXEC_MODES)
 
 
 def snapshot_command(mode):
     if mode not in MODES:
         raise ValueError("Expected a private counter build")
     expected = {"profile-stats": fex.PROFILE_SHA256, "profile-causes": fex.CAUSES_SHA256,
-                "private-exec": fex.EXEC_SHA256}[mode]
+                "private-exec": fex.EXEC_SHA256, "oryon-10x": fex.ORYON_10X_SHA256,
+                "oryon-recycle": fex.ORYON_RECYCLE_SHA256}[mode]
     return fex.CHECK + f"""
 test "$(readlink files/imagefs/home/xuser)" = ./xuser-4
 test ! -L {fex.TARGET} && test "$(sha256sum {fex.TARGET} | cut -c1-64)" = {expected} || exit 1
@@ -52,9 +54,9 @@ test "$(stat -c '%d:%i' "$f")" = "$stamp"
 
 def decode(raw, wine_pid, mode):
     parsed = reader.decode(raw, wine_pid)
-    if mode not in MODES or ("causes" in parsed) != (mode in ("profile-causes", "private-exec")):
+    if mode not in MODES or ("causes" in parsed) != (mode != "profile-stats"):
         raise ValueError("Profile extension does not match selected DLL")
-    if ("exec_pages" in parsed) != (mode == "private-exec"):
+    if ("exec_pages" in parsed) != (mode in EXEC_MODES):
         raise ValueError("Private cache extension does not match selected DLL")
     return parsed
 
@@ -130,6 +132,50 @@ def capture(adb, boot, wine_pid, output, mode="profile-stats"):
     return result
 
 
+def memory_sample(adb, identity):
+    """Read process PSS and swap separately. Never attribute all of it to FEX."""
+    command = shlex.join(["run-as", fex.APP, "cat", f"/proc/{identity.pid}/smaps_rollup"])
+    raw = pico_boot.shell(adb, command)
+    if pico_boot.read_identity(adb, identity.pid) != identity:
+        raise ValueError("Game changed during memory sample")
+    fields = {}
+    for line in raw.splitlines():
+        key, _, value = line.partition(b":")
+        if key not in (b"Pss", b"SwapPss"):
+            continue
+        parts = value.split()
+        if key in fields or len(parts) != 2 or not parts[0].isdigit() or parts[1] != b"kB":
+            raise ValueError("Invalid smaps rollup")
+        fields[key] = int(parts[0])
+    if len(fields) != 2:
+        raise ValueError("Incomplete smaps rollup")
+    return fields[b"Pss"], fields[b"SwapPss"]
+
+
+def watch(adb, boot, wine_pid, output, mode, count, interval):
+    """Keep original counter exports and stream one memory observation per export."""
+    if mode not in EXEC_MODES or not 1 <= count <= 600 or not 2 <= interval <= 120:
+        raise ValueError("Expected an execution profile, 1–600 samples and a 2–120 second interval")
+    identity = pico_boot.read_identity(adb, boot["pid"])
+    if identity.start_ticks != boot["start_ticks"]:
+        raise ValueError("Stale game identity")
+    output.mkdir(mode=0o700)
+    print("index age_s pss_kib swap_pss_kib ir_success guest_instructions code_bytes "
+          "full_flush other_flush partial dropped", flush=True)
+    for index in range(count):
+        if index:
+            time.sleep(interval)
+        path = output / f"sample{index:03}.bin"
+        result = capture(adb, boot, wine_pid, path, mode)
+        pss, swap = memory_sample(adb, identity)
+        before = json.loads(path.with_suffix(".json").read_text())["before"]
+        age = before["earliest_ns"] / 1e9 - identity.start_ticks / identity.ticks_per_second
+        causes = result["causes"]
+        print(index, f"{age:.2f}", pss, swap, causes["ir_success"], causes["guest_instructions"],
+              causes["code_bytes"], causes["full_flush"], causes["other_flush"],
+              result["exec_pages"]["partial"], result["dropped"], flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wine-pid", type=int, required=True)
@@ -139,12 +185,20 @@ def main():
     save = sub.add_parser("capture")
     save.add_argument("boot", type=Path)
     save.add_argument("output", type=Path)
+    stream = sub.add_parser("watch")
+    stream.add_argument("boot", type=Path)
+    stream.add_argument("output", type=Path)
+    stream.add_argument("--count", type=int, default=30)
+    stream.add_argument("--interval", type=int, default=12)
     args = parser.parse_args()
     if not os.environ.get("ANDROID_SERIAL") or not 0 < args.wine_pid < 2**32:
         parser.error("Select ANDROID_SERIAL and a valid Windows PID")
     os.umask(0o077)
     try:
-        if args.action == "capture":
+        if args.action == "watch":
+            watch(["adb"], boot_compare.load_json(args.boot), args.wine_pid, args.output, args.mode,
+                  args.count, args.interval)
+        elif args.action == "capture":
             print(json.dumps(capture(["adb"], boot_compare.load_json(args.boot), args.wine_pid, args.output, args.mode)))
         else:
             print("Archived verified profile", archive(args.wine_pid, args.mode))

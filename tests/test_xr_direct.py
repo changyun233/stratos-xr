@@ -22,6 +22,21 @@ class DirectTest(unittest.TestCase):
         self.assertFalse(xr.verified(REPORT, LOG.replace("released=2098", "released=0"), HOST, 4))
         self.assertFalse(xr.verified(REPORT, LOG.splitlines()[0], HOST, 4))
 
+    def test_fex_uses_windows_pid(self):
+        with patch.object(xr.subprocess, "check_output", return_value="gamePid=444 visible=1 dialogs=0\n"), \
+             patch.object(xr.fex_profile_device, "snapshot", return_value=(b"", {"exec_pages": {"partial": 0}})) as snap:
+            xr.verify_fex_profile("oryon-recycle")
+            snap.assert_called_once_with(["adb"], 444, "oryon-recycle")
+
+    def test_stale_fex_file_blocks_launch(self):
+        with patch.object(xr.window_fex, "check_build") as check, \
+             patch.object(xr.window_fex, "require_new_profile", side_effect=RuntimeError), \
+             patch.object(xr.steam, "install") as install:
+            with self.assertRaises(RuntimeError):
+                xr.game(Mock(), webview=True, fex_mode="oryon-recycle")
+            check.assert_called_once_with("oryon-recycle")
+            install.assert_not_called()
+
     def test_preload(self):
         p = Mock()
         p.private.return_value = "/data/user/0/com.winlator.cmod"
