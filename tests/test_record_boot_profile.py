@@ -17,6 +17,14 @@ class ProfileTests(unittest.TestCase):
         self.after = capture.boot_compare.Bounds(8000000000, 8009999999)
         self.run = capture.pico_boot.boot_record(capture.pico_boot.observe(self.id, self.now), "warm")
 
+    def test_miss_events_are_independent_and_opt_in(self):
+        default = capture.config(99, True)
+        events = capture.config(99, True, misses=True)
+        self.assertEqual(default.replace("HW_CPU_CYCLES", "HW_CACHE_MISSES")
+                         .replace("HW_INSTRUCTIONS", "HW_BRANCH_MISSES"), events)
+        self.assertEqual(events.count("HW_CACHE_MISSES"), 1)
+        self.assertEqual(events.count("HW_BRANCH_MISSES"), 1)
+
     def test_separate_leaders_and_targets(self):
         for arg in (0, True, -1, "9", 2**31):
             with self.assertRaises(ValueError):

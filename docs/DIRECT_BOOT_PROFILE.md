@@ -121,3 +121,7 @@ done
 ## 2026-12-24 调度复查
 
 [完整启动的 14 个采样窗口](BOOT_JIT_PROFILE.md)中，主线程只观察到 CPU 0–5。系统 task_profiles.json 的 ProcessCapacityMax 对应 TOP_APP（0–5），PicoVrForegroundCapacity 对应 VR 前台组（6–7），WINVMPerformance 和 PicoWINVMCapacity 指向 WINVM（0–7）。WINVM 空闲时没有任务，tasks 由 system 管理。应用已声明游戏和 VR，系统游戏模式仅列出 standard 和 custom。仍需验证受支持的进程分组入口和实际线程驻留。独立 shell 程序有权在 0–7 上运行，不能据此推断 Wine 继承了相同权限。未修改系统调度组、温控和频率。
+
+## 翻译块和文件描述符读取
+
+[MaxInst 与 evshim 实验](BOOT_FEX_EVSHIM.md)记录了游戏专用的块长配置、Android 读取候选、未命中事件采集与 Bionic 符号验证。两个启动参数都仅供显式对照。早期翻译数停滞时主线程仍在满核运行，挂载结束后的文件读取则有可测量的路径查询成本。

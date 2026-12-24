@@ -180,6 +180,49 @@ def apply_desktop_env(desktop: str, overrides: dict, keys) -> str:
     return "\n".join(lines) + "\n"
 
 
+EVSHIM_FAST_SHA = "98b019e5c2d44d9ef3894f67b3798daea52f8cec2d6ff89f5d577b9624f2f1ab"
+EVSHIM_FAST = "libstratos_evread.so"
+
+
+def stage_fast_read(p, overrides):
+    data = (vr.ROOT / "build/evshim-read/candidate.so").read_bytes()
+    if hashlib.sha256(data).hexdigest() != EVSHIM_FAST_SHA:
+        raise ValueError("Rebuild the pinned evshim read variant")
+    root = p.private("pwd")
+    original = root + "/files/imagefs/usr/lib/libevshim.so"
+    dest = p.base + "/vr/direct/" + EVSHIM_FAST
+    libs = overrides["LD_PRELOAD"].split(":")
+    if libs.count(original) != 1 or any(EVSHIM_FAST in lib for lib in libs):
+        raise ValueError("Unexpected evshim preload")
+    window_fex.stage(dest, data)
+    libs[libs.index(original)] = root + "/" + dest
+    overrides["LD_PRELOAD"] = ":".join(libs)
+
+
+def game_block_limit(desktop, limit):
+    """Keep the Steam host at 500. The environment takes precedence over app JSON."""
+    if type(limit) is not int or limit not in (128, 500):
+        raise ValueError("Unsupported game block limit")
+    env, = [line for line in desktop.splitlines() if line.startswith("envVars=")]
+    tokens = env[8:].split()
+    if ([t for t in tokens if t.startswith("FEX_MAXINST=")] != ["FEX_MAXINST=500"]
+            or any(t.startswith("FEX_APP_CONFIG=") for t in tokens)):
+        raise ValueError("Unexpected Direct FEX shortcut")
+    filename = f"direct-block-{limit}.json"
+    config = {"Config": {"MaxInst": "500"},
+              "AppOverrides": {"FlightSimulator2024.exe": {"MaxInst": str(limit)}}}
+    window_fex.stage(f"{window_fex.BASE}/{filename}", json.dumps(config).encode())
+    tokens[tokens.index("FEX_MAXINST=500")] = f"FEX_APP_CONFIG=C:/stratos-xr/{filename}"
+    return desktop.replace(env, "envVars=" + " ".join(tokens), 1)
+
+
+def restore_experiment(p, entry, experiment, baseline):
+    """The launcher consumes the shortcut before wait_game returns."""
+    if p.private("cat " + entry) != experiment.strip():
+        raise ValueError("Direct shortcut changed during launch experiment")
+    p.put(entry, baseline.encode())
+
+
 def stage_hardware_video(desktop):
     """Use the audited MediaCodec registry for normal, continuously decoded video."""
     env, = [line[8:] for line in desktop.splitlines() if line.startswith("envVars=")]
@@ -395,7 +438,9 @@ def game(p, *, webview=False, vfs_cache=False, fex_mode=None, sr_mode="sgsr1",
          interp_mode="ptw-depth", spirv_cache=False, tso_mode="strict",
          jsc_baseline=False, uma_clamp=None, boot_video_freeze=False,
          arm64ec_middleware=False, quiet_logs=False, sleep_mirror=False,
-         triple_ring=False, dxgi_fps_limit=None, boot_prime=False):
+         triple_ring=False, dxgi_fps_limit=None, boot_prime=False, fex_max_inst=None, evshim_fast_read=False):
+    if fex_max_inst is not None and (not fex_mode or fex_max_inst not in (128, 500)):
+        raise ValueError("Use a profiled FEX run and a supported block limit")
     if jsc_baseline and not fex_mode:
         raise ValueError("--jsc-baseline requires --fex-mode (e.g. oryon-10x)")
     if fex_mode:
@@ -504,8 +549,12 @@ fi
         keys.append("STRATOS_XR_SLEEP_MIRROR")
     if triple_ring:
         keys.append("STRATOS_XR_TRIPLE_RING")
+    baseline = apply_desktop_env(desktop, overrides, keys)
+    if fex_max_inst is not None:
+        desktop = game_block_limit(desktop, fex_max_inst)
+    if evshim_fast_read:
+        stage_fast_read(p, overrides)
     desktop = apply_desktop_env(desktop, overrides, keys)
-    p.put(entry, desktop.encode())
     vr.device('''
 lib=.wine/drive_c/windows/system32/d3d12core.dll
 cp "$vr/direct/d3d12core.dll" "$lib.next" && mv -f "$lib.next" "$lib"
@@ -513,11 +562,30 @@ if test -s "$vr/../steam.txt"; then mv "$vr/../steam.txt" "$vr/direct/steam.$(da
 : > "$vr/../steam.txt"
 if test -f "$vr/stratos_xr.log"; then mv "$vr/stratos_xr.log" "$vr/direct/sample.$(date +%s).log"; fi
 ''')
-    steam.request_session(p, "resume")
-    if webview:
-        activate_webview()
-    expected_dxgi = overrides.get("DXVK_CONFIG", "dxgi.maxDeviceMemory=4096;dxgi.maxSharedMemory=5120")
-    wait_game(expected_dxgi=expected_dxgi, expected_fps=dxgi_fps_limit)
+    p.put(entry, desktop.encode())
+    try:
+        steam.request_session(p, "resume")
+        if webview:
+            activate_webview()
+        expected_dxgi = overrides.get("DXVK_CONFIG", "dxgi.maxDeviceMemory=4096;dxgi.maxSharedMemory=5120")
+        wait_game(expected_dxgi=expected_dxgi, expected_fps=dxgi_fps_limit)
+    finally:
+        if evshim_fast_read or fex_max_inst is not None:
+            restore_experiment(p, entry, desktop, baseline)
+    if evshim_fast_read:
+        vr.device(r"""
+pid=$(ps -A -o PID,NAME | awk '/MSFS2024.*FlightSimulator2024[.]exe$/ {print $1}')
+grep -Fq '/vr/direct/libstratos_evread.so' "/proc/$pid/maps"
+if grep -Fq '/libevshim.so' "/proc/$pid/maps"; then exit 1; fi
+""")
+        print("Verified fast evshim read path in MSFS.")
+    if fex_max_inst is not None:
+        vr.device(rf"""
+pid=$(ps -A -o PID,NAME | awk '/MSFS2024.*FlightSimulator2024[.]exe$/ {{print $1}}')
+tr '\000' '\n' < "/proc/$pid/environ" | grep -Fxq 'FEX_APP_CONFIG=C:/stratos-xr/direct-block-{fex_max_inst}.json'
+if tr '\000' '\n' < "/proc/$pid/environ" | grep -q '^FEX_MAXINST='; then exit 1; fi
+""")
+        print(f"Game environment verified block profile {fex_max_inst}.")
     if boot_prime:
         probe_boot_prime()
     if vfs_cache:
@@ -713,6 +781,10 @@ def parse_args(argv=None):
                       help="Verify live Qualcomm AVC output and Adreno color conversion in Direct MSFS")
     parser.add_argument("--vfs-cache", action="store_true",
                         help="Use the verified package directory cache during an MSFS run")
+    parser.add_argument("--evshim-fast-read", action="store_true",
+                        help="Try the standalone evshim descriptor check for this game launch")
+    parser.add_argument("--fex-max-inst", type=int, choices=(128, 500),
+                        help="Test FEX block limits with --fex-mode")
     parser.add_argument("--fex-mode", choices=fex_profile_device.EXEC_MODES,
                         help="Require a preinstalled, verified FEX DLL and a fresh private profile")
     parser.add_argument("--sr-mode", choices=tuple(vr.SR_MODES), default="sgsr1",
@@ -750,11 +822,13 @@ def parse_args(argv=None):
             parser.error("--10x requires --game or --game-webview")
         args.sleep_2d_mirror = True
         args.triple_ring = True
+    if args.fex_max_inst is not None and not args.fex_mode:
+        parser.error("--fex-max-inst requires --fex-mode")
     if args.fex_mode and not args.game_webview:
         parser.error("--fex-mode requires --game-webview")
     if args.jsc_baseline and not args.fex_mode:
         parser.error("--jsc-baseline requires --fex-mode")
-    game_only = (args.vfs_cache or args.spirv_cache or args.tso_mode != "strict" or
+    game_only = (args.evshim_fast_read or args.vfs_cache or args.spirv_cache or args.tso_mode != "strict" or
                  args.jsc_baseline or args.uma_clamp is not None or args.boot_video_freeze or
                  args.arm64ec_middleware or args.quiet_logs or args.sleep_2d_mirror or
                  args.dxgi_fps_limit is not None or args.boot_prime)
@@ -788,6 +862,7 @@ def main():
             boot_video_freeze=args.boot_video_freeze, arm64ec_middleware=args.arm64ec_middleware,
             quiet_logs=args.quiet_logs, sleep_mirror=args.sleep_2d_mirror,
             triple_ring=args.triple_ring, dxgi_fps_limit=args.dxgi_fps_limit, boot_prime=args.boot_prime,
+            fex_max_inst=args.fex_max_inst, evshim_fast_read=args.evshim_fast_read,
         )
         return
     stage(p)

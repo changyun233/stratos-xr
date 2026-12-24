@@ -12,16 +12,18 @@ if __package__:
 else:
     import boot_compare
     import pico_boot
+    import fex_profile_device
 
 
-def config(pid, sched, memory=False):
+def config(pid, sched, memory=False, *, misses=False):
     if type(pid) is not int or not 0 < pid < 2**31:
         raise ValueError("Invalid target PID")
     if memory and not sched:
         raise ValueError("--memory requires --sched")
     text = "duration_ms: 5000\nbuffers { size_kb: 2048 fill_policy: DISCARD }\n"
     # Independent leaders work on PICO where follower events produced an empty trace.
-    for counter in ("HW_CPU_CYCLES", "HW_INSTRUCTIONS"):
+    events = ("HW_CACHE_MISSES", "HW_BRANCH_MISSES") if misses else ("HW_CPU_CYCLES", "HW_INSTRUCTIONS")
+    for counter in events:
         text += f"""data_sources {{ config {{
   name: "linux.perf"
   target_buffer: 0
@@ -75,11 +77,11 @@ def verify(adb, run):
     return status["observed"]
 
 
-def record(adb, run, output, sched, memory=False, jit_wine_pid=None, jit_mode="oryon-jit"):
+def record(adb, run, output, sched, memory=False, jit_wine_pid=None, jit_mode="oryon-jit", misses=False):
     boot_compare.read_run(run, boot_compare.PICO)
     if type(run.get("start_ticks")) is not int or output.suffix != ".pftrace":
         raise ValueError("Provide a complete process identity and new .pftrace output")
-    pbtxt = config(run.get("pid"), sched, memory)
+    pbtxt = config(run.get("pid"), sched, memory, misses=misses)
     if any(output.with_suffix(ext).exists() for ext in (".pbtxt", ".pftrace", ".capture.json")):
         raise FileExistsError("Choose a fresh trace name")
     if jit_wine_pid is not None:
@@ -103,6 +105,8 @@ def record(adb, run, output, sched, memory=False, jit_wine_pid=None, jit_mode="o
         f.write(proc.stdout)
     meta = {key: run[key] for key in ("pid", "start_ticks", "build_id", "clock")}
     meta.update(before=before, after=after, bytes=len(proc.stdout), sched=sched)
+    if misses:
+        meta["misses"] = True
     if memory:
         meta["memory"] = True
     with output.with_suffix(".capture.json").open("x") as f:
@@ -118,6 +122,8 @@ def main():
     parser.add_argument("boot", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--serial", default=os.environ.get("ANDROID_SERIAL"))
+    parser.add_argument("--misses", action="store_true",
+                        help="Sample cache and branch misses instead of cycles and instructions")
     parser.add_argument("--sched", action="store_true", help="include device scheduling in a separate buffer")
     parser.add_argument("--memory", action="store_true",
                         help="include system PSI, per-CPU frequency polls and direct reclaim events (requires --sched)")
@@ -133,7 +139,7 @@ def main():
     os.umask(0o077)
     try:
         meta = record(["adb", "-s", args.serial], boot_compare.load_json(args.boot), args.output,
-                      args.sched, memory=args.memory, jit_wine_pid=args.jit_wine_pid, jit_mode=args.jit_mode)
+                      args.sched, memory=args.memory, jit_wine_pid=args.jit_wine_pid, jit_mode=args.jit_mode, misses=args.misses)
     except (ValueError, KeyError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         sys.exit(f"boot profile: {exc}")
     print(json.dumps(meta))

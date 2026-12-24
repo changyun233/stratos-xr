@@ -10,12 +10,12 @@ import subprocess
 import sys
 
 if __package__:
-    from . import boot_compare as boot, boot_stages as stages, window_pressure as pressure
+    from . import boot_compare as boot, boot_stages as stages, window_pressure as pressure, boot_bionic
 else:
-    import boot_compare as boot, boot_stages as stages, window_pressure as pressure
+    import boot_compare as boot, boot_stages as stages, window_pressure as pressure, boot_bionic
 
 S = stages.SECOND
-EVENTS = {0: "other", 1: "cpu_clock", 2: "cycles", 3: "instructions"}
+EVENTS = {0: "other", 1: "cpu_clock", 2: "cycles", 3: "instructions", 4: "cache_misses", 5: "branch_misses"}
 
 # Return one numeric-only JSON object from one load. Never select names of
 # frames, processes, modules, arguments, or addresses from the input trace.
@@ -43,7 +43,8 @@ WITH target AS (
   FROM sequenced GROUP BY sid
 ), perf AS (
   SELECT t.perf_session_id AS sid,
-         CASE t.name WHEN 'cpu-clock' THEN 1 WHEN 'cpu-cycles' THEN 2 WHEN 'instructions' THEN 3 ELSE 0 END AS event,
+         CASE t.name WHEN 'cpu-clock' THEN 1 WHEN 'cpu-cycles' THEN 2 WHEN 'instructions' THEN 3
+              WHEN 'cache-misses' THEN 4 WHEN 'branch-misses' THEN 5 ELSE 0 END AS event,
          t.is_timebase AS timebase, c.ts, c.value, t.cpu, t.utid
   FROM perf_counter_track t JOIN counter c ON c.track_id=t.id
 ), perf_groups AS (
@@ -258,8 +259,10 @@ def main(argv=None):
     parser.add_argument("watch", type=Path, help="same-launch numeric watch-boot.sh log")
     parser.add_argument("traces", type=Path, nargs="+")
     parser.add_argument("--trace-processor", required=True, type=Path, help="local Perfetto v59.1 executable")
+    parser.add_argument("--bionic-libc", type=Path, help="Matching device libc.so for read-path sample counts")
     args = parser.parse_args(argv)
     try:
+        library = boot_bionic.load(args.bionic_libc) if args.bionic_libc else None
         processor = args.trace_processor.resolve(strict=True)
         version = subprocess.run([str(processor), "--version"], check=True, capture_output=True,
                                  text=True, timeout=10).stdout.splitlines()[0]
@@ -281,6 +284,8 @@ def main(argv=None):
             sidecar = trace.with_suffix(".capture.json")
             capture = capture_bracket(boot.load_json(sidecar), boot_data, size) if sidecar.is_file() else None
             result = evaluate(query(processor, trace, boot_data["pid"]), run, marks, safe_end, capture=capture)
+            if library and result["quality"] in ("profile", "profile_and_scheduler"):
+                result["bionic_leaves"] = boot_bionic.query(processor, trace, boot_data["pid"], library)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             result = {"quality": "unverified", "issues": [str(error)]}
             size = trace.stat().st_size if trace.is_file() else None

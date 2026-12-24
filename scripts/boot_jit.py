@@ -156,7 +156,8 @@ def summarize(rows, tags, previous=None, operations=None):
 def analyze(processor, trace, record, watch, previous=None, operations=None):
     run = stages.read_run(record, boot.PICO)
     marks, end = profile.read_watch(watch, run)
-    bracket = profile.capture_bracket(boot.load_json(trace.with_suffix(".capture.json")), record, trace.stat().st_size)
+    meta = boot.load_json(trace.with_suffix(".capture.json"))
+    bracket = profile.capture_bracket(meta, record, trace.stat().st_size)
     identity = stages.identity(record)
     pre, pid, _, left = read_snapshot(trace.with_name(trace.stem + "-pre.bin"), identity)
     post, pid2, right, _ = read_snapshot(trace.with_name(trace.stem + "-post.bin"), identity)
@@ -174,7 +175,8 @@ def analyze(processor, trace, record, watch, previous=None, operations=None):
     result = subprocess.run([str(processor.resolve()), "query", "--no-agent", "--format", "csv",
                              str(trace.resolve()), query], capture_output=True, text=True, timeout=45, check=True)
     rows = summarize(csv.DictReader(io.StringIO(result.stdout)), tags, previous, operations)
-    if {row["event"] for row in rows if row["role"] == "main"} != {"cpu-cycles", "instructions"}:
+    expected = {"cache-misses", "branch-misses"} if meta.get("misses") is True else {"cpu-cycles", "instructions"}
+    if {row["event"] for row in rows if row["role"] == "main"} != expected:
         raise ValueError("Missing main-thread PMU stream")
     return dict(trace=trace.name, age_s=quality["boottime_window"]["process_age_s"], phase=quality["boottime_window"]["phase"], stable_buffers=len(tags),
                 generations=[len(pre), len(post)], samples=rows)

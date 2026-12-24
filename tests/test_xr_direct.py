@@ -79,6 +79,31 @@ class DirectTest(unittest.TestCase):
         self.assertEqual(libs[-2], "/data/app/test/lib/arm64/libmap_merge_shim.so")
         self.assertTrue(libs[-1].endswith("/libstratos_turnip_ahb.so"))
 
+    def test_evshim_fast_read_replaces_one_library(self):
+        p = Mock(base="files/stratos-xr")
+        p.private.return_value = "/test"
+        p.shell.return_value = "package:/data/app/test/base.apk"
+        before = xr.environment(p)
+        trial = before.copy()
+        self.assertFalse(xr.parse_args(["--game-webview", "--10x"]).evshim_fast_read)
+        with patch("sys.stderr"), self.assertRaises(SystemExit):
+            xr.parse_args(["--evshim-fast-read"])
+        with patch.object(xr.window_fex, "stage") as stage, \
+             patch("pathlib.Path.read_bytes", return_value=b"probe"):
+            with self.assertRaises(ValueError):
+                xr.stage_fast_read(p, trial)
+            stage.assert_not_called()
+            with patch.object(xr, "EVSHIM_FAST_SHA", xr.hashlib.sha256(b"probe").hexdigest()):
+                xr.stage_fast_read(p, trial)
+                with self.assertRaises(ValueError):
+                    xr.stage_fast_read(p, trial)
+                with self.assertRaises(ValueError):
+                    xr.stage_fast_read(p, {"LD_PRELOAD": before["LD_PRELOAD"] + ":" + before["LD_PRELOAD"]})
+            stage.assert_called_once_with("files/stratos-xr/vr/direct/libstratos_evread.so", b"probe")
+        expected = before["LD_PRELOAD"].replace("/files/imagefs/usr/lib/libevshim.so",
+                                                "/files/stratos-xr/vr/direct/libstratos_evread.so")
+        self.assertEqual(trial, {**before, "LD_PRELOAD": expected})
+
     def test_vfs_preload(self):
         p = Mock(base="files/stratos-xr")
         env = {"LD_PRELOAD": "libmap_merge_shim.so:ahb.so"}
@@ -246,6 +271,36 @@ class DirectTest(unittest.TestCase):
         self.assertEqual(args.tso_mode, "strict")
         self.assertIsNone(args.fex_mode)
         self.assertFalse(args.jsc_baseline)
+
+    @patch.object(xr.window_fex, "stage")
+    def test_game_block_limit_is_scoped(self, stage):
+        entry = "envVars=FEX_MAXINST=500 FEX_MULTIBLOCK=1 FEX_TSOENABLED=1\n"
+        self.assertIsNone(xr.parse_args(["--game-webview", "--10x"]).fex_max_inst)
+        with patch("sys.stderr"), self.assertRaises(SystemExit):
+            xr.parse_args(["--game-webview", "--fex-max-inst", "128"])
+        for limit in (128, 500):
+            args = xr.parse_args(["--game-webview", "--fex-mode", "oryon-10x", "--fex-max-inst", str(limit)])
+            result = xr.game_block_limit(entry, args.fex_max_inst)
+            self.assertNotIn("FEX_MAXINST=", result)
+            self.assertIn(f"FEX_APP_CONFIG=C:/stratos-xr/direct-block-{limit}.json", result)
+            self.assertIn("FEX_MULTIBLOCK=1 FEX_TSOENABLED=1", result)
+            self.assertEqual(xr.json.loads(stage.call_args.args[1]), {
+                "Config": {"MaxInst": "500"},
+                "AppOverrides": {"FlightSimulator2024.exe": {"MaxInst": str(limit)}}})
+        for bad in (result, entry.replace("500", "128"), entry.rstrip() + " FEX_APP_CONFIG=unknown"):
+            with self.assertRaises(ValueError):
+                xr.game_block_limit(bad, 128)
+        with self.assertRaises(ValueError):
+            xr.game_block_limit(entry, 1)
+        self.assertEqual(stage.call_count, 2)
+        p = Mock()
+        p.private.return_value = result.strip()
+        xr.restore_experiment(p, "shortcut", result, entry)
+        p.put.assert_called_once_with("shortcut", entry.encode())
+        p.private.return_value = "different"
+        with self.assertRaises(ValueError):
+            xr.restore_experiment(p, "shortcut", result, entry)
+        self.assertEqual(p.put.call_count, 1)
 
     def test_dxgi_limit_is_opt_in_and_game_only(self):
         p = Mock()
