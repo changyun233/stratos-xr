@@ -146,7 +146,10 @@ rm -f "$vr/.verified-stratos"
 PROBES = {"hello": ("hello_xr.exe", b"-g D3D12", "hello.txt"),
           "handshake": ("Handshake.exe", b"", "packet.txt"),
           "net": (r"direct\NetProbe.exe", b"", "connectivity.txt"),
-          "html": (r"direct\HtmlProbe.exe", b"", "html-probe.txt")}
+          "html": (r"direct\HtmlProbe.exe", b"", "html-probe.txt"),
+          "SCread": (r"direct\SCread.exe", b"", "SCread.txt"),
+          "SCload": (r"direct\SCload.exe", b"", "SCload.txt"),
+          "SCcockpit": (r"direct\SCcockpit.exe", b"", "SCcockpit.txt")}
 
 
 def device(command, data=None):
