@@ -91,7 +91,24 @@ def read_watch(text, created):
                 found[name] = observed(bounds, "caller_supplied_coarse_watch",
                                        watch_age_s=[last_lower_age[number], age],
                                        vfs_reported_duration_ns=pressure.seconds_ns(reported) if reported != "-" else None)
+                cpu = pressure.value(row, "cpu_ms")
+                ready = pressure.value(row, "runnable_ms")
+                if cpu is not None and ready is not None:
+                    found[name]["main_at_poll_ms"] = {"cpu": cpu, "runnable": ready}
     return found, dropped_tail
+
+
+def main_between_polls(milestones):
+    """Main thread schedstat between observations, not exact VFS boundaries."""
+    start, end = (milestones[name] or {} for name in WATCH_STAGES.values())
+    a, b = start.get("main_at_poll_ms"), end.get("main_at_poll_ms")
+    if not a or not b:
+        return None
+    ages = [start["watch_age_s"][1], end["watch_age_s"][1]]
+    delta = {key: b[key] - a[key] for key in a}
+    if min(delta.values()) < 0 or sum(delta.values()) > (ages[1] - ages[0]) * 1000 + 2 * WATCH_SLOP_NS // 10**6:
+        raise ValueError("inconsistent main thread counters between VFS polls")
+    return {"poll_ages_s": ages, "cpu_ms": delta["cpu"], "runnable_ms": delta["runnable"]}
 
 
 def stage_table(milestones):
@@ -208,6 +225,7 @@ def analyze(pico_data, *, host_data=None, host_issue=None, watch=None, marks=Non
         "clock": CLOCK,
         "milestones": milestones,
         "stages": stage_table(milestones),
+        "main_between_vfs3_vfs4_polls": main_between_polls(milestones),
         "budget_diagnostics": budget_diagnostics(milestones, pico.process_created),
         "diagnostics": diagnostics,
     }

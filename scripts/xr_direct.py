@@ -17,11 +17,12 @@ else:
     from window_codec_evidence import collect_codec_evidence
 
 TSO_MODES = ("strict", "no-vec-tso", "relaxed")
+DXGI_LIMITS = (12, 15, 24, 30)
 
 
 def environment(p, *, sr_mode="sgsr1", interp_mode="ptw-depth", spirv_cache=False,
                 tso_mode="strict", jsc_baseline=False, uma_clamp=None, quiet_logs=False,
-                sleep_mirror=False, triple_ring=False):
+                sleep_mirror=False, triple_ring=False, dxgi_fps_limit=None):
     if tso_mode not in TSO_MODES:
         raise ValueError(f"Unsupported TSO mode: {tso_mode}")
     if uma_clamp is not None:
@@ -64,6 +65,10 @@ def environment(p, *, sr_mode="sgsr1", interp_mode="ptw-depth", spirv_cache=Fals
         env["STRATOS_XR_SLEEP_MIRROR"] = "1"
     if triple_ring:
         env["STRATOS_XR_TRIPLE_RING"] = "1"
+    if dxgi_fps_limit is not None:
+        if type(dxgi_fps_limit) is not int or dxgi_fps_limit not in DXGI_LIMITS:
+            raise ValueError("Unsupported DXGI frame rate limit")
+        env["VKD3D_FRAME_RATE"] = str(dxgi_fps_limit)
     return env
 
 
@@ -390,7 +395,7 @@ def game(p, *, webview=False, vfs_cache=False, fex_mode=None, sr_mode="sgsr1",
          interp_mode="ptw-depth", spirv_cache=False, tso_mode="strict",
          jsc_baseline=False, uma_clamp=None, boot_video_freeze=False,
          arm64ec_middleware=False, quiet_logs=False, sleep_mirror=False,
-         triple_ring=False):
+         triple_ring=False, dxgi_fps_limit=None):
     if jsc_baseline and not fex_mode:
         raise ValueError("--jsc-baseline requires --fex-mode (e.g. oryon-10x)")
     if fex_mode:
@@ -433,6 +438,7 @@ cp -p "$vr/direct/steam.before" "$desktop.clean" && mv -f "$desktop.clean" "$des
         p, sr_mode=sr_mode, interp_mode=interp_mode, spirv_cache=spirv_cache,
         tso_mode=tso_mode, jsc_baseline=jsc_baseline, uma_clamp=uma_clamp,
         quiet_logs=quiet_logs, sleep_mirror=sleep_mirror, triple_ring=triple_ring,
+        dxgi_fps_limit=dxgi_fps_limit,
     )
     keys = ["WINEDLLOVERRIDES", "LD_PRELOAD", "XR_RUNTIME_JSON", "STRATOS_XR_AHB",
             "STRATOS_XR_SR_MODE", "STRATOS_XR_INTERP_MODE"]
@@ -442,6 +448,8 @@ cp -p "$vr/direct/steam.before" "$desktop.clean" && mv -f "$desktop.clean" "$des
         keys.extend(["VKD3D_CONFIG", "VKD3D_DISABLE_EXTENSIONS", "VKD3D_SHADER_CACHE_PATH"])
     if uma_clamp is not None:
         keys.append("DXVK_CONFIG")
+    if dxgi_fps_limit is not None:
+        keys.append("VKD3D_FRAME_RATE")
     if tso_mode != "strict":
         keys.extend(["FEX_TSOENABLED", "FEX_VECTORTSOENABLED", "FEX_MEMCPYSETTSOENABLED",
                      "FEX_HALFBARRIERTSOENABLED"])
@@ -507,7 +515,7 @@ if test -f "$vr/stratos_xr.log"; then mv "$vr/stratos_xr.log" "$vr/direct/sample
     if webview:
         activate_webview()
     expected_dxgi = overrides.get("DXVK_CONFIG", "dxgi.maxDeviceMemory=4096;dxgi.maxSharedMemory=5120")
-    wait_game(expected_dxgi=expected_dxgi)
+    wait_game(expected_dxgi=expected_dxgi, expected_fps=dxgi_fps_limit)
     if vfs_cache:
         vr.device(r"""
 pid=$(ps -A -o PID,NAME | awk '/MSFS2024.*FlightSimulator2024[.]exe$/ {print $1}')
@@ -542,7 +550,7 @@ fi
     raise SystemExit("Native client startup not confirmed")
 
 
-def wait_game(expected_dxgi="dxgi.maxDeviceMemory=4096;dxgi.maxSharedMemory=5120"):
+def wait_game(expected_dxgi="dxgi.maxDeviceMemory=4096;dxgi.maxSharedMemory=5120", *, expected_fps=None):
     # An Android activity may finish before Dock has even launched the title.
     if isinstance(expected_dxgi, (tuple, list)) and len(expected_dxgi) == 2:
         expected_dxgi = f"dxgi.maxDeviceMemory={int(expected_dxgi[0])};dxgi.maxSharedMemory={int(expected_dxgi[1])}"
@@ -550,6 +558,11 @@ def wait_game(expected_dxgi="dxgi.maxDeviceMemory=4096;dxgi.maxSharedMemory=5120
         r"dxgi\.maxDeviceMemory=\d+;dxgi\.maxSharedMemory=\d+", expected_dxgi
     ):
         raise ValueError("Invalid expected DXGI config")
+    fps_check = ""
+    if expected_fps is not None:
+        if type(expected_fps) is not int or expected_fps not in DXGI_LIMITS:
+            raise ValueError("Invalid expected DXGI frame rate")
+        fps_check = rf"""tr '\000' '\n' < "/proc/$pid/environ" | grep -Fxq 'VKD3D_FRAME_RATE={expected_fps}'"""
     for _ in range(90):
         state = vr.device(r'''
 if ps -A -o NAME | grep -qi 'steamwebhelper[.]exe$'; then exit 1; fi
@@ -560,6 +573,7 @@ if test -n "$pid" && grep -q 'launch-game-running=1' "$vr/../steam.txt"; then
     grep -q libstratos_turnip_ahb.so "/proc/$pid/maps"
     tr '\000' '\n' < "/proc/$pid/environ" | grep -Fxq ''' + shlex.quote("DXVK_CONFIG=" + expected_dxgi) + r'''
     tr '\000' '\n' < "/proc/$pid/environ" | grep -Fxq 'STRATOS_XR_AHB=1'
+    ''' + fps_check + r'''
     echo ready
 fi
 ''')
@@ -681,7 +695,9 @@ def parse_args(argv=None):
     parser.add_argument("--spirv-cache", action="store_true",
                         help="Enable persistent serialized SPIR-V disk cache (disable shader_module_identifier)")
     parser.add_argument("--tso-mode", choices=TSO_MODES, default="strict",
-                        help="FEX memory ordering mode: strict, no-vec-tso (safe SIMD barrier drop), or relaxed")
+                        help="FEX memory ordering mode. Non-strict modes are experimental.")
+    parser.add_argument("--dxgi-fps-limit", type=int, choices=DXGI_LIMITS,
+                        help="Limit vkd3d DXGI presentation for the entire game process, including after loading")
     parser.add_argument("--jsc-baseline", action="store_true",
                         help="Enable bounded CoherentGT JSC Baseline JIT (requires --fex-mode)")
     parser.add_argument("--uma-clamp", nargs=2, type=int, metavar=("DEVICE_MIB", "SHARED_MIB"), default=None,
@@ -711,7 +727,8 @@ def parse_args(argv=None):
         parser.error("--jsc-baseline requires --fex-mode")
     game_only = (args.vfs_cache or args.spirv_cache or args.tso_mode != "strict" or
                  args.jsc_baseline or args.uma_clamp is not None or args.boot_video_freeze or
-                 args.arm64ec_middleware or args.quiet_logs or args.sleep_2d_mirror)
+                 args.arm64ec_middleware or args.quiet_logs or args.sleep_2d_mirror or
+                 args.dxgi_fps_limit is not None)
     if game_only and not (args.game or args.game_webview):
         parser.error("Game optimization flags require --game or --game-webview")
     return args
@@ -741,7 +758,7 @@ def main():
             tso_mode=args.tso_mode, jsc_baseline=args.jsc_baseline, uma_clamp=args.uma_clamp,
             boot_video_freeze=args.boot_video_freeze, arm64ec_middleware=args.arm64ec_middleware,
             quiet_logs=args.quiet_logs, sleep_mirror=args.sleep_2d_mirror,
-            triple_ring=args.triple_ring,
+            triple_ring=args.triple_ring, dxgi_fps_limit=args.dxgi_fps_limit,
         )
         return
     stage(p)

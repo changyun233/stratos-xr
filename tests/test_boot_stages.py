@@ -33,6 +33,17 @@ def marks(click=85):
 
 
 class BootStagesTest(unittest.TestCase):
+    def test_main_counters_use_first_poll_of_each_list(self):
+        watch = ("age_s vfs_done vfs_last_s cpu_ms runnable_ms\n"
+                 "10 2 1 5000 100\n20 3 2 9000 200\n30 3 2 12000 350\n40 4 19 17500 700\n")
+        key = "main_between_vfs3_vfs4_polls"
+        self.assertEqual(stages.analyze(record(), watch=watch)[key],
+                         {"poll_ages_s": [20, 40], "cpu_ms": 8500, "runnable_ms": 500})
+        self.assertIsNone(stages.analyze(record(), watch=WATCH)[key])
+        for bad in ("8000", "40000"):
+            with self.assertRaises(ValueError):
+                stages.analyze(record(), watch=watch.replace("17500", bad))
+
     def test_absolute_exact_threshold_over_and_straddling(self):
         for lo, hi, verdict in ((100 * S, 100 * S, "pass"), (100 * S + 1, 100 * S + 1, "fail"),
                                 (100 * S, 100 * S + 1, "unverified")):

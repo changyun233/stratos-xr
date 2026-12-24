@@ -235,6 +235,7 @@ class DirectTest(unittest.TestCase):
 
     def test_parse_args_10x_preset(self):
         args = xr.parse_args(["--game-webview", "--10x"])
+        self.assertIsNone(args.dxgi_fps_limit)
         self.assertFalse(args.spirv_cache)
         self.assertFalse(args.vfs_cache)
         self.assertFalse(args.boot_video_freeze)
@@ -246,8 +247,30 @@ class DirectTest(unittest.TestCase):
         self.assertIsNone(args.fex_mode)
         self.assertFalse(args.jsc_baseline)
 
+    def test_dxgi_limit_is_opt_in_and_game_only(self):
+        p = Mock()
+        p.private.return_value = "/data/user/0/com.winlator.cmod"
+        p.shell.return_value = "package:/data/app/test/base.apk"
+        default = xr.environment(p)
+        self.assertNotIn("VKD3D_FRAME_RATE", default)
+        args = xr.parse_args(["--game-webview", "--10x", "--dxgi-fps-limit", "12"])
+        limited = xr.environment(p, dxgi_fps_limit=args.dxgi_fps_limit)
+        self.assertEqual(limited, {**default, "VKD3D_FRAME_RATE": "12"})
+        with self.assertRaises(ValueError):
+            xr.environment(p, dxgi_fps_limit=0)
+        with patch("sys.stderr"), self.assertRaises(SystemExit):
+            xr.parse_args(["--dxgi-fps-limit", "12"])
+
     @patch.object(xr.time, "sleep")
     def test_wait_for_game_custom_uma_clamp(self, sleep):
         with patch.object(xr.vr, "device", return_value="ready\n") as device:
             xr.wait_game(expected_dxgi=(2560, 2560))
             self.assertIn("dxgi.maxDeviceMemory=2560;dxgi.maxSharedMemory=2560", device.call_args_list[0].args[0])
+
+    def test_game_checks_requested_frame_rate_in_process(self):
+        with patch.object(xr.vr, "device", return_value="ready\n") as device:
+            xr.wait_game(expected_fps=12)
+            self.assertIn("grep -Fxq 'VKD3D_FRAME_RATE=12'", device.call_args_list[0].args[0])
+            device.reset_mock()
+            xr.wait_game()
+            self.assertNotIn("VKD3D_FRAME_RATE", device.call_args_list[0].args[0])
