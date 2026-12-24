@@ -122,3 +122,33 @@ Wine ARM64EC splits bridge libraries into two halves with **different compilers 
    * Container OpenXR trace (only during active debugging): set `WINEDEBUG=+openxr` in `configs/container-env.env`.
    * Memory pressure & LMKD watch: `adb shell dumpsys meminfo` and `adb shell cat /proc/meminfo` (keep `MemAvailable > 1.2 GB` during flight).
    * VMA map count check for Wine process: `adb shell "wc -l /proc/<wine_pid>/maps"` (verify `map_merge_shim` keeps count well below `/proc/sys/vm/max_map_count`).
+
+## 7. Direct VR and the Sedona cockpit benchmark
+
+* Follow [Direct setup](docs/DIRECT_PICO.md) in the isolated `xuser-4` prefix. Use
+  `ANDROID_SERIAL` when USB and Wi-Fi are both connected. Check the device serial
+  before deployment. Wireless TCP mode can reset on reboot. Keep host network
+  settings, account data, raw logs and headset captures out of Git.
+* Run `python3 -B scripts/xr_direct.py` first. Confirm four views, AHB release,
+  host draws and clean shutdown. Wait for Wine to exit. For a previously linked
+  account, use `python3 -B scripts/xr_direct.py --game-webview`. The blank WebView
+  supports session reuse only. If asked to link an account, leave that decision
+  to its owner. Keep desktop Steam CEF disabled.
+* During authentication, track VFS progress with `bash scripts/live-probe.sh progress`.
+  A HangDetector report or 8/22 screen can persist while mounts advance. Select
+  Start and confirm the main menu before using `toggle-vr` and `center-vr`.
+* Follow [Sedona](docs/SEDONA.md) for a stationary C172 trial. Use
+  `scripts/sedona.py` through the app's WinHandler. A separate Wine process
+  launched under ADB run-as can return success from SimConnect Open without
+  delivering the OPEN callback. Wait for that callback before FlightLoad.
+  Use `verify --vr` and confirm the visible cockpit before reporting success.
+  Keep the aircraft parked below the flight memory threshold.
+* Measure new frames from the change in WxrDirect `drawn` over elapsed time
+  within a single session. Repeated submissions can inflate `submitted`.
+  Record the game's actual view count and swapchains separately from hello_xr.
+  Report static cockpit, menu and dynamic flight results separately.
+* See [FEX comparison](docs/FEX_PRIVATE_EXEC.md) before swapping DLLs. Keep
+  `oryon-recycle` opt-in. Archive counters after normal exit and sync. Use the
+  Wine game PID for FEX counters and the Android PID for process memory. Record
+  PSS, SwapPss and system MemAvailable separately. Check GPU recovery logs and
+  LMKD evidence before attributing a SIGKILL to memory pressure.

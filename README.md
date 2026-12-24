@@ -4,11 +4,17 @@
 
 ## 真机进展
 
-[窗口启动](docs/PHASE1.md#pico-系统窗口)已在 PICO Space Pro 上验证。游戏启动时保留系统环境，窗口可以移动，右侧按钮可打开 PICO 系统键盘。默认启动不创建 OpenXR 会话。
+**2026-12-24 · 已在 PICO Space Pro 上进入 MSFS 2024 的 C172 静态 VR 驾驶舱。** 测试使用 Steam Win32 版、轻量客户端、已有 Xbox 会话和 Direct v3，未启动桌面 Steam CEF。通过 SimConnect 从主菜单加载塞多纳存档，头显画面和遥测均确认了驻车状态下的驾驶舱。首次账号关联仍需本人完成。
 
-[Phase 1 真机验证](docs/PHASE1.md#首次登录后的加载) 已在 PICO Space Pro 上完成 Steam 与 Xbox 登录，进入 MSFS 2024 的 2D 主界面。此次使用[独立测试容器](docs/PHASE1.md#pico-上的第二次独立测试)与临时授权的官方 Steam CEF。Steam 重启可自动登录，微软页面支持 PICO 系统键盘。头显内已确认自由飞行等菜单按钮和背景正常显示。默认轻量容器仍停在 Xbox Network 关联页。
+| 验证场景 | 真机结果 | 复现与限制 |
+| --- | --- | --- |
+| `hello_xr -g D3D12` | 四视图，约 74 FPS | [Direct 构建与验证](docs/DIRECT_PICO.md) |
+| MSFS VR 主菜单 | 双视图，每眼 960×888，约 11.7 次新绘制/秒 | [FEX 内存与翻译开销对照](docs/FEX_PRIVATE_EXEC.md) |
+| 塞多纳 C172 驾驶舱 | 22.039 秒内 19 次新绘制，约 0.86 次/秒 | [读档与遥测检查](docs/SEDONA.md) |
 
-[Phase 2 真机试验](docs/PHASE2.md) 已在头显中确认 MSFS 的立体画面和转头跟随，并打开自由飞行地图。当前用 WinlatorXR 预览复制，每眼 640×720。独立 SPIR-V 缓存[复测](perfetto_analysis_report.md)中主菜单为 12.56 FPS，自由飞行地图两个一分钟窗口分别为 13.65 和 13.43 FPS。地图初测约 2.14 FPS，两轮条件有差异。尚未验证驾驶舱和流畅飞行。
+切入驾驶舱时系统可用内存最低约 400 MiB，低于飞行所需的 1.2 GiB 余量。当前验证范围为静态座舱，尚未验证动态飞行、游戏四视图或深度插帧。
+
+[系统窗口模式](docs/PHASE1.md#pico-系统窗口)保留 PICO 系统环境，默认不创建 OpenXR 会话。[早期 VR 预览复制实验](docs/PHASE2.md)使用每眼 640×720，相关测量单独记录。
 
 ## 目标架构
 

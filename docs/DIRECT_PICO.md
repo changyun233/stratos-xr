@@ -4,6 +4,21 @@
 
 渲染线程绑核仅在 `--exclusive-prime` 构建中启用。本轮 `--quad-xr` 实测未启用该选项。
 
+**当前复测入口**　已有账号会话使用下文的 `--game-webview` 路径。四视图样例验证通过后，可按[塞多纳静态座舱流程](SEDONA.md)复测。早期普通 `--game` 和 WebView 的认证现象分别记录在下文。
+
+## 无线 ADB
+
+仅在可信网络上使用。USB 授权后通过 `adb devices -l` 确认序列号并赋给变量 `usb`。用 `adb -s "$usb" shell ip -4 addr show wlan0` 查询头显的局域网地址并赋给变量 `ip`，去掉子网前缀长度。
+
+```bash
+adb -s "$usb" tcpip 5555
+adb connect "$ip:5555"
+export ANDROID_SERIAL="$ip:5555"
+adb shell getprop ro.serialno
+```
+
+核对无线端的序列号与 USB 一致，再拔线并运行 `adb shell date`。本次测试的量产系统拒绝持久化 TCP 端口。开发机上的 `stratos-pico-adb.timer` 是本地用户服务，依赖已授权的 USB 设备和匹配的网络。头显重启后可能需要短暂接入 USB。该服务及地址、设备编号未纳入仓库，其他主机可直接使用上述命令。
+
 ## 观察结果
 
 Khronos hello_xr 1.1.49 使用 `-g D3D12`。双视图对照和四视图都在约 30 秒后正常销毁实例。四视图为每眼一张 960×888 外围图和一张 1440×1440 中心图，双缓冲共 8 个 AHB。宿主使用两个投影层。PICO 空间截图能看到蓝色方块。日志记录了 acquire 和 release 栅栏以及实际绘制和 xrEndFrame 成功。
@@ -97,5 +112,14 @@ bash scripts/live-probe.sh toggle-vr
 
 * 游戏自行选择两视图，各一条 960×888、DXGI 格式 29 的颜色交换链，单投影层。未创建深度交换链。没有桌面 Steam 网页进程。
 * 02:25:27.165 Direct v3 连接，宿主第 1 帧和第 900 帧的绘制时间分别为 02:25:27.648、02:26:44.219。899 个间隔共 76.571 秒，约 11.74 FPS。第 900 次 xrEndFrame 成功时已有 898 次新绘制。游戏侧最后一个采样点为 1050 帧、1048 次归还。02:26:53.201 断开，xrDestroyInstance 成功，回到平面菜单。
-* VR 期间可用内存采样最低约 619 MiB，游戏换出约 4.5 GiB。低于飞行需要的 1.2 GiB 余量，未起飞。未验证座舱、游戏四视图、深度插帧和佩戴时的游戏眼动。游戏退出时报告 SAVE_SAVE_GAME_PROCESS 和 GAME_WORLDMAP，退出码为 0，轻量宿主正常关闭。
+* VR 期间可用内存采样最低约 619 MiB，游戏换出约 4.5 GiB。低于飞行需要的 1.2 GiB 余量，未起飞。该轮未验证座舱、游戏四视图、深度插帧和佩戴时的游戏眼动。游戏退出时报告 SAVE_SAVE_GAME_PROCESS 和 GAME_WORLDMAP，退出码为 0，轻量宿主正常关闭。
 * 本地证据在 build/direct-runs/ 下，包括 client-2.txt、msfs-game-host.txt、msfs-game-runtime.txt、webview-watch.txt 和 msfs-webview-vr.png。原始截图可能含游戏昵称，不纳入版本库。
+
+
+## 2026-12-24 塞多纳静态驾驶舱
+
+使用原有 `oryon-10x`，关闭额外的 FEX 计数器，平面和 VR 的 PrimaryScaling 分别为 0.70 和 0.75。第一次平面读档后，PICO 记录 GPU no-retire 并终止游戏。后续在 VR 主菜单直接读档，加载时先出现虚拟屏幕和跑道。等到游戏报告 `GAME_PLAY`，头显画面才进入驾驶舱。
+
+10:23:28 至 10:23:36 的 SimConnect 采样确认相机为 2、VR 为 1、驻车为 1、运动模拟为 0。宿主在 10:23:23.668 至 10:23:45.707 期间的 `drawn` 从 965 增至 984，约 0.86 次新绘制/秒。`submitted` 包含重复画面，不能用作游戏帧率。切入座舱时可用内存最低为 400 MiB，未起飞。测试后恢复了原始画质和 SimConnect 配置。
+
+见[复测步骤与场景校验](SEDONA.md)和[独立 FEX 对照结果](FEX_PRIVATE_EXEC.md)。本次座舱复测未比较两种 FEX 构建。
