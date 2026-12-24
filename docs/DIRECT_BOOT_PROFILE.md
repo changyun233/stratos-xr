@@ -157,7 +157,7 @@ python3 -B scripts/xr_direct.py --game-webview --10x --fex-mode oryon-10x --adb-
    - [extended-volatile-metadata-fix.patch](../patches/fex/extended-volatile-metadata-fix.patch) 修复了上游 FEX 2610 `ExtendedVolatileMetadata` 的三处缺陷：无指令例外列表时 `BlockInForceTSOValidRange` 未置位导致整段失效、`FLAG_FORCE_TSO`（`XCHG`/隐式 `LOCK`）被区间覆盖以及并发加载 DLL 时 `ForceTSOValidRanges` 缺少读写锁保护（`ForceTSOMutex`），并补充小写模块名匹配。
    - 构建并校验 `oryon-vol`（先通过四视图 `hello_xr` 2,100 帧与 2,098 次释放）后，可通过 `--fex-mode oryon-vol --fex-fast-boot --fex-volatile-meta` 仅对单线程自解压段 `.text[12]`（`d184000-e543a00`）及纯计算中间件 DLL 放宽标量 TSO，保留主引擎严格 TSO。
 2. **4K 媒体帧缓冲复用（`--mf-pool`）**：
-   - 在保持高通硬件 AVC 持续解码和 `--verify-video` 严格校验通过的前提下，复用 `stratosmfpool.dll` 的 4K `IMFMediaBuffer`，实测第 1–4 组 VFS 挂载全程 `SwapPss` 保持 `0 KiB`、`MemAvailable` 维持在 `2.0–3.2 GiB`，消除启动中段 ZRAM 换页抖动并降低 `wine_threadpool` 复制负载。
+   - `stratosmfpool.dll` 复用 4K `IMFMediaBuffer`，保留每帧复制路径。有池轮保持高通硬件 AVC 持续解码并通过 `--verify-video`，第 1–4 组 VFS 挂载期间采得的 `SwapPss` 均为 `0 KiB`、`MemAvailable` 为 `2.0–3.2 GiB`。后续无池轮截至第四组的 `SwapPss` 样本也均为零。两轮缓存、试验顺序和温度未配平，尚无缓冲池对 ZRAM 换页或 `wine_threadpool` 复制负载的因果测量。
 3. **8 核工作/后台线程分区（`--adb-cores turbo`）与恢复弹窗探针**：
    - [direct_cores.py](../scripts/direct_cores.py) 新增 `turbo` 模式，将 2D 阶段渲染、媒体、音频及辅助进程放到后台核掩码 `0xc0`，同时确保包含 `wine_threadpool` 在内的全部工作线程保留在快核 `0x3f`，并在会话结束时退出后台轮询子进程；[live-probe.sh](../scripts/live-probe.sh) 新增 `press-continue` 用于处理异常退出后的恢复确认框。
 
@@ -170,3 +170,110 @@ python3 -B scripts/xr_direct.py
 python3 -B scripts/xr_direct.py --game-webview --10x --fex-mode oryon-vol \
   --fex-fast-boot --fex-volatile-meta --mf-pool --arm64ec-middleware --evshim-fast-read
 ```
+
+## 原生调度与 Start 计时复测
+
+先按 [Direct 流程](DIRECT_PICO.md)核对设备和隔离前缀，完成四视图样例并等待 Wine 退出。两种命令各跑一轮，两轮之间先确认游戏正常退出、轻量客户端同步完成、Wine 空闲并归档 FEX 计数器。仅对第二轮打开 ADB 调度开关。两轮均使用已安装的 oryon-10x，保留严格 TSO、持续硬解和 GPU 转色。
+
+```bash
+python3 -B scripts/xr_direct.py --game-webview --10x --fex-mode oryon-10x --mf-pool
+# 完成本轮退出和归档后再启动下一轮
+python3 -B scripts/xr_direct.py --game-webview --10x --fex-mode oryon-10x --mf-pool --adb-cores turbo
+```
+
+`turbo` 使用 [Android 原生调度器](../tools/android/direct_cores.c)。可通过 `bash scripts/build-direct-cores.sh` 预编译。脚本在产物缺失或过期时自动构建，使用 NDK 27.0.12077973、arm64、API 28。调度器检查应用 UID、进程名称和本轮会话标记。游戏线程超过 12 个后每 4 秒扫描一次，仅在掩码不符时请求修改。比较 CPU 5 和 6 的频率上限决定分区，频率上限无法代表实际驻留频率。通过 `adb logcat -s StratosCores:I` 核对本轮峰值线程数、修改和失败次数。若未匹配游戏线程，不能把结果作为调度生效的证据。与普通启动对比时，ADB 路径本身也改变了调度组。隔离线程分区效果需额外用 `--adb-cores all` 对照。
+
+在另一终端为本轮记录 `boot.json` 和 `watch`，沿用上文流程。第 4 组挂载完成、接近 Start 时可在装有 OpenCV Python 和 pico-cli 的主机上执行以下命令。设置 `ANDROID_SERIAL`，使用本地确认过的中文双蓝按钮空间截图作为参考。当前标定为 1920×1080，两个标签左上角约为 (1039,928) 和 (1347,922)。
+
+```bash
+python3 -B scripts/direct_start.py "$run/boot.json" "$run/watch" \
+  build/boot-hw-exec/start.png "$run/marks.json" --attempts 12 --press
+```
+
+默认仅识别。显式传入 `--press` 后，连续两张新截图的“可访问性”和“开始”文字、间距及蓝色背景均匹配时调用一次 `press-start`，该探针发送两次鼠标点击。识别时检查 Android PID、启动时钟刻度和构建号。发生超时或输入结果不明时不会重试，已预留的输出文件可能为空。截图只存入临时目录。头显移动、悬停高亮或语言不同可能导致漏检，此时目视检查。账号链接由所有者处理。计时覆盖第二张截图和探针调用的各自时间区间，仍须确认地球、菜单控件和消息泵响应后再记录 `menu_ready`。使用 [分阶段热点分析](BOOT_STAGE_HOTSPOTS.md) 处理另行采集的 oryon-ir 诊断窗口。
+
+### 2026-12-24 B3110 实机观察
+
+先跑四视图 D3D12 样例，记录 2100 帧、2098 次 AHB 释放、宿主绘制与实例销毁成功。普通缓冲池首次尝试约第 42 秒退出，未创建交换链，原因未确认。归档后重试和之后的原生 turbo 轮均使用构建 27379955，保持完整内容，已验证硬解和 oryon-10x。以下取自本地 `build/device-mf-test/` 的 `pool-retry` 与 `turbo2`，每种配置仅有一轮成功样本。
+
+| 观测 | 普通缓冲池 | 缓冲池 + ADB turbo |
+|---|---:|---:|
+| 首次轮询到第三组完成 | 167 s | 167 s |
+| 首次轮询到第四组完成 | 337 s | 301 s |
+| 第四组游戏内部计时 | 170.7264 s | 135.6819 s |
+| 上述两次轮询间主线程运行 | 85.806 s | 83.839 s |
+| 上述两次轮询间主线程就绪等待 | 32.943 s | 16.630 s |
+| 第四组完成轮询时系统 MemAvailable | 1038 MiB | 1678 MiB |
+| 观察到 Start | 约 467 s，目视 | 387.01–388.13 s，双帧识别 |
+
+`boot_stages.py` 的 `main_between_vfs3_vfs4_polls` 统计 5 秒轮询边界内的调度计数，不能与游戏内部计时逐毫秒对应。turbo 轮通过会话标记和实际线程掩码核验，2D 渲染线程在 6–7，主线程和 Wine 线程池在 0–5。原生调度器在 Wine 重置主线程掩码后重新应用了目标值。两轮第四组相差 35.0445 秒（20.5%），仍慢于历史按页失效轮的 114.2818 秒。测试顺序、频率、缓存和 ADB 调度组未配平。两轮都开启缓冲池，无法单独估计缓冲池的净收益。第四组结束前两轮采到的 SwapPss 都为零，世界加载后段均出现大量换页。
+
+普通轮识别探针较早结束，加载画面未触发输入。目视确认 Start 后手动调用一次 `press-start`，约第 522 秒抓到完整地球和菜单，随后窗口响应 27 ms。该时间来自主机截图时间与设备轮询的近似对照，缺少完整的 Android 时钟夹区。turbo 轮自动识别后在第 388.26–390.48 秒调用同一探针，按设备时钟在第 **420.58–425.19 秒** 确认完整菜单及 25 ms 窗口响应。两轮确认方式不同，不以端到端差值推算提速。普通轮和 turbo 轮最低 MemAvailable 分别为 582、642 MiB，峰值 SwapPss 分别为 4,940,260、4,431,276 KiB。没有进入 VR 或飞行。
+
+turbo 退出统计为 `game_threads=129 changes=169 failures=0`。游戏正常收到关闭请求后，ADB Wine 启动器返回 1，保留为异常。另行确认本轮游戏已结束、Steam 同步完成、探针结果为 0，调度器和 wineserver 均已退出。已归档计数并还原原版 winegstreamer 和快捷方式。复算本轮观测区间：
+
+```bash
+run=build/device-mf-test/turbo2
+python3 -B scripts/boot_stages.py "$run.menu-boot.json" --watch "$run.watch" --marks "$run.marks.json"
+```
+
+### 同日无缓冲池 turbo 复测
+
+本地 `build/device-no-pool/game.*` 使用 `--game-webview --10x --fex-mode oryon-10x --adb-cores turbo`。已核实严格 TSO 三项、磁盘缓存关闭、没有 `STRATOS_MF_POOL`、持续高通硬解和实际线程分区。前述有池 turbo 实测命令未传 `--10x`，与上文推荐复测命令有差异。本轮多出的三缓冲和休眠镜像变量由 [xrCreateInstance](../bridge/stratos_xr_pe.c) 读取，测试未切换到游戏 VR。两轮缓存状态未知，顺序和温度未配平。
+
+| 观测 | 有池 turbo | 无池 turbo |
+|---|---:|---:|
+| 首次观测 VFS3 / VFS4 | 167 / 301 s | 95 / 210 s |
+| 第四组内部计时 | 135.6819 s | 113.3412 s |
+| 两次轮询间主线程运行 / 就绪等待 | 83.839 / 16.630 s | 68.891 / 21.122 s |
+| VFS4 轮询时 MemAvailable | 1678 MiB | 1068 MiB |
+| Start 确认 | 387.01–388.13 s | 340.42–342.88 s |
+| 完整菜单确认 | 420.58–425.19 s | 514.35–517.39 s |
+
+无池轮至第四组结束的 SwapPss 样本也均为零，因此不能凭此前观察推断缓冲池消除了挂载阶段换页。无池轮较早出现 Start，但首次输入（343.03–345.42 秒）后仍为白色高亮按钮。再次输入（468.15–470.25 秒）后看到黑屏过渡，随后确认完整地球、菜单卡片及窗口响应 26 ms。两轮输入延迟不同，总时长保留全部等待，不用其差值评估缓冲池。无池轮未达 100 秒。
+
+为这种已目视确认的高亮状态增加了独立的 `direct_start.py --highlighted` 选项。它只匹配上移的黑字白底“开始”和相邻蓝色“可访问性”。原探针默认仍要求双蓝按钮。需要重试时使用新的输出文件，保留第一次的 marks，避免覆盖首次确认和输入时间。此次高亮识别使用本轮截图离线验证，实机重试由操作员触发。
+
+无池轮最低 MemAvailable 596 MiB、最高 SwapPss 5,319,544 KiB。游戏建立后销毁了 XR 实例，未建立游戏 XR Session 或交换链。调度器退出统计为 `game_threads=131 changes=174 failures=0`。ADB Wine 启动器再次返回 1，单独确认 Steam 游戏结束、同步完成和探针成功，归档后恢复快捷方式与原版 winegstreamer。
+
+### 温控与已请求退出的证据
+
+操作员确认设备空闲后启动游戏，同轮生成 `boot.json` 后可运行以下观测。默认每 20 秒检查 Android 热状态及 CPU5/6 当时的频率上限，用 `CLOCK_BOOTTIME` 夹定采样区间。缺测在本地记录，保留其余进度和采样。系统热状态 4 或更高时可用示例中的 `--stop-status 4` 暂停后续调度窗并提示操作员检查系统状态。热观测默认只记录，不影响其他采样。配套的 `record_direct_windows.py` 启动每个 Perfetto 窗前检查当轮的 `stop-sched`。已开始的窗口自然结束，保留原始时钟。
+
+```bash
+python3 -B scripts/direct_thermal_watch.py "$run" --stop-status 4 &
+python3 -B scripts/record_direct_windows.py "$run"
+```
+
+已确认本轮 Winlator 游戏在前台而空间截图失败时，可用 `direct_start.py --display-capture` 读取官方普通显示截图。两种截图方式都要求连续两帧匹配 Start 和可访问性按钮。
+
+由操作员判断并请求正常退出。热观测脚本只读游戏身份、时钟和热状态，且只在主机写入记录和停止标记。使用已验证的本轮 Wine 游戏 PID，可单独调用正常关闭助手。先自行确认游戏身份和前台，再显式发送一次 `WM_CLOSE`。助手核对目标进程和窗口，在等待期间保持同一个 Windows 进程句柄。先将 `LLVM_MINGW_ROOT` 指向包含 `bin/x86_64-w64-mingw32-clang` 的 llvm-mingw 根目录，再构建助手。运行目录用 `run` 指定，目标用已经核对的 `ANDROID_SERIAL` 和本轮 `wine_pid` 指定。
+
+```bash
+bash scripts/build-direct-close.sh
+bash scripts/live-probe.sh normal-close "$ANDROID_SERIAL" "$wine_pid" >"$run/close-proof.txt"
+```
+
+归档须另行验证本轮 Steam `shutdown-complete=1`、游戏和 Wine 已退出。若助手等待超时，只记录关闭请求已发送及进程退出码未知。此时从同一身份读取的计数标记为关闭后仍存活快照，不能用于正常退出的终态比较。诊断版可用 `jit_origin_trial.py exit-mark` 记录发送关闭请求前的设备时钟，再由 `archive --close-proof` 读取同轮报告，只有可证实退出码为 0、同步完成且诊断页已终结才计入正常退出终态。
+
+## 2026-12-25 启动诊断交接
+
+同一 Steam 构建 27379955、完整内容、已关联轻量 Steam 会话、严格 TSO 与原硬解路径。下表是 Android 游戏进程创建后的首次轮询年龄。所有轮次均未确认可见 Start、未发送游戏 Start 输入、未验收完整菜单，也没有进入飞行。
+
+| 轮次 | 配置和问题 | VFS3 / VFS4 首次观测 | 截止与收尾 |
+|---|---|---:|---|
+| ③ 原版基线 | oryon-10x、原 UserCfg | 94 / 208 s | 当时按热状态 3 的护栏中止，保留同轮记录。关闭请求后游戏一直未退出，用户授权后先 TERM，再仅结束该游戏进程。Steam 同步与 Wine 退出已确认，收尾计数标为异常退出。 |
+| ④ JIT origin | 仅在隔离前缀临时换诊断 PE，保留与③相同 UserCfg 和按页失效 | 93 / 207 s | 六个调度窗与首段、VFS3、VFS4 的活体计数均保留。约 847 s 官方普通显示图仍只有白环，最新业务报告写于约 317 s。关闭后进程退出码为 0、Steam 同步完成，4 KiB 页的终化标志仍为 0。退出后读数与 64 KiB ProfileStats 成对保存在独立档，不作正常终态统计。候选 PE 与快捷方式均已按原字节恢复。 |
+| ⑤ 预设原版 | oryon-10x，临时应用 `vr_profile.py apply --quad-10x` | 96 / 204 s | 约 595 s 仍是白环及同一世界加载检查点。原定 30 s 硬解帧窗因采集器相对路径错误缺测，修正后的晚期窗只验证采集器。游戏退出码 0、同步后 Wine 空闲，正常归档并恢复原 UserCfg。 |
+| ⑥ 预设加 MF 缓冲池 | 与⑤相同，仅增加 `--mf-pool` | 96 / 205 s | 取得 +8/+86 s 调度窗、+20 s 帧窗和 +60 s 线程缺页窗。约 607 s 仍是白环，最后业务检查点写于约 302 s。退出码 0、Steam 已同步、Wine 空闲。验证活动 PE/原配对 Unixlib 后回装原 PE，复核原 FEX、快捷方式和 UserCfg 摘要。 |
+| ⑦ 反序预设原版 | 与⑥相同，关闭 MF 缓冲池 | 94 / 未观测 | 取得 +8 s 调度和 +20 s 帧记录。收到重启指令即取消后续窗，并约在 146 s 开始关闭。退出码 0，Steam 同步、Wine 与 VR 宿主退出、恢复原 UserCfg 并验证两个原 DLL 后才发普通重启。 |
+
+④的自编独立验证使用临时 Wine 前缀，分别执行主 EXE 运算与独立 DLL 运算。两场均得到同一 Wine PID 和计数频率的 4 KiB 与 64 KiB 正常终态，临时目录和 Wine 已清理，原注册表三项摘要不变。实机游戏的诊断 PE 映射在 Android 上没有原文件名。启动器早期版本因此报告非零，已在同轮使用原 marker、候选 SHA、同一 Android 启动身份、严格环境、两张进程映射计数页和同 Wine PID 的稳定快照重新核验。游戏进程未因验证器退出而重启。
+
+复现⑤⑥⑦的同阶段短窗时，先同轮生成 `boot.json` 和 `watch`，将预先核验的全量硬解结果保存为 `video.json`，再启动 `python3 -B scripts/record_direct_video_windows.py "$run"`。该脚本依次在 VFS3 后约 8、20、60、86 秒尝试调度、硬解输出、线程缺页和第二个调度窗。
+
+⑥缓冲池在设备上报告 4K NV12 长度 12,441,600 字节。一条退出后的关闭记录为 7,456 命中、1 次未命中、0 次淘汰。每条记录表示一个池自身的累计值，跨池或阶段重复报表不能相加。⑥在约 119.80–150.21 s 的已审核硬解日志记录 1,675 帧，⑦在约 116.50–146.89 s 记录 1,602 帧。⑦最后采样夹区与正常关闭助手的启动夹区可能重叠。两轮起温、实际频率、运行顺序和缓存状态没有配平，这两条硬解输出记录仅描述各自短窗，不能据此估算缓冲池引起的启动收益或游戏帧率。
+
+⑦在进程年龄 **34.46–36.11 s** 已通过官方普通显示截图看到白环，空间截图判画面极暗。此时距离 VFS3 完成尚远。实时观测表明 Android 为 Awake 且 Winlator XR 宿主存活。早期无可确认的本轮 Direct 游戏提交或已验证的 guest XR session 记录。命令已要求休眠 2D 镜像，缺少实际缩小标志。样例日志单独证明四视图、宿主 `drawn=2100`、2,098 AHB 释放及正常销毁，样例数据不代表游戏画面。本轮未确认环是应用或运行时启动遮罩，也未证明重启能消除它。
+
+发出一次普通重启，原 TCP ADB 连接随即断开。重启前没有有线 ADB 数据通道。接线后确认唯一 USB ADB 在线且系统启动完成，同一隔离前缀的原 UserCfg 与 FEX 摘要匹配，未发现游戏、Wine 或 VR 宿主。设备报告电量 100% 并接电，已正常待机，复核系统状态为 Asleep。后续可先做一次原版样例的独立可见画面确认，区分样例显示与游戏专有白环。样例复测和后续诊断未在本轮执行。依用户要求，只在需要测试时唤醒，结束后等游戏退出、Steam 同步和配置还原，再正常待机并复核 Asleep。仅观测自然热态与频率上限，设备实际告警优先处理。

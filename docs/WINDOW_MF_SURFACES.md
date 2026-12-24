@@ -58,3 +58,65 @@ scripts/build-mf-surfaces.sh --offline
 | multiple、unknown | 分别为多个缓冲，或没有样本/缓冲、查询失败等无法分类情形 |
 
 在 color/vp 的 wg 输入出现 DXGI 才有依据研究是否存在纹理读回；在输出出现 dxgi_rtv 才有依据研究能否直写最终纹理。单个 COM 接口分类不足以证明该帧发生了拷贝。不同实例共享边界计数，不能逐帧关联。只出现 decoder_out 时，后续转换也可能在同一个 GStreamer 图或其他接口中完成。
+
+## 4K 整帧复制与缺页对照
+
+当前高通解码器返回借用的 NV12 输出。GStreamer 在 `gst_video_decoder_allocate_output_frame` 后逐行复制 12,441,600 字节至其输出缓冲，再归还解码器输出。GStreamer 的 map/unmap 交给该帧的分配器，接口调用次数不能直接换算为内核映射次数。Adreno 计算颜色转换在同一协商期间复用两个已映射的 Vulkan 缓冲。每帧上传 NV12、提交并等待 fence，再复制 33,177,600 字节 BGRA 至 GStreamer 输出。新 Vulkan 缓冲在新转换器或重新协商时创建。 [解码输出](../tools/media/gststratos.c) · [转换器生命周期](../tools/media/color-filter/raw-color.h) · [Vulkan 缓冲](../tools/media/color-vulkan/gpu.c)
+
+MF 媒体源另将 GStreamer 输出复制进普通 `IMFMediaBuffer`。原路径对每帧申请该对象及其对齐堆内存，普通 `Lock` 只返回指针。 `--mf-pool` 限于媒体源协商出的 3840×2160 NV12/BGRA 且长度精确匹配的缓冲。对象归还后可复用后备内存，每帧复制、GStreamer 输出分配及解码器生命周期仍按原路径执行。独立的 DXGI 表面在需 CPU 锁定时可能使用暂存 D3D11 纹理。Wine 每个缓冲最多建一次读回纹理，每次锁定可发生复制和 Map/Unmap。要判断该分支是否是游戏实际代码路径，需要先核实样本类型与映射调用。 [MF 缓冲池](../patches/wine/window-mf-pool.patch) · [Wine 媒体源](../external/Proton/wine/dlls/winegstreamer/media_source.c) · [Wine MF 表面](../external/Proton/wine/dlls/mfplat/buffer.c)
+
+独立 Linux 探针将完整合成帧写入目标，固定同一拷贝、节拍与校验值，只改变后备缓冲生命周期。三轮各有 3 帧预热及 1 秒测量，每个模式独立进程。Copy 循环执行固定帧数，以 `CLOCK_MONOTONIC` 的绝对睡眠目标限制到 24 或 60 帧/秒。表中实测墙钟约 1 秒。宿主使用 4 KiB 基础页和默认 THP `always`，`anon4k` 仅对本探针匿名映射禁用透明大页。所有组 major faults 为零。
+
+| 合成帧 | 复用 minor/s | malloc/free minor/s | 匿名重映射 minor/s | 4 KiB 匿名重映射 minor/s |
+| --- | ---: | ---: | ---: | ---: |
+| 4K BGRA 24 帧/s | 约 2 | 约 2 | 10,442 | 194,402 |
+| 4K NV12 60 帧/s | 约 2 | 约 2 | 28,982 | 182,282 |
+
+逐帧首次写入新的 4 KiB 页足以产生约 18–19 万次 minor faults/s。宿主普通 malloc/free 在预热后重用了页面。此轮没有运行 Wine、Adreno、解码或游戏，因此只验证量级和内存生命周期的关系。③ 在高缺页阶段的后备缓冲生命周期尚待实测。若用 `--mf-pool` 对照，应保留同内容与同硬解、同转色，分段保存程序缺页、池 hits/misses/evict、实际解码与转色帧数。该选项同时装载补丁 PE，应另核对运行前后的原版 PE、候选和配套 Unixlib 摘要。 [宿主探针](../tools/media/mf-page-fault-probe.c)
+
+```bash
+mkdir -p build/mf-page-fault-probe
+cc -O2 -std=c11 -Wall -Wextra -Werror tools/media/mf-page-fault-probe.c \
+  -o build/mf-page-fault-probe/probe
+for repeat in 1 2 3; do
+  for format in bgra24 nv12-60; do
+    for backing in reuse heap anon anon4k; do
+      build/mf-page-fault-probe/probe "$format" "$backing" || exit 1
+    done
+  done
+done
+bash tests/test-mf-page-fault-probe.sh
+```
+
+从干净工作区复建候选使用 `bash scripts/build-mf-pool.sh --offline`。该脚本需要已缓存并通过摘要校验的 Wine 与 directaudio 源码压缩包，以及 WinlatorXR 子模块中的 Proton WCP。可用 `MF_POOL_ARCHIVES` 指定源码缓存目录。归档来源和摘要见上文构建依赖表。脚本将 PE 写入打印的 `build/mf-pool/run.*/artifact/`，不更新既有候选指针。无本地指针时，在获准启动命令前设置 `STRATOS_MF_POOL_ARTIFACT` 为该次 `stratosmfpool.dll` 的绝对路径，Direct 仍要求与已验证候选摘要相同。以上源码输入、工具链、忽略的本地归档及二进制产物均由各自构建流程提供。
+
+Direct 的 `--mf-pool` 部署先在空闲 xuser-4 核对原 PE 和 Unixlib，为原 PE 创建只写一次的摘要核验备份，再准许候选 PE 原子换入。启动脚本保留原硬解、转色及内容设置。正常结束、完成同步和 Wine 退出后，独立命令可核对候选、对拷 Unixlib 和备份，再仅恢复这一份 PE。已有其它媒体方案的 PE 会拒绝，原配置启动路径保持现行行为。此命令的文件校验与进程空闲只证明可安全执行这次受管文件替换。游戏退出本身依赖独立的正常退出证据。
+
+```bash
+python3 -B -m scripts.direct_mf_pool verify-stock
+# 在已授权的独立 Direct 试验使用已有启动命令，唯一增加 --mf-pool
+# 等待正常退出、同步完成与 Wine 空闲
+python3 -B -m scripts.direct_mf_pool verify-active
+python3 -B -m scripts.direct_mf_pool restore
+python3 -B -m scripts.direct_mf_pool verify-stock
+```
+
+运行前按 Direct 流程指定 `ANDROID_SERIAL`，并保存每次摘要结果和对应设备试验编号。该实施已运行宿主文件系统测试，并在设备轮 ⑥ 验证候选、恢复到原版、再次核对原版的三次摘要。
+
+### ⑥ 的池计数验收
+
+三份脱敏快照分别含 0、124 和 173 条有效标记。最初的挂载后快照有两条 4K NV12 关闭报文，分别为命中／未命中 1／1、7,454／1。游戏正常退出后的快照有三条关闭报文，分别为 1／1、2,090／1、7,456／1，淘汰均为零。最大单条报文对应 7,457 个计数请求，命中占 99.9866%。跨快照的 7,454 与 7,456 是两次观测，无法按帧数求增量或判断是否为同一实例。没有 4K BGRA 池报文，无法从本档判断 BGRA 缓冲是否申请。 [⑥标记复算](../build/direct-game-mf-pool.pvW04oe7/mf-markers-audit-complete.json)
+
+每个符合格式的媒体流在启用时建立自己的新池，随后在流停止、重设、EOS 或销毁时关闭。计数在实例内累计。首次请求、每触发 64 请求及关闭时会尝试写标记，打印前会重新取一次计数。源码在输出前释放锁，因此并发报文可以交错或重复，也可能在打印时已经进入关闭状态。同格式多池没有日志实例 ID。复算将相同标记元组视为重复证据，保留单条最大命中报文以及所有不同的关闭状态报文。缺少某个周期报文不补推，只有开放报文时也不推断结束。多个关闭报文和多份轮询快照均不累计成同一条帧计数。
+
+`hits` 表示取到空闲的内部媒体缓冲且成功重置长度。 `misses` 在实际新建缓冲之前增加。`evict` 可以来自没有空槽时释放归还缓冲，也可以来自缓冲长度重置失败。长度或格式不匹配、池未启用、包装对象分配失败等路径可直接走旧分配路径，该回退量没有记录。关闭报文说明逻辑池关闭，后端包装的最后一次引用释放有独立生命周期。命中率分母因此只涵盖报文计数请求，不能用于换算进程帧数、实际回退或缺页收益。 [池实现和状态生命周期](../patches/wine/window-mf-pool.patch)
+
+```bash
+run=build/direct-game-mf-pool.pvW04oe7
+python3 -B -m scripts.mf_pool_markers "$run/mf-markers-early.txt" \
+  "$run/mf-markers-post-vfs4.txt" "$run/mf-markers-after-close.txt"
+```
+
+退出后恢复应分别确认两项。受管 `scripts.direct_mf_pool restore` 从 Direct 私有的 `winegstreamer.before` 核验并原子恢复原版 PE，随后核验目标和 Proton 原 Unixlib；它只替换这个文件。试验快捷方式的摘要和原字节另行恢复，否则可能保留 `STRATOS_MF_POOL` 与私有 `WINEDLLPATH`。受管命令不会覆写未知版本或活动 Wine。⑥ 的关闭后记录分别确认候选摘要、候选到原版摘要的切换、原版摘要复核，以及独立的原快捷方式字节一致和 UserCfg 恢复。 [设备 PE 与配置恢复](../build/direct-game-mf-pool.pvW04oe7/restoration.txt) · [设备快捷方式恢复](../build/direct-game-mf-pool.pvW04oe7/shortcut-restoration.txt) · [Direct PE 切换守卫](../scripts/direct_mf_pool.py)
+
+池是否适合默认取决于独立的同内容复测。优先保留同一版本、画质、调度路径及整个解码和转色流程，做至少两组交错顺序的未池化/池化对照。除核对池实际命中外，需看到同阶段整进程和相关线程缺页或 CPU 的下降超出试验波动，且首帧、内容与帧序、内存峰值、Start 与可交互菜单、正常退出和恢复均通过。若仍有后段删失，只能判断已观测区间，保留该池为可选诊断。
