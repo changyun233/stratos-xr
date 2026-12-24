@@ -75,7 +75,7 @@ def verify(adb, run):
     return status["observed"]
 
 
-def record(adb, run, output, sched, memory=False, jit_wine_pid=None):
+def record(adb, run, output, sched, memory=False, jit_wine_pid=None, jit_mode="oryon-jit"):
     boot_compare.read_run(run, boot_compare.PICO)
     if type(run.get("start_ticks")) is not int or output.suffix != ".pftrace":
         raise ValueError("Provide a complete process identity and new .pftrace output")
@@ -83,12 +83,14 @@ def record(adb, run, output, sched, memory=False, jit_wine_pid=None):
     if any(output.with_suffix(ext).exists() for ext in (".pbtxt", ".pftrace", ".capture.json")):
         raise FileExistsError("Choose a fresh trace name")
     if jit_wine_pid is not None:
+        if jit_mode not in ("oryon-jit", "oryon-ir"):
+            raise ValueError("Expected a JIT diagnostic mode")
         if not sched or type(jit_wine_pid) is not int or not 0 < jit_wine_pid < 2**32:
             raise ValueError("JIT attribution needs --sched and a valid Wine PID")
         pre, post = (output.with_name(output.stem + suffix) for suffix in ("-pre.bin", "-post.bin"))
         if any(f.exists() or f.is_symlink() for f in (post, post.with_suffix(".json"))):
             raise FileExistsError("Choose a fresh JIT capture name")
-        fex_profile_device.capture(adb, run, jit_wine_pid, pre, "oryon-jit")
+        fex_profile_device.capture(adb, run, jit_wine_pid, pre, jit_mode)
     before = verify(adb, run)
     with output.with_suffix(".pbtxt").open("x") as f:
         f.write(pbtxt)
@@ -107,7 +109,7 @@ def record(adb, run, output, sched, memory=False, jit_wine_pid=None):
         json.dump(meta, f, indent=2)
         f.write("\n")
     if jit_wine_pid is not None:
-        fex_profile_device.capture(adb, run, jit_wine_pid, post, "oryon-jit")
+        fex_profile_device.capture(adb, run, jit_wine_pid, post, jit_mode)
     return meta
 
 
@@ -119,8 +121,11 @@ def main():
     parser.add_argument("--sched", action="store_true", help="include device scheduling in a separate buffer")
     parser.add_argument("--memory", action="store_true",
                         help="include system PSI, per-CPU frequency polls and direct reclaim events (requires --sched)")
-    parser.add_argument("--jit-wine-pid", type=int, help="Bracket trace with oryon-jit snapshots using the Wine game PID")
+    parser.add_argument("--jit-wine-pid", type=int, help="Bracket trace with diagnostic snapshots using the Wine game PID")
+    parser.add_argument("--jit-mode", choices=("oryon-jit", "oryon-ir"), default="oryon-jit")
     args = parser.parse_args()
+    if args.jit_mode == "oryon-ir" and not args.jit_wine_pid:
+        parser.error("oryon-ir requires --jit-wine-pid")
     if args.memory and not args.sched:
         parser.error("--memory requires --sched")
     if not args.serial:
@@ -128,7 +133,7 @@ def main():
     os.umask(0o077)
     try:
         meta = record(["adb", "-s", args.serial], boot_compare.load_json(args.boot), args.output,
-                      args.sched, memory=args.memory, jit_wine_pid=args.jit_wine_pid)
+                      args.sched, memory=args.memory, jit_wine_pid=args.jit_wine_pid, jit_mode=args.jit_mode)
     except (ValueError, KeyError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         sys.exit(f"boot profile: {exc}")
     print(json.dumps(meta))

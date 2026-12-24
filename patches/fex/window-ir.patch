@@ -1,0 +1,158 @@
+--- a/FEXCore/include/FEXCore/Utils/WindowProfileCauses.h
++++ b/FEXCore/include/FEXCore/Utils/WindowProfileCauses.h
+@@ -80,6 +80,21 @@
+ };
+ static_assert(1024 + sizeof(BufferLog) == 4096);
+ inline constinit std::atomic<BufferLog*> Buffers {};
++// Optional sidecar. One IR class per aligned A64 instruction, no operands.
++inline constexpr size_t IRBytes = 128 * 1024 * 1024;
++inline constinit std::atomic<uint8_t*> IRMap {};
++inline constinit std::atomic<uint64_t> IRNext {4096};
++inline uint8_t* ReserveIR(std::atomic<uint64_t>* Slot, size_t Bytes) {
++  auto* Map = IRMap.load(std::memory_order_acquire);
++  if (!Map || !Slot) return nullptr;
++  auto Index = Slot - Buffers.load(std::memory_order_acquire)->Tags.data();
++  auto Start = IRNext.fetch_add(Bytes / 4, std::memory_order_relaxed);
++  if (Start + Bytes / 4 > IRBytes) return nullptr;
++  auto* Table = reinterpret_cast<uint32_t*>(Map) + 4 + 2 * Index;
++  Table[0] = Start;
++  Table[1] = Bytes / 4;
++  return Map + Start;
++}
+ inline std::atomic<uint64_t>* RegisterBuffer(uintptr_t Address, uint64_t Bytes) {
+   auto* Log = Buffers.load(std::memory_order_acquire);
+   if (!Log || !Address) return nullptr;
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -773,7 +773,7 @@
+   Exception::LoadStateFromECContext(Thread, *Context);
+ }
+
+-static void OpenPrivateProfileStats() {
++static void OpenPrivateProfileStats(bool IR = false) {
+   const uint64_t Frequency = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency;
+   const auto PID = GetCurrentProcessId();
+   if (!Frequency || !PID) {
+@@ -781,7 +781,7 @@
+   }
+
+   UNICODE_STRING Path;
+-  RtlInitUnicodeString(&Path, L"\\??\\C:\\stratos-xr\\window-profile-stats-v1.bin");
++  RtlInitUnicodeString(&Path, IR ? L"\\??\\C:\\stratos-xr\\window-ir-v1.bin" : L"\\??\\C:\\stratos-xr\\window-profile-stats-v1.bin");
+   OBJECT_ATTRIBUTES Attributes;
+   InitializeObjectAttributes(&Attributes, &Path, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+   IO_STATUS_BLOCK IO {};
+@@ -792,19 +792,29 @@
+     return;
+   }
+
++  const SIZE_T Requested = IR ? FEXCore::WindowProfileCauses::IRBytes : Profile::SectionBytes;
+   LARGE_INTEGER Length {};
+-  Length.QuadPart = Profile::SectionBytes;
++  Length.QuadPart = Requested;
+   HANDLE Section {};
+   auto Status = NtCreateSection(&Section, SECTION_MAP_READ | SECTION_MAP_WRITE, nullptr, &Length, PAGE_READWRITE, SEC_COMMIT, File);
+   void* View {};
+-  SIZE_T Bytes = Profile::SectionBytes;
++  SIZE_T Bytes = Requested;
+   if (NT_SUCCESS(Status)) {
+     Status = NtMapViewOfSection(Section, NtCurrentProcess(), &View, 0, 0, nullptr, &Bytes, ViewUnmap, 0, PAGE_READWRITE);
+     NtClose(Section);
+     if (NT_SUCCESS(Status)) {
+-      if (View && Bytes >= Profile::SectionBytes) {
++      if (View && Bytes >= Requested) {
+         // Keep the view for the process lifetime so it cannot disappear under a thread.
+-        PrivateProfileStats.emplace(View, PID, Frequency);
++        if (IR) {
++          auto* Header = static_cast<uint32_t*>(View);
++          Header[0] = 0x52495846; // FXIR
++          Header[1] = PID;
++          Header[2] = 1;
++          FEXCore::WindowProfileCauses::IRMap.store(static_cast<uint8_t*>(View), std::memory_order_release);
++        } else {
++          PrivateProfileStats.emplace(View, PID, Frequency);
++          OpenPrivateProfileStats(true);
++        }
+         NtClose(File);
+         return;
+       }
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+@@ -31,6 +31,7 @@
+
+   ~CodeBuffer();
+   std::atomic<uint64_t>* ProfileTag {};
++  uint8_t* IRClasses {};
+
+   // Atomically allocate a fixed size buffer out of the current allocated codebuffer.
+   // Lockless because it's just a linear allocator.
+@@ -84,6 +85,8 @@
+
+   // Trivially reset the allocator.
+   void Reset() {
++    if (ProfileTag) ProfileTag->fetch_or(1ULL << 63, std::memory_order_release);
++    IRClasses = nullptr;
+     CodeBufferOffset = Ptr;
+   }
+
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -41,6 +41,7 @@
+   CodeBufferEnd = Ptr + UsableSize();
+   CodeBufferOffset = Ptr;
+   ProfileTag = WindowProfileCauses::RegisterBuffer(reinterpret_cast<uintptr_t>(Ptr), UsableSize());
++  IRClasses = WindowProfileCauses::ReserveIR(ProfileTag, UsableSize());
+ }
+
+ CodeBuffer::~CodeBuffer() {
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -127,6 +127,7 @@
+   uint64_t Entry {};
+   CPUBackend::CompiledCode CodeData {};
+
++  fextl::vector<uint8_t> IRClasses;
+   fextl::vector<ARMEmitter::BiDirectionalLabel> JumpTargets;
+
+   ARMEmitter::BiDirectionalLabel* JumpTarget(IR::OrderedNodeWrapper Node) {
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -966,6 +966,8 @@
+   const uint32_t UsableBufferRange = TempCodeBufferInfo.Size - FEXCore::Utils::FEX_PAGE_SIZE;
+
+   SetBuffer(TempCodeBuffer, UsableBufferRange);
++  IRClasses.clear();
++  IRClasses.resize(UsableBufferRange / 4, 0);
+
+   ThreadState->JITGuardPage = reinterpret_cast<uintptr_t>(TempCodeBuffer) + UsableBufferRange;
+   ThreadState->JITGuardOverflowArgument = FEXCore::ToUnderlying(RestartOptions::Control::NeedsLargerJITSpace);
+@@ -1057,6 +1059,7 @@
+     }
+
+     for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
++      auto StartIR = GetCursorAddress<uint8_t*>();
+       switch (IROp->Op) {
+ #define REGISTER_OP(op, x) \
+   case FEXCore::IR::IROps::OP_##op: Op_##x(IROp, CodeNode); break
+@@ -1066,6 +1069,11 @@
+ #undef REGISTER_OP
+
+       default: Op_Unhandled(IROp, CodeNode); break;
++      }
++      auto EndIR = GetCursorAddress<uint8_t*>();
++      if (EndIR > StartIR && EndIR <= TempCodeBuffer + UsableBufferRange) {
++        auto ID = static_cast<uint32_t>(IROp->Op);
++        memset(IRClasses.data() + (StartIR - TempCodeBuffer) / 4, ID < 255 ? ID : 255, (EndIR - StartIR) / 4);
+       }
+     }
+
+@@ -1202,6 +1210,9 @@
+     CodeBegin += Delta;
+     CodeData.HostCodeOffset = CodeData.BlockBegin - CurrentCodeBuffer->GetBufferBase();
+
++    if (auto* Map = CurrentCodeBuffer->IRClasses; Map && CodeData.Size <= UsableBufferRange) {
++      memcpy(Map + CodeData.HostCodeOffset / 4, IRClasses.data(), CodeData.Size / 4);
++    }
+     // Copy over CodeBuffer contents
+     memcpy(AllocatedInfo.BufferAllocationOffset, TempCodeBuffer, CodeData.Size);
+   }

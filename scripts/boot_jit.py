@@ -11,9 +11,9 @@ import struct
 import subprocess
 
 if __package__:
-    from . import boot_profile as profile, boot_compare as boot, boot_stages as stages, fex_profile_device as device
+    from . import boot_ir, boot_profile as profile, boot_compare as boot, boot_stages as stages, fex_profile_device as device
 else:
-    import boot_profile as profile, boot_compare as boot, boot_stages as stages, fex_profile_device as device
+    import boot_ir, boot_profile as profile, boot_compare as boot, boot_stages as stages, fex_profile_device as device
 
 RETIRED = 1 << 63
 LOG = struct.Struct("<8s383Q")
@@ -96,7 +96,10 @@ FROM samples GROUP BY event,role,category,base,bytes,bucket ORDER BY event,role,
 """
 
 
-def summarize(rows, tags, previous=None):
+def summarize(rows, tags, previous=None, operations=None):
+    neighbors = collections.defaultdict(collections.Counter)
+    ir = collections.defaultdict(collections.Counter)
+    by_bucket = collections.defaultdict(lambda: collections.defaultdict(collections.Counter))
     counts = collections.defaultdict(collections.Counter)
     matched = {}
     hist = collections.defaultdict(collections.Counter)
@@ -109,7 +112,21 @@ def summarize(rows, tags, previous=None):
                 if matched.setdefault(fingerprint, key) != key:
                     raise ValueError("Ambiguous range fingerprint")
                 category = "fex_buffer"
-                hist[row["event"], row["role"]][tags[fingerprint], fingerprint, int(row["bucket"])] += int(row["n"])
+                stream = row["event"], row["role"]
+                offset = int(row["bucket"])
+                bucket = tags[fingerprint], fingerprint, offset // 64 if operations else offset
+                hist[stream][bucket] += int(row["n"])
+                if operations:
+                    op = operations.lookup(tags[fingerprint], key[1], offset)
+                    ir[stream][op] += int(row["n"])
+                    if op == "LOADMEM":
+                        prev = operations.lookup(tags[fingerprint], key[1], offset - 4) if offset else None
+                        nxt = operations.lookup(tags[fingerprint], key[1], offset + 4) if offset + 4 < key[1] else None
+                        if "LOADMEM" in (prev, nxt):
+                            neighbors[stream]["adjacent_load"] += int(row["n"])
+                        if prev == "ADDSHIFT":
+                            neighbors[stream]["after_addshift"] += int(row["n"])
+                    by_bucket[stream][bucket][op] += int(row["n"])
         counts[row["event"], row["role"]][category] += int(row["n"])
     overlap = {}
     if previous is not None:
@@ -118,14 +135,25 @@ def summarize(rows, tags, previous=None):
                 overlap[key] = sum(hist[key][bucket] for bucket in previous[key])
         previous.clear()
         previous.update({k: [b for b, _ in v.most_common(8)] for k, v in hist.items()})
-    return [dict(event=event, role=role, total=sum(c.values()), fex_buffer=c["fex_buffer"],
+    results = [dict(event=event, role=role, total=sum(c.values()), fex_buffer=c["fex_buffer"],
                  previous_top8_samples=overlap.get((event, role)),
                  top8_samples=sum(n for _, n in hist[event, role].most_common(8)),
                  buckets=len(hist[event, role]), anonymous=c["anonymous"], named=c["named"], missing=c["missing"])
             for (event, role), c in sorted(counts.items())]
 
+    if operations:
+        for result in results:
+            key = result["event"], result["role"]
+            top = collections.Counter()
+            for bucket, _ in hist[key].most_common(8):
+                top.update(by_bucket[key][bucket])
+            result["loadmem_neighbors"] = dict(neighbors[key])
+            result["ir"] = dict(ir[key].most_common())
+            result["top8_ir"] = dict(top.most_common())
+    return results
 
-def analyze(processor, trace, record, watch, previous=None):
+
+def analyze(processor, trace, record, watch, previous=None, operations=None):
     run = stages.read_run(record, boot.PICO)
     marks, end = profile.read_watch(watch, run)
     bracket = profile.capture_bracket(boot.load_json(trace.with_suffix(".capture.json")), record, trace.stat().st_size)
@@ -139,9 +167,13 @@ def analyze(processor, trace, record, watch, previous=None):
     if quality["quality"] != "profile_and_scheduler" or quality["issues"]:
         raise ValueError("Incomplete profile or uncertain timing")
     query = SQL.replace("__PID__", str(record["pid"]))
+    if operations:
+        device.decode(operations.final, pid, "oryon-ir")
+        stable(post, entries(operations.final))
+        query = query.replace("f.rel_pc/64", "f.rel_pc")
     result = subprocess.run([str(processor.resolve()), "query", "--no-agent", "--format", "csv",
                              str(trace.resolve()), query], capture_output=True, text=True, timeout=45, check=True)
-    rows = summarize(csv.DictReader(io.StringIO(result.stdout)), tags, previous)
+    rows = summarize(csv.DictReader(io.StringIO(result.stdout)), tags, previous, operations)
     if {row["event"] for row in rows if row["role"] == "main"} != {"cpu-cycles", "instructions"}:
         raise ValueError("Missing main-thread PMU stream")
     return dict(trace=trace.name, age_s=quality["boottime_window"]["process_age_s"], phase=quality["boottime_window"]["phase"], stable_buffers=len(tags),
@@ -151,6 +183,7 @@ def analyze(processor, trace, record, watch, previous=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trace-processor", type=Path, required=True)
+    parser.add_argument("--ir", type=Path, help="Archived oryon-ir directory from this launch")
     parser.add_argument("boot", type=Path)
     parser.add_argument("watch", type=Path)
     parser.add_argument("traces", type=Path, nargs="+")
@@ -160,8 +193,9 @@ def main():
         watch = args.watch.read_text(encoding="ascii")
         previous = {}
         reports = []
+        operations = boot_ir.Operations(args.ir) if args.ir else None
         for trace in args.traces:
-            item = analyze(args.trace_processor, trace, record, watch, previous)
+            item = analyze(args.trace_processor, trace, record, watch, previous, operations)
             if reports and item["age_s"][0] <= reports[-1]["age_s"][1]:
                 raise ValueError("Supply disjoint traces in chronological order")
             reports.append(item)

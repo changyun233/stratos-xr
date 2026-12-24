@@ -403,6 +403,8 @@ def game(p, *, webview=False, vfs_cache=False, fex_mode=None, sr_mode="sgsr1",
             raise ValueError("Unsupported FEX execution profile")
         window_fex.check_build(fex_mode)
         window_fex.require_new_profile()
+        if fex_mode == "oryon-ir":
+            window_fex.private(f"test ! -e {window_fex.IR_FILE} && test ! -L {window_fex.IR_FILE} || exit 1")
     digests = vr.verify_track2_artifacts()
     vr.device(r'''
 test -f "$vr/.verified-stratos" && test -s "$vr/direct/previous" || exit 1

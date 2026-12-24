@@ -70,13 +70,14 @@ class SnapshotTest(unittest.TestCase):
         R.CAUSES_HEADER.pack_into(raw, R.CAUSES_OFFSET, R.CAUSES_MAGIC, 1, R.CAUSES_HEADER.size, *range(16))
         for mode, digest in (("oryon-10x", device.fex.ORYON_10X_SHA256),
                              ("oryon-recycle", device.fex.ORYON_RECYCLE_SHA256),
+                             ("oryon-ir", device.fex.ORYON_IR_SHA256),
                              ("oryon-jit", device.fex.ORYON_JIT_SHA256)):
             self.assertIn(digest, device.snapshot_command(mode))
             with self.assertRaises(ValueError):
                 device.decode(raw, WINE_PID, mode)
             active = raw.copy()
             R.EXEC_HEADER.pack_into(active, R.EXEC_OFFSET, R.EXEC_MAGIC, 1, R.EXEC_HEADER.size, *range(12))
-            if mode == "oryon-jit":
+            if mode in ("oryon-jit", "oryon-ir"):
                 with self.assertRaises(ValueError):
                     device.decode(active, WINE_PID, mode)
                 active[1024:1032] = b"STFXJIT1"
