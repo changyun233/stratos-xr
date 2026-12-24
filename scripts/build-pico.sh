@@ -93,6 +93,7 @@ elif [[ $work == build/wxr-quad-xr ]]; then
     patch --batch --forward --fuzz=0 -d "$work" -p1 <patches/winlatorxr/pico-quad-sr-depth.patch
     cp tools/android/StratosBlankWebView.java "$work/app/src/main/java/com/winlator/xr/"
     patch --batch --forward --fuzz=0 -d "$work" -p1 <patches/winlatorxr/pico-blank-webview.patch
+    printf '\ntarget_compile_definitions(xr PRIVATE STRATOS_EXCLUSIVE_PRIME=1)\n' >>"$work/app/src/main/cpp/CMakeLists.txt"
 elif [[ $work == build/wxr-observe ]]; then
     java_src="$work/app/src/main/java/com/winlator/cmod"
     sed -i 's/\r$//' "$java_src/"{renderer/{GLRenderer,GPUImage,Texture},xserver/{Drawable,XServer,extensions/{DRI3Extension,PresentExtension,SyncExtension}}}.java

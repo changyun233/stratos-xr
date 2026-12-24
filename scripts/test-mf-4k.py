@@ -83,10 +83,13 @@ cd {BASE}/{area}
 cat > {name}
 test "$(sha256sum {name} | cut -c1-64)" = {sha(data)}''', data=data)
 
-    def run(case, fmt, test):
+    def run(case, fmt, test, *, pool=None):
+        if not re.fullmatch("[a-z0-9-]+", case) or pool is not None and type(pool) is not bool:
+            raise ValueError("Invalid MF test selection")
         (folder / case).mkdir()
         with (folder / case / "run.log").open("xb") as log:
-            private(checks, profile, server, area, sha(manifest), case, proton, fmt, test, log=log)
+            private(checks, profile, server, area, sha(manifest), case, proton, fmt, test,
+                    str(int(bool(pool))), str(int(pool is not None)), log=log)
     return folder, run
 
 
@@ -178,17 +181,50 @@ def compare(folder, run=None):
         print(f"{fmt} mean_wall_ms={statistics.mean(wall)} mean_process_cpu_ms={avg}")
 
 
+def compare_pool(folder, run=None):
+    """Same format and PE in both arms. Confirm reuse before timing."""
+    reference = origin = None
+    results = {False: [], True: []}
+    for case in CASES:
+        enabled = "-b" in case
+        test = "hash" if case.startswith("diag") else "metrics"
+        if run:
+            run(case, "NV12", test, pool=enabled)
+        path = folder / case / "run.log"
+        pixels, first, wall, cpu, _ = validate(path, "NV12", test)
+        reports = re.findall(r"stratos-mf-pool v=1 length=(\d+) hits=(\d+) misses=(\d+) evict=(\d+) closed=([01])",
+                             path.read_text(errors="replace"))
+        if enabled:
+            ended = [(int(h), int(m)) for length, h, m, _, closed in reports
+                     if length == "12441600" and closed == "1"]
+            if len(ended) != 1 or sum(ended[0]) != 180 or min(ended[0]) <= 0:
+                raise ValueError(f"{case} lacks confirmed reuse of 180 buffers: {ended}")
+        elif reports:
+            raise ValueError(f"{case} unexpectedly activated pool")
+        if reference is None:
+            reference, origin = pixels, first
+        if origin != first or (test == "hash" and pixels != reference):
+            raise ValueError("NV12 pixels or timestamps changed")
+        if test == "metrics":
+            results[enabled].append((wall, cpu))
+        print(f"{case} pool={int(enabled)} fingerprints={len(pixels)} wall_ms={wall} "
+              f"process_cpu_ms={cpu} hits_misses={ended[0] if enabled else None}", flush=True)
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--profile", help="Existing private hwavc.XXXXXX basename. Builds and runs on the selected device.")
     mode.add_argument("--summarize", type=Path, help="Only check existing local logs, without ADB.")
     parser.add_argument("--proton", default="11.0-2-arm64ec-7", help="Winlator Proton directory basename")
+    parser.add_argument("--pool", action="store_true", help="Check NV12 with the media pool off/on, followed by ABBA")
     args = parser.parse_args()
+    runner = compare_pool if args.pool else compare
     if args.profile:
-        compare(*stage(args.profile, args.proton))
+        runner(*stage(args.profile, args.proton))
     else:
-        compare(args.summarize)
+        runner(args.summarize)
 
 
 if __name__ == "__main__":

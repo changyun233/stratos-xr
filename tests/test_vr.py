@@ -120,6 +120,40 @@ class VRTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             vr_profile.low_profile(CONFIG, light_mirror=True)
 
+    def test_quad_10x_profile(self):
+        source = (
+            CONFIG
+            .replace(
+                b"{Video",
+                b"{Video\n    TargetFrameRate 30\n    HDR10 1\n"
+                b"    FSRModeVR QUALITY\n    FoveatedRendering 0\n    FoveatedRenderingScale 0.700000",
+            )
+            .replace(
+                b"{Other\n        Keep 45\n    }",
+                b"{VolumetricClouds\n        Enabled 1\n        Quality 2\n    }\n"
+                b"    {OffscreenTerrainPreCaching\n        Enabled 1\n        Quality 2\n    }\n"
+                b"    {Other\n        Keep 45\n    }",
+            )
+        )
+        out = vr_profile.low_profile(source, quad_10x=True, target_fps_vr=18)
+        self.assertEqual(vr_profile.low_profile(out, quad_10x=True, target_fps_vr=18), out)
+        for expected in (
+            b"FoveatedRendering 1",
+            b"FoveatedRenderingScale 0.500000",
+            b"AntiAliasingVR TAA",
+            b"PrimaryScalingVR 0.670000",
+            b"PrimaryScaling 0.700000",
+            b"TargetFrameRate 24",
+            b"TargetFrameRateVR 18",
+            b"HDR10 0",
+            b"Keep 45",
+            b"Enabled 1",
+        ):
+            self.assertIn(expected, out)
+        self.assertNotIn(b"Quality 2", out)
+        with self.assertRaises(ValueError):
+            vr_profile.low_profile(source, quad_10x=True, target_fps_vr=10)
+
     def test_only_fixed_probes(self):
         for name in ("hello", "handshake"):
             data = vr.packet(name)

@@ -57,6 +57,8 @@ struct mock_host_args {
     char sock_path[104];
     int shm_fd;
     struct stratos_xr_gaze_shm *shm;
+    uint32_t rmax;
+    uint32_t hello_flags;
     uint32_t buffers_seen;
     uint32_t frames_seen;
     uint32_t depth_frames_seen;
@@ -82,6 +84,7 @@ static void *mock_host_thread(void *arg) {
     struct wxr_v3_hello hi;
     assert(recv(cfd, &hi, sizeof(hi), 0) == (ssize_t)sizeof(hi));
     assert(hi.hdr.type == WXR_DIRECT_V3_HELLO && hi.hdr.version == WXR_DIRECT_V3_VERSION);
+    ha->hello_flags = hi.flags;
 
     /* 2. Send WELCOME + gaze shm fd via SCM_RIGHTS */
     struct wxr_v3_welcome wc;
@@ -115,6 +118,10 @@ static void *mock_host_thread(void *arg) {
             struct wxr_v3_frame *fr = (struct wxr_v3_frame *)buf;
             assert(fr->view_count == 4u);
             assert(fr->views[0].has_depth == 1u);
+            assert((fr->views[0].reserved & 0xFFFFu) == 960u);
+            assert(((fr->views[0].reserved >> 16) & 0xFFFFu) == 888u);
+            assert((fr->views[2].reserved & 0xFFFFu) == 1440u);
+            assert(((fr->views[2].reserved >> 16) & 0xFFFFu) == 1440u);
             assert(fabsf(fr->views[0].near_z - 0.1f) < 1e-4f);
             assert(fabsf(fr->views[0].far_z - 10000.0f) < 1e-2f);
             ha->frames_seen++;
@@ -129,7 +136,7 @@ static void *mock_host_thread(void *arg) {
             rel.hdr.payload_size = sizeof(rel) - sizeof(rel.hdr);
             rel.frame_id = fr->frame_id;
             rel.ring_index = fr->ring_index;
-            if (fr->frame_id == 3) {
+            if (fr->frame_id == ha->rmax + 1u) {
                 deferred = rel;
                 continue;
             }
@@ -148,8 +155,8 @@ static void *mock_host_thread(void *arg) {
                 assert(eventfd_write(efd, 1) == 0);
             }
             close(efd);
-            if (fr->frame_id == 4) {
-                /* Frame 3 was dropped without GPU reads, no release fence needed. */
+            if (fr->frame_id == ha->rmax + 2u) {
+                /* Previous frame was dropped without GPU reads, no release fence needed. */
                 assert(send(cfd, &deferred, sizeof(deferred), 0) == sizeof(deferred));
             }
         }
@@ -162,6 +169,9 @@ static void *mock_host_thread(void *arg) {
 int main(void) {
     struct mock_host_args ha;
     memset(&ha, 0, sizeof(ha));
+    const char *tr_env = getenv("STRATOS_XR_TRIPLE_RING");
+    uint32_t rmax = (tr_env && atoi(tr_env) == 1) ? 3u : 2u;
+    ha.rmax = rmax;
     snprintf(ha.sock_path, sizeof(ha.sock_path), "@sxr-e2e-%d", (int)getpid());
     ha.shm_fd = memfd_create("sxr_gaze_test", MFD_CLOEXEC);
     assert(ha.shm_fd >= 0);
@@ -225,12 +235,59 @@ int main(void) {
     XrSession sess = 0;
     assert(sxr_CreateSession(inst, &sci, &sess) == XR_SUCCESS);
 
-    /* 4. Create Color (DXGI 29) & Depth (DXGI 40) swapchains */
+    /* 4. Enumerate & create Color (DXGI 29) & MSFS Depth (DXGI 20 = D32_FLOAT_S8X24_UINT) swapchains */
+    uint32_t fmt_count = 0;
+    int64_t fmts[16];
+    assert(sxr_EnumerateSwapchainFormats(sess, 0, &fmt_count, NULL) == XR_SUCCESS);
+    assert(sxr_EnumerateSwapchainFormats(sess, 16, &fmt_count, fmts) == XR_SUCCESS);
+    int saw_d32s8 = 0, saw_d32f = 0, saw_d24s8 = 0;
+    for (uint32_t i = 0; i < fmt_count; i++) {
+        if (fmts[i] == DXGI_FORMAT_D32_FLOAT_S8X24_UINT) saw_d32s8 = 1;
+        if (fmts[i] == DXGI_FORMAT_D32_FLOAT) saw_d32f = 1;
+        if (fmts[i] == DXGI_FORMAT_D24_UNORM_S8_UINT) saw_d24s8 = 1;
+    }
+    assert(saw_d32s8 && saw_d32f && saw_d24s8);
+
     XrSwapchainCreateInfo cinfo = { .width = 1440, .height = 1440, .format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, .arraySize = 2 };
-    XrSwapchainCreateInfo dinfo = { .width = 1440, .height = 1440, .format = DXGI_FORMAT_D32_FLOAT, .arraySize = 2 };
+    XrSwapchainCreateInfo dinfo = { .width = 1440, .height = 1440, .format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT, .arraySize = 2 };
     XrSwapchain csw = 0, dsw = 0;
     assert(sxr_CreateSwapchain(sess, &cinfo, &csw) == XR_SUCCESS);
     assert(sxr_CreateSwapchain(sess, &dinfo, &dsw) == XR_SUCCESS);
+
+    /* 4b. Verify XR_EXT_eye_gaze_interaction Action + ActionSpace tracking */
+    XrActionSet aset = 0;
+    XrAction gaze_act = 0;
+    assert(sxr_CreateActionSet(inst, NULL, &aset) == XR_SUCCESS);
+    assert(sxr_CreateAction(aset, NULL, &gaze_act) == XR_SUCCESS);
+    XrPath prof_path = 0, gaze_path = 0;
+    assert(sxr_StringToPath(inst, "/interaction_profiles/ext/eye_gaze_interaction", &prof_path) == XR_SUCCESS);
+    assert(sxr_StringToPath(inst, "/user/eyes_ext/input/gaze_ext/pose", &gaze_path) == XR_SUCCESS);
+    XrActionSuggestedBinding sb = { .action = gaze_act, .binding = gaze_path };
+    XrInteractionProfileSuggestedBinding ipsb = {
+        .type = 51, .interactionProfile = prof_path, .countSuggestedBindings = 1, .suggestedBindings = &sb
+    };
+    assert(sxr_SuggestInteractionProfileBindings(inst, &ipsb) == XR_SUCCESS);
+    XrSpace local_sp = 0, gaze_sp = 0;
+    XrReferenceSpaceCreateInfo rsci = { .referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL,
+                                        .poseInReferenceSpace.orientation.w = 1.0f };
+    assert(sxr_CreateReferenceSpace(sess, &rsci, &local_sp) == XR_SUCCESS);
+    XrActionSpaceCreateInfo asci = { .action = gaze_act, .poseInActionSpace.orientation.w = 1.0f };
+    assert(sxr_CreateActionSpace(sess, &asci, &gaze_sp) == XR_SUCCESS);
+
+    /* Sync gaze shm via WaitFrame first so last_head is initialized */
+    XrFrameState fst = { .type = XR_TYPE_FRAME_STATE };
+    assert(sxr_WaitFrame(sess, NULL, &fst) == XR_SUCCESS);
+
+    XrActionStateGetInfo asgi = { .action = gaze_act };
+    XrActionStatePose asp = { 0 };
+    assert(sxr_GetActionStatePose(sess, &asgi, &asp) == XR_SUCCESS);
+    assert(asp.isActive == XR_TRUE);
+    XrEyeGazeSampleTimeEXT gst = { .type = XR_TYPE_EYE_GAZE_SAMPLE_TIME_EXT };
+    XrSpaceLocation gloc = { .type = XR_TYPE_SPACE_LOCATION, .next = &gst };
+    assert(sxr_LocateSpace(gaze_sp, local_sp, 12345678LL, &gloc) == XR_SUCCESS);
+    assert((gloc.locationFlags & (XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT)) != 0);
+    assert(fabsf(gloc.pose.orientation.y - sinf(half_ang)) < 1e-4f);
+    assert(gst.time > 0);
 
     /* 5. LocateViews with live +15 deg gaze shift */
     XrViewLocateInfo vli = { .type = XR_TYPE_VIEW_LOCATE_INFO, .viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_QUAD_VARJO };
@@ -246,8 +303,8 @@ int main(void) {
     for (int f = 0; f < 8; f++) {
         uint32_t ci = 0, di = 0;
         assert(sxr_AcquireSwapchainImage(csw, NULL, &ci) == XR_SUCCESS);
-        assert(ci == (uint32_t)(f % 2));
-        if (f == 2) {
+        assert(ci == ((uint32_t)f % rmax));
+        if (f == (int)rmax) {
             XrSwapchainImageWaitInfo probe = { .timeout = 0 };
             assert(sxr_WaitSwapchainImage(csw, &probe) == XR_TIMEOUT_EXPIRED);
             pthread_barrier_wait(&ha.step);
@@ -268,6 +325,8 @@ int main(void) {
             depths[v].type = XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR;
             depths[v].subImage.swapchain = dsw;
             depths[v].subImage.imageArrayIndex = (uint32_t)(v & 1);
+            depths[v].subImage.imageRect.extent.width = (v < 2) ? 960 : 1440;
+            depths[v].subImage.imageRect.extent.height = (v < 2) ? 888 : 1440;
             depths[v].minDepth = 0.0f; depths[v].maxDepth = 1.0f;
             depths[v].nearZ = 0.1f; depths[v].farZ = 10000.0f;
 
@@ -296,7 +355,7 @@ int main(void) {
         };
         assert(sxr_EndFrame(sess, &fei) == XR_SUCCESS);
     }
-    for (uint32_t r = 0; r < 2; r++) {
+    for (uint32_t r = 0; r < rmax; r++) {
         struct sxr_wait_ring_params wp = { .ring_index = r, .timeout_ms = 500 };
         assert(unix_call(STRATOS_XR_OP_WAIT_RING, &wp) == 0 && !wp.out_status);
     }
@@ -308,25 +367,27 @@ int main(void) {
     munmap(ha.shm, sizeof(struct stratos_xr_gaze_shm));
     close(ha.shm_fd);
 
-    assert(ha.buffers_seen == 8u); /* 2 swapchains * 2 ring * 2 array layers */
+    if (rmax == 3u) assert((ha.hello_flags & WXR_HELLO_FLAG_TRIPLE_RING) != 0);
+    else assert((ha.hello_flags & WXR_HELLO_FLAG_TRIPLE_RING) == 0);
+    assert(ha.buffers_seen == 4u * rmax); /* 2 swapchains * rmax ring * 2 array layers */
     assert(ha.frames_seen == 8u);
     assert(ha.depth_frames_seen == 8u);
-    printf("STRATOS_XR_E2E=PASS buffers=%u frames=%u depth_frames=%u foveal_center=%.4f\n",
-           ha.buffers_seen, ha.frames_seen, ha.depth_frames_seen, foveal_center);
+    printf("STRATOS_XR_E2E=PASS ring=%u buffers=%u frames=%u depth_frames=%u foveal_center=%.4f\n",
+           rmax, ha.buffers_seen, ha.frames_seen, ha.depth_frames_seen, foveal_center);
     return 0;
 }
 EOF
 
-echo "  -> -O2"
+echo "  -> -O2 (2-ring + 3-ring)"
 clang -std=c11 -O2 -Wall -Wextra -Werror -DSTRATOS_XR_HOST_TEST -Ibridge \
     bridge/stratos_xr_unix.c "$work/e2e_test.c" -lm -lpthread -o "$work/e2e_o2"
-(cd "$work" && ./e2e_o2)
+(cd "$work" && ./e2e_o2 && STRATOS_XR_TRIPLE_RING=1 ./e2e_o2)
 
-echo "  -> ASan+UBSan"
+echo "  -> ASan+UBSan (2-ring + 3-ring)"
 clang -std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
     -Wall -Wextra -Werror -DSTRATOS_XR_HOST_TEST -Ibridge \
     bridge/stratos_xr_unix.c "$work/e2e_test.c" -lm -lpthread -o "$work/e2e_asan"
-(cd "$work" && ASAN_OPTIONS=detect_leaks=1 ./e2e_asan)
+(cd "$work" && ASAN_OPTIONS=detect_leaks=1 ./e2e_asan && STRATOS_XR_TRIPLE_RING=1 ASAN_OPTIONS=detect_leaks=1 ./e2e_asan)
 
 if [[ ${STRATOS_TEST_ANDROID:-0} == 1 ]]; then
     echo "=== Android Bionic IPC test (mock compositor, no Wine or GPU) ==="

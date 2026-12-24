@@ -83,6 +83,14 @@ int main(int argc, char **argv)
         if (f == INVALID_HANDLE_VALUE || !WriteFile(f,row,sizeof row - 1,&n,NULL) ||
             n != sizeof row - 1 || !CloseHandle(f)) die("prepare");
     }
+#ifdef STRATOS_PACKAGE_FIXTURE
+    /* Populate outside the cache scope. Only expose a complete directory. */
+    char package[64];
+    snprintf(package, sizeof package, "MSFS2024/Packages/%s", dir);
+    if (!MoveFileA(dir, package)) die("publish fixture");
+    strcpy(dir, package);
+    snprintf(path, sizeof path, "%s/Item000.txt", dir);
+#endif
     puts("phase,operations,elapsed_ms,result");
     lookup(dir, "exact", "Item%03u.txt", 2048, freq.QuadPart, stats, 1);
     lookup(dir, "mixed", "iTEM%03u.TXT", 2048, freq.QuadPart, stats, 2);

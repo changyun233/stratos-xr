@@ -1,0 +1,305 @@
+diff --git a/dlls/winegstreamer/mf_pool.h b/dlls/winegstreamer/mf_pool.h
+new file mode 100644
+--- /dev/null
++++ b/dlls/winegstreamer/mf_pool.h
+@@ -0,0 +1,222 @@
++/* PE-only, included once by media_source.c. Source commands serialize owner
++ * access. Each published buffer independently owns a reference to this pool,
++ * never to the stream. No COM call or allocation is made under the pool lock. */
++struct mf_pool
++{
++    SRWLOCK lock;
++    LONG refs;
++    BOOL closed;
++    DWORD length;
++    IMFMediaBuffer *idle;
++    unsigned int hits, misses, evict;
++};
++
++struct mf_pool_buffer
++{
++    IMFMediaBuffer IMFMediaBuffer_iface;
++    LONG refs;
++    struct mf_pool *pool;
++    IMFMediaBuffer *inner;
++};
++
++static BOOL mf_pool_allowed(void)
++{
++    DWORD saved = GetLastError(), len;
++    WCHAR setting[2], path[MAX_PATH], *name, *slash;
++    BOOL result = FALSE;
++
++    if (GetEnvironmentVariableW(L"STRATOS_MF_POOL", setting, ARRAY_SIZE(setting)) == 1 && setting[0] == '1'
++            && (len = GetModuleFileNameW(NULL, path, ARRAY_SIZE(path))) && len < ARRAY_SIZE(path))
++    {
++        name = (slash = wcsrchr(path, '\\')) ? slash + 1 : path;
++        if ((slash = wcsrchr(name, '/'))) name = slash + 1;
++        result = !wcsicmp(name, L"FlightSimulator2024.exe") || !wcsicmp(name, L"MF4KProbe.exe")
++                || !wcsicmp(name, L"StratosMediaProbe.exe");
++    }
++    SetLastError(saved);
++    return result;
++}
++
++static struct mf_pool *mf_pool_create(const struct wg_format *format)
++{
++    struct mf_pool *pool;
++    DWORD length;
++
++    if (!format || format->major_type != WG_MAJOR_TYPE_VIDEO || format->u.video.width != 3840
++            || (format->u.video.height != 2160 && format->u.video.height != -2160)) return NULL;
++    if (format->u.video.format == WG_VIDEO_FORMAT_NV12) length = 3840 * 2160 * 3 / 2;
++    else if (format->u.video.format == WG_VIDEO_FORMAT_BGRA) length = 3840 * 2160 * 4;
++    else return NULL;
++
++    if (!mf_pool_allowed() || !(pool = calloc(1, sizeof(*pool)))) return NULL;
++    InitializeSRWLock(&pool->lock);
++    pool->refs = 1;
++    pool->length = length;
++    return pool;
++}
++
++static void mf_pool_report(struct mf_pool *pool)
++{
++    DWORD saved = GetLastError();
++    unsigned int hits, misses, evict;
++    BOOL closed;
++
++    AcquireSRWLockExclusive(&pool->lock);
++    hits = pool->hits;
++    misses = pool->misses;
++    evict = pool->evict;
++    closed = pool->closed;
++    ReleaseSRWLockExclusive(&pool->lock);
++    WINE_MESSAGE("stratos-mf-pool v=1 length=%u hits=%u misses=%u evict=%u closed=%u\n",
++            (unsigned int)pool->length, hits, misses, evict, (unsigned int)closed);
++    SetLastError(saved);
++}
++
++static void mf_pool_release(struct mf_pool *pool)
++{
++    if (!InterlockedDecrement(&pool->refs)) free(pool);
++}
++
++static void mf_pool_close(struct mf_pool **owner)
++{
++    struct mf_pool *pool = *owner;
++    IMFMediaBuffer *idle;
++
++    if (!pool) return;
++    *owner = NULL;
++    AcquireSRWLockExclusive(&pool->lock);
++    pool->closed = TRUE;
++    idle = pool->idle;
++    pool->idle = NULL;
++    ReleaseSRWLockExclusive(&pool->lock);
++    if (idle) IMFMediaBuffer_Release(idle);
++    mf_pool_report(pool);
++    mf_pool_release(pool);
++}
++
++static struct mf_pool_buffer *mf_pool_from_buffer(IMFMediaBuffer *iface)
++{
++    return CONTAINING_RECORD(iface, struct mf_pool_buffer, IMFMediaBuffer_iface);
++}
++
++static HRESULT WINAPI mf_pool_buffer_QueryInterface(IMFMediaBuffer *iface, REFIID iid, void **out)
++{
++    if (!out) return E_POINTER;
++    *out = NULL;
++    if (!IsEqualIID(iid, &IID_IUnknown) && !IsEqualIID(iid, &IID_IMFMediaBuffer)) return E_NOINTERFACE;
++    IMFMediaBuffer_AddRef(iface);
++    *out = iface;
++    return S_OK;
++}
++
++static ULONG WINAPI mf_pool_buffer_AddRef(IMFMediaBuffer *iface)
++{
++    return InterlockedIncrement(&mf_pool_from_buffer(iface)->refs);
++}
++
++static ULONG WINAPI mf_pool_buffer_Release(IMFMediaBuffer *iface)
++{
++    struct mf_pool_buffer *buffer = mf_pool_from_buffer(iface);
++    ULONG refs = InterlockedDecrement(&buffer->refs);
++
++    if (!refs)
++    {
++        struct mf_pool *pool = buffer->pool;
++        IMFMediaBuffer *inner = buffer->inner;
++
++        AcquireSRWLockExclusive(&pool->lock);
++        if (!pool->closed && !pool->idle)
++        {
++            pool->idle = inner;
++            inner = NULL;
++        }
++        else if (!pool->closed) pool->evict++;
++        ReleaseSRWLockExclusive(&pool->lock);
++        if (inner) IMFMediaBuffer_Release(inner);
++        mf_pool_release(pool);
++        free(buffer);
++    }
++    return refs;
++}
++
++static HRESULT WINAPI mf_pool_buffer_Lock(IMFMediaBuffer *iface, BYTE **data, DWORD *max, DWORD *current)
++{
++    return IMFMediaBuffer_Lock(mf_pool_from_buffer(iface)->inner, data, max, current);
++}
++
++static HRESULT WINAPI mf_pool_buffer_Unlock(IMFMediaBuffer *iface)
++{
++    return IMFMediaBuffer_Unlock(mf_pool_from_buffer(iface)->inner);
++}
++
++static HRESULT WINAPI mf_pool_buffer_GetCurrentLength(IMFMediaBuffer *iface, DWORD *length)
++{
++    return IMFMediaBuffer_GetCurrentLength(mf_pool_from_buffer(iface)->inner, length);
++}
++
++static HRESULT WINAPI mf_pool_buffer_SetCurrentLength(IMFMediaBuffer *iface, DWORD length)
++{
++    return IMFMediaBuffer_SetCurrentLength(mf_pool_from_buffer(iface)->inner, length);
++}
++
++static HRESULT WINAPI mf_pool_buffer_GetMaxLength(IMFMediaBuffer *iface, DWORD *length)
++{
++    return IMFMediaBuffer_GetMaxLength(mf_pool_from_buffer(iface)->inner, length);
++}
++
++static const IMFMediaBufferVtbl mf_pool_vtbl =
++{
++    mf_pool_buffer_QueryInterface,
++    mf_pool_buffer_AddRef,
++    mf_pool_buffer_Release,
++    mf_pool_buffer_Lock,
++    mf_pool_buffer_Unlock,
++    mf_pool_buffer_GetCurrentLength,
++    mf_pool_buffer_SetCurrentLength,
++    mf_pool_buffer_GetMaxLength,
++};
++
++/* The caller fills the entire buffer before publishing it. Only buffers of
++ * the exact requested capacity can be reused, so no previous tail is exposed. */
++static HRESULT mf_pool_get(struct mf_pool *pool, DWORD size, IMFMediaBuffer **out)
++{
++    struct mf_pool_buffer *buffer;
++    IMFMediaBuffer *inner;
++    unsigned int requests;
++    BOOL reset_failed = FALSE;
++    HRESULT hr;
++
++    if (!pool || size != pool->length || !(buffer = calloc(1, sizeof(*buffer))))
++        return MFCreateMemoryBuffer(size, out);
++
++    *out = NULL;
++    AcquireSRWLockExclusive(&pool->lock);
++    inner = pool->idle;
++    pool->idle = NULL;
++    ReleaseSRWLockExclusive(&pool->lock);
++    if (inner && FAILED(IMFMediaBuffer_SetCurrentLength(inner, 0)))
++    {
++        IMFMediaBuffer_Release(inner);
++        inner = NULL;
++        reset_failed = TRUE;
++    }
++    AcquireSRWLockExclusive(&pool->lock);
++    if (reset_failed) pool->evict++;
++    if (inner) pool->hits++;
++    else pool->misses++;
++    requests = pool->hits + pool->misses;
++    ReleaseSRWLockExclusive(&pool->lock);
++    if (requests == 1 || !(requests % 64)) mf_pool_report(pool);
++    if (!inner && FAILED(hr = MFCreateMemoryBuffer(size, &inner)))
++    {
++        free(buffer);
++        return hr;
++    }
++    InterlockedIncrement(&pool->refs);
++    buffer->IMFMediaBuffer_iface.lpVtbl = &mf_pool_vtbl;
++    buffer->refs = 1;
++    buffer->pool = pool;
++    buffer->inner = inner;
++    *out = &buffer->IMFMediaBuffer_iface;
++    return S_OK;
++}
+diff --git a/dlls/winegstreamer/media_source.c b/dlls/winegstreamer/media_source.c
+--- a/dlls/winegstreamer/media_source.c
++++ b/dlls/winegstreamer/media_source.c
+@@ -27,6 +27,8 @@
+
+ WINE_DEFAULT_DEBUG_CHANNEL(mfplat);
+
++#include "mf_pool.h"
++
+ struct object_context
+ {
+     IUnknown IUnknown_iface;
+@@ -129,6 +131,7 @@
+     IMFStreamDescriptor *descriptor;
+
+     wg_parser_stream_t wg_stream;
++    struct mf_pool *pool;
+
+     IUnknown **token_queue;
+     LONG token_queue_count;
+@@ -573,6 +576,8 @@
+
+     if (FAILED(hr = wg_format_from_stream_descriptor(stream->descriptor, &format)))
+         WARN("Failed to get wg_format from stream descriptor, hr %#lx\n", hr);
++    else
++        stream->pool = mf_pool_create(&format);
+     wg_parser_stream_enable(stream->wg_stream, &format);
+
+     if (FAILED(hr = IMFMediaEventQueue_QueueEventParamUnk(source->event_queue, active ? MEUpdatedStream : MENewStream,
+@@ -639,6 +644,7 @@
+         if (position->vt != VT_EMPTY)
+             stream->eos = FALSE;
+
++        mf_pool_close(&stream->pool);
+         if (!(stream->active = !!descriptors[i]))
+             wg_parser_stream_disable(stream->wg_stream);
+         else
+@@ -699,6 +705,7 @@
+     for (i = 0; i < source->stream_count; i++)
+     {
+         struct media_stream *stream = source->streams[i];
++        mf_pool_close(&stream->pool);
+         if (stream->active && FAILED(hr = IMFMediaEventQueue_QueueEventParamVar(stream->event_queue, MEStreamStopped,
+                     &GUID_NULL, S_OK, NULL)))
+             WARN("Failed to queue MEStreamStopped event, hr %#lx\n", hr);
+@@ -719,7 +726,7 @@
+     HRESULT hr;
+     BYTE *data;
+
+-    if (FAILED(hr = MFCreateMemoryBuffer(wg_buffer->size, &buffer)))
++    if (FAILED(hr = mf_pool_get(stream->pool, wg_buffer->size, &buffer)))
+         return hr;
+     if (FAILED(hr = IMFMediaBuffer_SetCurrentLength(buffer, wg_buffer->size)))
+         goto out;
+@@ -767,6 +774,7 @@
+
+     TRACE("source %p, stream %p\n", source, stream);
+
++    mf_pool_close(&stream->pool);
+     stream->eos = TRUE;
+     if (FAILED(hr = IMFMediaEventQueue_QueueEventParamVar(stream->event_queue, MEEndOfStream, &GUID_NULL, S_OK, &empty)))
+         WARN("Failed to queue MEEndOfStream event, hr %#lx\n", hr);
+@@ -979,6 +987,7 @@
+
+     if (!ref)
+     {
++        mf_pool_close(&stream->pool);
+         IMFMediaSource_Release(stream->media_source);
+         IMFStreamDescriptor_Release(stream->descriptor);
+         IMFMediaEventQueue_Release(stream->event_queue);
+@@ -1589,6 +1598,7 @@
+     while (source->stream_count--)
+     {
+         struct media_stream *stream = source->streams[source->stream_count];
++        mf_pool_close(&stream->pool);
+         IMFStreamDescriptor_Release(source->descriptors[source->stream_count]);
+         IMFMediaEventQueue_QueueEventParamVar(stream->event_queue, MEError, &GUID_NULL, MF_E_SHUTDOWN, NULL);
+         IMFMediaEventQueue_Shutdown(stream->event_queue);

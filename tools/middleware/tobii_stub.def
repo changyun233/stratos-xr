@@ -1,0 +1,7 @@
+LIBRARY tobii_gameintegration_x64.dll
+EXPORTS
+    GetApi
+    GetApiObject
+    TobiiShutdown
+    tobii_api_create
+    tobii_api_destroy

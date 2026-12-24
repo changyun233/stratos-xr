@@ -23,21 +23,30 @@ CLIENT = ("SDL3.dll video64.dll steamclient64.dll tier0_s64.dll vstdlib_s64.dll 
           "bin/service_minimum_versions.vdf resource/sourceinit.dat steamwebrtc64.dll").split()
 
 
-def profile(container_id, login, debug_session=False, *, vr_test=False, spirv_cache=False, fex_cache=False):
+def profile(container_id, login, debug_session=False, *, vr_test=False, spirv_cache=False, fex_cache=False,
+            tso_relaxed=False, fex_oryon_10x=False, jsc_baseline=False, vfs_cache=False,
+            boot_video_freeze=False, fex_private_exec=False):
     # Steam sets the game's AppID when it launches the owned entry.
     extra = dict(MADEIRA_STEAM_HOST_PROBE="1", MADEIRA_STEAM_HOST_SESSION="1",
                  MADEIRA_STEAM_HOST_LOG=r"C:\stratos-xr\steam.txt")
     require(not (vr_test and debug_session), "Use standard diagnostics in the VR test container")
     require(not spirv_cache or (vr_test and login), "SPIR-V cache requires a VR test launch")
     require(not fex_cache or (login and not vr_test), "FEX cache requires a windowed game launch")
+    require(not jsc_baseline or (fex_oryon_10x or fex_private_exec),
+            "--jsc-baseline requires --fex-oryon-10x or --fex-private-exec")
+    require(not any((tso_relaxed, fex_oryon_10x, jsc_baseline, vfs_cache, boot_video_freeze)) or login,
+            "10x optimization flags require a game launch")
     host = "StratosLight.exe" if vr_test else ("StratosNetHost.exe" if login and debug_session else "dockhost.exe")
     if login:
         extra.update(MADEIRA_STEAM_HOST_LOGIN="1", MADEIRA_STEAM_HOST_APPID=APPID,
                      MADEIRA_STEAM_HOST_LAUNCH="1", MADEIRA_STEAM_HOST_ARGUMENTS="-FastLaunch",
-                     FEX_TSOENABLED="1", FEX_VECTORTSOENABLED="1", FEX_MEMCPYSETTSOENABLED="1",
+                     FEX_TSOENABLED="0" if tso_relaxed else "1",
+                     FEX_VECTORTSOENABLED="0" if tso_relaxed else "1",
+                     FEX_MEMCPYSETTSOENABLED="0" if tso_relaxed else "1",
                      FEX_HALFBARRIERTSOENABLED="0", FEX_DISKCACHE="0", FEX_MAXINST="500", FEX_MULTIBLOCK="1",
                      # Coherent GT runs its own x64 JavaScript engine inside FEX.
-                     JSC_useLLInt="true", JSC_useJIT="false", JSC_useRegExpJIT="false",
+                     JSC_useLLInt="true", JSC_useJIT="true" if jsc_baseline else "false",
+                     JSC_useRegExpJIT="false",
                      JSC_useConcurrentJIT="false", JSC_useConcurrentGC="false",
                      MADEIRA_DOCK_OFFLINE_LOGON="0",
                      MADEIRA_DOCK_AUTH_FILE=r"C:\stratos-xr\steam-session.bin",
@@ -48,6 +57,18 @@ def profile(container_id, login, debug_session=False, *, vr_test=False, spirv_ca
                      VKD3D_SHADER_MODEL="6_7", VKD3D_DEBUG="info",
                      VKD3D_LOG_FILE=r"C:\stratos-xr\msfs-vkd3d.log", DXVK_LOG_LEVEL="info",
                      DXVK_LOG_PATH=r"C:\stratos-xr")
+        if tso_relaxed:
+            extra["FEX_VOLATILEMETADATA"] = "1"
+        if fex_oryon_10x or fex_private_exec:
+            extra["STRATOS_FEX_PROFILE_STATS"] = "1"
+            extra["STRATOS_FEX_EXEC_PAGES"] = "1"
+        if jsc_baseline:
+            extra["JSC_useDFGJIT"] = "false"
+            extra["JSC_useFTLJIT"] = "false"
+        if vfs_cache:
+            extra["STRATOS_VFS_CACHE"] = "1"
+        if boot_video_freeze:
+            extra["STRATOS_BOOT_VIDEO_FREEZE"] = "1"
     if spirv_cache:
         extra.update(settings(CONFIG / "vr-spirv.env"))
     if fex_cache:
@@ -175,7 +196,18 @@ def stage_fex_cache(p):
     p.put(f"{p.base}/fex-window.json", (CONFIG / "fex-window.json").read_bytes())
 
 
-def prepare_game(p, steamapps, debug_session=False, turnip_v41=None, *, spirv_cache=False, fex_cache=False):
+def prepare_game(p, steamapps, debug_session=False, turnip_v41=None, *, spirv_cache=False, fex_cache=False,
+                 tso_relaxed=False, fex_oryon_10x=False, jsc_baseline=False, vfs_cache=False, boot_video_freeze=False):
+    if fex_oryon_10x:
+        if __package__:
+            from . import window_fex
+        else:
+            import window_fex
+        expected = window_fex.sha(window_fex.lifetime_binary("oryon-10x"))
+        target = p.drive + "/windows/system32/libarm64ecfex.dll"
+        stats = p.base + "/window-profile-stats-v1.bin"
+        p.private(f'test ! -L {target} && test "$(sha256sum {target} | cut -c1-64)" = {expected} '
+                  f'&& test ! -e {stats} && test ! -L {stats} || exit 1')
     apps = shlex.quote(f"{p.drive}/{STEAM}/steamapps")
     manifest = f"{apps}/appmanifest_{APPID}.acf"
     data = manifest_for_launch(p, steamapps, manifest)
@@ -189,7 +221,10 @@ def prepare_game(p, steamapps, debug_session=False, turnip_v41=None, *, spirv_ca
     if not getattr(p, "vr_test", False):
         p.put(f"{p.home}/.fex-emu/AppConfig/{EXE}.json", (CONFIG / "fex-oryon-gen3.json").read_bytes())
     desktop = profile(p.id, True, debug_session, vr_test=getattr(p, "vr_test", False),
-                      spirv_cache=spirv_cache, fex_cache=fex_cache)
+                      spirv_cache=spirv_cache, fex_cache=fex_cache,
+                      tso_relaxed=tso_relaxed, fex_oryon_10x=fex_oryon_10x,
+                      jsc_baseline=jsc_baseline, vfs_cache=vfs_cache,
+                      boot_video_freeze=boot_video_freeze)
     if fex_cache:
         stage_fex_cache(p)
     if spirv_cache:
@@ -255,10 +290,14 @@ def request_session(p, action):
 
 
 def launch(p, steamapps, debug_session=False, turnip_v41=None, fresh_login=False, *,
-           spirv_cache=False, fex_cache=False):
+           spirv_cache=False, fex_cache=False, tso_relaxed=False, fex_oryon_10x=False,
+           jsc_baseline=False, vfs_cache=False, boot_video_freeze=False):
     require(p.private(f"cat {p.base}/steam-probed 2>/dev/null || true") == "1769731672",
             "Run steam.py probe first")
-    prepare_game(p, steamapps, debug_session, turnip_v41, spirv_cache=spirv_cache, fex_cache=fex_cache)
+    prepare_game(p, steamapps, debug_session, turnip_v41, spirv_cache=spirv_cache, fex_cache=fex_cache,
+                 tso_relaxed=tso_relaxed, fex_oryon_10x=fex_oryon_10x,
+                 jsc_baseline=jsc_baseline, vfs_cache=vfs_cache,
+                 boot_video_freeze=boot_video_freeze)
     prepare_redist(p, steamapps)
     p.private(f": > {p.base}/steam.txt")
     request_session(p, "fresh" if fresh_login else "resume")
@@ -274,6 +313,16 @@ def main():
                         help="Test serialized SPIR-V instead of driver identifiers in a separate directory")
     parser.add_argument("--fex-cache", action="store_true",
                         help="Test persistent FEX 2610 translation caching for windowed MSFS only")
+    parser.add_argument("--tso-relaxed", action="store_true",
+                        help="Disable FEX TSO barriers and enable VolatileMetadata=1 (Oryon Gen3)")
+    parser.add_argument("--fex-oryon-10x", action="store_true",
+                        help="Enable STRATOS_FEX_EXEC_PAGES=1 for the oryon-10x FEX build")
+    parser.add_argument("--jsc-baseline", action="store_true",
+                        help="Enable Coherent GT JSC Baseline JIT (DFG/FTL off); requires --fex-oryon-10x")
+    parser.add_argument("--vfs-cache", action="store_true",
+                        help="Enable O(1) read-only package directory cache (STRATOS_VFS_CACHE=1)")
+    parser.add_argument("--boot-video-freeze", action="store_true",
+                        help="Freeze 4K loading video after frame #1 (STRATOS_BOOT_VIDEO_FREEZE=1)")
     add_driver_options(parser)
     parser.add_argument("--debug-session", action="store_true",
                         help="Enable Wine diagnostics and test HTTPS connectivity")
@@ -284,6 +333,10 @@ def main():
         parser.error("--spirv-cache requires launch --vr-test")
     if args.fex_cache and (args.vr_test or args.action != "launch"):
         parser.error("--fex-cache requires a windowed launch")
+    if args.jsc_baseline and not args.fex_oryon_10x:
+        parser.error("--jsc-baseline requires --fex-oryon-10x")
+    if any((args.tso_relaxed, args.fex_oryon_10x, args.jsc_baseline, args.vfs_cache, args.boot_video_freeze)) and args.action != "launch":
+        parser.error("10x optimization flags only apply to launch")
     p = Pico(args.serial or subprocess.check_output(["adb", "get-serialno"], text=True).strip(),
              vr_test=args.vr_test)
     if args.action == "status":
@@ -298,7 +351,10 @@ def main():
     install(p)
     if args.action == "launch":
         launch(p, args.steamapps, args.debug_session, args.turnip_v41, args.fresh_login,
-               spirv_cache=args.spirv_cache, fex_cache=args.fex_cache)
+               spirv_cache=args.spirv_cache, fex_cache=args.fex_cache,
+               tso_relaxed=args.tso_relaxed, fex_oryon_10x=args.fex_oryon_10x,
+               jsc_baseline=args.jsc_baseline, vfs_cache=args.vfs_cache,
+               boot_video_freeze=args.boot_video_freeze)
     else:
         start_probe(p)
 

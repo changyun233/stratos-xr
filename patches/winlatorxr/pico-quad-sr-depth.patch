@@ -1,5 +1,5 @@
---- a/app/src/main/cpp/CMakeLists.txt	2026-12-24 00:24:54.109158573 +0800
-+++ b/app/src/main/cpp/CMakeLists.txt	2026-12-24 00:25:43.562756235 +0800
+--- a/app/src/main/cpp/CMakeLists.txt	2026-12-24 10:58:23.528813071 +0800
++++ b/app/src/main/cpp/CMakeLists.txt	2026-12-24 10:58:24.789426381 +0800
 @@ -38,11 +38,14 @@
          xr/math.c
          xr/oneeuro.c
@@ -8,15 +8,15 @@
 +        xr/qcom_spacewarp_mv.c
          xr/renderer.c
  )
-
+ 
  target_link_libraries(xr
          log
 +        dl
          openxr_loader
          EGL
          GLESv3
---- a/app/src/main/cpp/xr/engine.h	2026-12-24 00:24:54.086024074 +0800
-+++ b/app/src/main/cpp/xr/engine.h	2026-12-24 00:56:26.888589468 +0800
+--- a/app/src/main/cpp/xr/engine.h	2026-12-21 12:38:02.617078095 +0800
++++ b/app/src/main/cpp/xr/engine.h	2026-12-24 10:58:24.789895165 +0800
 @@ -42,7 +42,7 @@
  };
  enum
@@ -35,7 +35,7 @@
 +  PLATFORM_EXTENSION_SPACE_WARP,
    PLATFORM_MAX
  };
-
+ 
 @@ -106,3 +109,11 @@
  void XrEngineEnter(struct XrEngine* engine);
  void XrEngineLeave(struct XrEngine* engine);
@@ -48,14 +48,14 @@
 +void XrEngineEyeGazeCreateSpace(struct XrEngine* engine);
 +void XrEngineEyeGazeDestroy(void);
 +void XrEngineUpdateGazeShm(struct XrEngine* engine);
---- a/app/src/main/cpp/xr/engine.c	2026-12-24 00:24:54.107388847 +0800
-+++ b/app/src/main/cpp/xr/engine.c	2026-12-24 00:56:41.013642240 +0800
+--- a/app/src/main/cpp/xr/engine.c	2026-12-24 10:58:23.521206154 +0800
++++ b/app/src/main/cpp/xr/engine.c	2026-12-24 10:58:24.790070565 +0800
 @@ -18,10 +18,51 @@
   */
-
+ 
  #include "engine.h"
 +#include "wxr_direct_v3.h"
-
+ 
  #include <stdlib.h>
  #include <string.h>
  #include <unistd.h>
@@ -99,7 +99,7 @@
 +    ensure_gaze_shm();
 +    return g_gaze_shm_fd;
 +}
-
+ 
  static bool XrEngineHasExtension(const XrExtensionProperties* available, uint32_t count, const char* name)
  {
 @@ -121,6 +162,18 @@
@@ -296,18 +296,18 @@
 +    }
 +    stratos_gaze_shm_write(g_gaze_shm, &sample);
  }
---- a/app/src/main/cpp/xr/direct.h	2026-12-24 00:24:54.088048635 +0800
-+++ b/app/src/main/cpp/xr/direct.h	2026-12-24 00:25:43.581756132 +0800
+--- a/app/src/main/cpp/xr/direct.h	2026-12-21 12:38:02.617078095 +0800
++++ b/app/src/main/cpp/xr/direct.h	2026-12-24 10:58:24.790411558 +0800
 @@ -40,6 +40,7 @@
  #define WXR_DIRECT_MAX_VIEWS 2
  #define WXR_DIRECT_MAX_QUADS 4
  #define WXR_DIRECT_MAX_FDS (WXR_DIRECT_MAX_VIEWS + WXR_DIRECT_MAX_QUADS)
 +#define WXR_DIRECT_QUAD_MAX_VIEWS 4
-
+ 
  enum wxr_direct_type {
      WXR_DIRECT_HELLO  = 1,
---- a/app/src/main/cpp/xr/direct.c
-+++ b/app/src/main/cpp/xr/direct.c
+--- a/app/src/main/cpp/xr/direct.c	2026-12-21 12:38:02.616846351 +0800
++++ b/app/src/main/cpp/xr/direct.c	2026-12-24 11:05:25.864285983 +0800
 @@ -27,6 +27,9 @@
  #include "direct_app.h"
  #include "framebuffer.h"
@@ -315,20 +315,23 @@
 +#include "wxr_direct_v3.h"
 +#include "stratos_quad_sgsr1.h"
 +#include "qcom_spacewarp_mv.h"
-
+ 
  #include <EGL/egl.h>
  #include <EGL/eglext.h>
-@@ -54,6 +57,7 @@
+@@ -54,6 +57,8 @@
   * render thread. Entries of an older generation are released there too. */
  static struct buffer {
      uint32_t slot, layer, generation;
 +    uint32_t width, height;     /* the AHardwareBuffer's real size (v3 views are sub-rects of it) */
++    uint32_t is_depth, ahb_format;
      AHardwareBuffer* buffer;
      EGLImageKHR image;
      GLuint texture, fbo;
-@@ -63,10 +67,22 @@
-
+@@ -62,11 +67,27 @@
+ static uint32_t g_generation;
+ 
  static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_mutex_t g_v3_send_lock = PTHREAD_MUTEX_INITIALIZER;
  static struct wxr_direct_frame g_frame;
 -static int g_frame_fds[WXR_DIRECT_MAX_FDS];
 +static int g_frame_fds[WXR_DIRECT_V3_MAX_FDS];
@@ -338,28 +341,55 @@
 +static struct wxr_v3_frame g_v3_frame;
 +static bool g_has_v3_frame;
 +static bool g_v3_shown_valid;
++static bool g_v3_shown_depth_valid[WXR_DIRECT_V3_MAX_VIEWS];
++static bool g_v3_depth_runtime_disabled;
++static bool g_v3_depth_submitted;
 +static unsigned g_v3_draws, g_v3_submissions;
 +static double g_v3_window;
 +static unsigned g_v3_window_draws;
 +static float g_v3_fps;
 +static int g_v3_conn = -1;
-+static void send_v3_release(uint64_t frame_id, uint32_t ring_index, int rel_fd);
++static void send_v3_release_conn(int expected_conn, uint64_t frame_id, uint32_t ring_index, int rel_fd);
 +static struct stratos_quad_sgsr1_prog g_sgsr1;
 +static bool g_sgsr1_init_done;
 +static struct stratos_qcom_mv_ctx* g_qcom_mv;
-
+ 
  static XrSpace (*g_resolve_space)(uint64_t);
-
-@@ -100,6 +116,8 @@
+ 
+@@ -92,7 +113,8 @@
+     pthread_mutex_unlock(&g_lock);
+ }
+ 
+-static void add_buffer(const struct wxr_direct_buffer* msg, AHardwareBuffer* buffer)
++static void add_buffer_ex(const struct wxr_direct_buffer* msg, AHardwareBuffer* buffer,
++                          uint32_t is_depth, uint32_t ahb_format)
+ {
+     pthread_mutex_lock(&g_lock);
+     if (g_buffer_count < MAX_BUFFERS) {
+@@ -100,6 +122,10 @@
          memset(b, 0, sizeof(*b));
          b->slot = msg->slot;
          b->layer = msg->layer;
 +        b->width = msg->width;
 +        b->height = msg->height;
++        b->is_depth = is_depth;
++        b->ahb_format = ahb_format;
          b->generation = g_generation;
          b->buffer = buffer;
      } else {
-@@ -163,13 +181,17 @@
+@@ -108,6 +134,11 @@
+     pthread_mutex_unlock(&g_lock);
+ }
+ 
++static void add_buffer(const struct wxr_direct_buffer* msg, AHardwareBuffer* buffer)
++{
++    add_buffer_ex(msg, buffer, 0, 0);
++}
++
+ /* How long after arrival the copy's sync fd signals: the bridge sends the frame
+  * before its copy has finished, so this is what the app would wait for. */
+ static double copy_wait_ms(int fd)
+@@ -163,13 +194,17 @@
          struct wxr_direct_hello hello;
          struct wxr_direct_buffer buffer;
          struct wxr_direct_frame frame;
@@ -370,16 +400,16 @@
 -    char control[CMSG_SPACE(sizeof(int) * WXR_DIRECT_MAX_FDS)];
 +    char control[CMSG_SPACE(sizeof(int) * WXR_DIRECT_V3_MAX_FDS)];
 +    bool is_v3 = false;
-
+ 
      for (;;) {
          struct iovec iov = { &msg, sizeof(msg) };
          struct msghdr hdr = { 0 };
 -        int fds[WXR_DIRECT_MAX_FDS], fd_count = 0;
 +        int fds[WXR_DIRECT_V3_MAX_FDS], fd_count = 0;
          ssize_t size;
-
+ 
          hdr.msg_iov = &iov;
-@@ -185,9 +207,97 @@
+@@ -185,11 +220,113 @@
              for (int i = 0; i < n; i++) {
                  int fd;
                  memcpy(&fd, CMSG_DATA(c) + i * sizeof(int), sizeof(int));
@@ -387,17 +417,22 @@
 +                if (fd_count < WXR_DIRECT_V3_MAX_FDS) fds[fd_count++] = fd;
                  else close(fd);
              }
-+        }
-+
+         }
+ 
 +        if (size == (ssize_t)sizeof(msg.v3_hello) && msg.v3_hello.hdr.version == WXR_DIRECT_V3_VERSION &&
 +            msg.v3_hello.hdr.type == WXR_DIRECT_V3_HELLO) {
 +            is_v3 = true;
-+            pthread_mutex_lock(&g_lock);
++            pthread_mutex_lock(&g_v3_send_lock);
 +            g_v3_conn = conn;
++            pthread_mutex_unlock(&g_v3_send_lock);
++            pthread_mutex_lock(&g_lock);
 +            g_v3_draws = g_v3_submissions = g_v3_window_draws = 0;
 +            g_v3_window = now_ms();
 +            g_v3_fps = 0;
 +            g_v3_shown_valid = false;
++            memset(g_v3_shown_depth_valid, 0, sizeof(g_v3_shown_depth_valid));
++            g_v3_depth_runtime_disabled = false;
++            g_v3_depth_submitted = false;
 +            pthread_mutex_unlock(&g_lock);
 +            int shm_fd = XrEngineGetGazeShmFd();
 +            struct wxr_v3_welcome welcome = {
@@ -441,26 +476,32 @@
 +                msg.v3_buffer.slot, msg.v3_buffer.layer,
 +                msg.v3_buffer.width, msg.v3_buffer.height,
 +            };
-+            add_buffer(&bmsg, buffer);
++            add_buffer_ex(&bmsg, buffer, msg.v3_buffer.is_depth, msg.v3_buffer.ahb_format);
 +            for (int i = 0; i < fd_count; i++) close(fds[i]);
 +            continue;
 +        }
 +        if (is_v3 && size == (ssize_t)sizeof(msg.v3_frame) &&
 +            msg.v3_frame.hdr.type == WXR_DIRECT_V3_FRAME) {
++            bool had_unconsumed = false;
++            uint64_t drop_frame_id = 0;
++            uint32_t drop_ring_idx = 0;
++            int drop_fd = -1;
 +            pthread_mutex_lock(&g_lock);
 +            /* The bridge exports a single queue fence shared by all views. */
 +            if ((hdr.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
 +                msg.v3_frame.hdr.version != WXR_DIRECT_V3_VERSION ||
-+                msg.v3_frame.ring_index >= WXR_DIRECT_V3_RING_SIZE ||
++                msg.v3_frame.ring_index >= WXR_DIRECT_V3_MAX_RING_SIZE ||
 +                msg.v3_frame.fd_count != (uint32_t)fd_count || fd_count > 1) {
 +                pthread_mutex_unlock(&g_lock);
 +                for (int i = 0; i < fd_count; i++) close(fds[i]);
 +                return;
 +            }
 +            if (g_has_v3_frame) {
-+                /* No GL reads. Return the producer fence to protect its pending writes. */
-+                send_v3_release(g_v3_frame.frame_id, g_v3_frame.ring_index,
-+                                g_frame_fd_count ? g_frame_fds[0] : -1);
++                /* No GL reads. Return the producer fence outside g_lock to protect pending writes. */
++                had_unconsumed = true;
++                drop_frame_id = g_v3_frame.frame_id;
++                drop_ring_idx = g_v3_frame.ring_index;
++                drop_fd = g_frame_fd_count ? g_frame_fds[0] : -1;
 +                g_frame_fd_count = 0;
 +            }
 +            drop_frame_locked();
@@ -473,24 +514,83 @@
 +            g_has_v3_frame = true;
 +            g_frame_time = now_ms();
 +            pthread_mutex_unlock(&g_lock);
++            if (had_unconsumed) {
++                send_v3_release_conn(conn, drop_frame_id, drop_ring_idx, drop_fd);
++            }
 +            for (int i = 0; i < fd_count; i++) close(fds[i]);
 +            continue;
-         }
-
++        }
++
          if (size < (ssize_t)sizeof(msg.header) || msg.header.size != (uint32_t)size) {
-@@ -250,6 +360,11 @@
+             LOG("malformed message (%zd bytes), dropping the connection", size);
+             for (int i = 0; i < fd_count; i++) close(fds[i]);
+@@ -250,6 +387,14 @@
          int conn = accept4(server, NULL, NULL, SOCK_CLOEXEC);
          if (conn < 0) continue;
          serve(conn);
++        pthread_mutex_lock(&g_v3_send_lock);
++        if (g_v3_conn == conn) g_v3_conn = -1;
++        pthread_mutex_unlock(&g_v3_send_lock);
 +        pthread_mutex_lock(&g_lock);
-+        g_v3_conn = -1;
 +        g_v3_shown_valid = false;
++        memset(g_v3_shown_depth_valid, 0, sizeof(g_v3_shown_depth_valid));
 +        g_has_v3_frame = false;
 +        pthread_mutex_unlock(&g_lock);
          close(conn);
          reset();  /* a new game process sends its buffers again */
          LOG("bridge disconnected");
-@@ -700,12 +815,231 @@
+@@ -466,31 +611,41 @@
+     g_buffer_count = kept;
+ }
+ 
+-/* The buffer for a view, with its texture and read framebuffer made on first use. */
++/* The buffer for a view, with its texture (and color read framebuffer) made on first use. */
+ static struct buffer* find_buffer(uint32_t slot, uint32_t layer)
+ {
+     for (int i = g_buffer_count - 1; i >= 0; i--) {
+         struct buffer* b = &g_buffers[i];
+         if (b->slot != slot || b->layer != layer || b->generation != g_generation) continue;
+-        if (!b->fbo) {
++        if (!b->texture) {
+             static const EGLint attrs[] = { EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE };
+             EGLClientBuffer client = p_eglGetNativeClientBufferANDROID(b->buffer);
+             b->image = p_eglCreateImageKHR(eglGetCurrentDisplay(), EGL_NO_CONTEXT,
+                                            EGL_NATIVE_BUFFER_ANDROID, client, attrs);
+             if (b->image == EGL_NO_IMAGE_KHR) {
+-                LOG("slot %u layer %u: eglCreateImageKHR failed 0x%x", slot, layer, eglGetError());
++                LOG("slot %u layer %u (depth=%u fmt=0x%x): eglCreateImageKHR failed 0x%x",
++                    slot, layer, b->is_depth, b->ahb_format, eglGetError());
+                 return NULL;
+             }
+             glGenTextures(1, &b->texture);
+             glBindTexture(GL_TEXTURE_2D, b->texture);
+             p_glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, b->image);
++            if (b->is_depth) {
++                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
++            }
+             glBindTexture(GL_TEXTURE_2D, 0);
+-            glGenFramebuffers(1, &b->fbo);
+-            glBindFramebuffer(GL_READ_FRAMEBUFFER, b->fbo);
+-            glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, b->texture, 0);
+-            if (glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+-                LOG("slot %u layer %u: framebuffer incomplete", slot, layer);
+-            glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
++            if (!b->is_depth) {
++                glGenFramebuffers(1, &b->fbo);
++                glBindFramebuffer(GL_READ_FRAMEBUFFER, b->fbo);
++                glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, b->texture, 0);
++                if (glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
++                    LOG("slot %u layer %u: framebuffer incomplete", slot, layer);
++                glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
++            }
+         }
+         return b;
+     }
+@@ -700,12 +855,601 @@
      bool recent;
      pthread_mutex_lock(&g_lock);
      recent = g_frame_time > 0 && now_ms() - g_frame_time < FRAME_TIMEOUT_MS;
@@ -500,11 +600,10 @@
      return recent && g_shown_valid && g_resolve_space &&
             (!g_shown.view_count || g_resolve_space(g_shown.space) != XR_NULL_HANDLE);
  }
-
+ 
  float XrDirectFps(void)
  {
 -    return XrDirectIsActive() ? g_fps : 0.0f;
--}
 +    if (!XrDirectIsActive()) return 0.0f;
 +    pthread_mutex_lock(&g_lock);
 +    float fps = g_v3_shown_valid ? g_v3_fps : g_fps;
@@ -515,6 +614,253 @@
 +static struct XrFramebuffer g_v3_eyes[WXR_DIRECT_V3_MAX_VIEWS];
 +static int g_v3_eye_w[WXR_DIRECT_V3_MAX_VIEWS], g_v3_eye_h[WXR_DIRECT_V3_MAX_VIEWS];
 +static struct wxr_v3_frame g_v3_shown;
++
++struct v3_depth_swapchain {
++    XrSwapchain handle;
++    int width, height;
++    int64_t gl_format;
++    uint32_t length;
++    uint32_t index;
++    XrSwapchainImageOpenGLESKHR* images;
++    GLuint* fbos;
++};
++static struct v3_depth_swapchain g_v3_depths[WXR_DIRECT_V3_MAX_VIEWS];
++static XrSession g_v3_depth_session = XR_NULL_HANDLE;
++static int64_t g_v3_depth_gl_fmt = 0;
++static bool g_v3_depth_fmt_checked = false;
++
++static GLuint g_v3_depth_prog, g_v3_depth_vao;
++static GLint g_v3_depth_u_tex, g_v3_depth_u_rect, g_v3_depth_u_dst_size;
++
++static const char* V3_DEPTH_FS =
++    "#version 300 es\n"
++    "precision highp float;\n"
++    "uniform highp sampler2D u_depth;\n"
++    "uniform ivec4 u_rect;\n"
++    "uniform vec2 u_dst_size;\n"
++    "void main() {\n"
++    "    vec2 st = gl_FragCoord.xy / u_dst_size;\n"
++    "    vec2 src_px = vec2(u_rect.xy) + vec2(st.x, 1.0 - st.y) * vec2(u_rect.zw);\n"
++    "    ivec2 ts = textureSize(u_depth, 0);\n"
++    "    ivec2 coord = clamp(ivec2(floor(src_px)), ivec2(0), max(ts - ivec2(1), ivec2(0)));\n"
++    "    gl_FragDepth = texelFetch(u_depth, coord, 0).r;\n"
++    "}\n";
++
++static bool ensure_v3_depth_program(void)
++{
++    static bool failed;
++    if (g_v3_depth_prog || failed) return g_v3_depth_prog != 0;
++    GLuint vs = key_shader(GL_VERTEX_SHADER, KEY_VS);
++    GLuint fs = key_shader(GL_FRAGMENT_SHADER, V3_DEPTH_FS);
++    GLuint prog = glCreateProgram();
++    GLint ok = 0;
++    glAttachShader(prog, vs);
++    glAttachShader(prog, fs);
++    glLinkProgram(prog);
++    glDeleteShader(vs);
++    glDeleteShader(fs);
++    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
++    if (!ok) {
++        LOG("v3 depth copy program failed to link");
++        glDeleteProgram(prog);
++        failed = true;
++        return false;
++    }
++    g_v3_depth_u_tex = glGetUniformLocation(prog, "u_depth");
++    g_v3_depth_u_rect = glGetUniformLocation(prog, "u_rect");
++    g_v3_depth_u_dst_size = glGetUniformLocation(prog, "u_dst_size");
++    glGenVertexArrays(1, &g_v3_depth_vao);
++    g_v3_depth_prog = prog;
++    return true;
++}
++
++static void destroy_v3_depth(struct v3_depth_swapchain* d)
++{
++    if (!d) return;
++    if (d->fbos) {
++        if (d->length) glDeleteFramebuffers((GLsizei)d->length, d->fbos);
++        free(d->fbos);
++    }
++    if (d->handle != XR_NULL_HANDLE) xrDestroySwapchain(d->handle);
++    free(d->images);
++    memset(d, 0, sizeof(*d));
++}
++
++static int64_t select_v3_depth_gl_format(XrSession session, uint32_t src_ahb_fmt)
++{
++    if (g_v3_depth_session != session) {
++        for (uint32_t i = 0; i < WXR_DIRECT_V3_MAX_VIEWS; i++) destroy_v3_depth(&g_v3_depths[i]);
++        g_v3_depth_session = session;
++        g_v3_depth_gl_fmt = 0;
++        g_v3_depth_fmt_checked = false;
++    }
++    if (g_v3_depth_fmt_checked) return g_v3_depth_gl_fmt;
++    g_v3_depth_fmt_checked = true;
++
++    uint32_t count = 0;
++    if (xrEnumerateSwapchainFormats(session, 0, &count, NULL) != XR_SUCCESS || count == 0)
++        return 0;
++    int64_t* fmts = (int64_t*)calloc(count, sizeof(int64_t));
++    if (!fmts) return 0;
++    if (xrEnumerateSwapchainFormats(session, count, &count, fmts) == XR_SUCCESS) {
++        const int64_t pref_32f[] = {
++            GL_DEPTH_COMPONENT32F, GL_DEPTH32F_STENCIL8,
++            GL_DEPTH_COMPONENT24, GL_DEPTH24_STENCIL8, GL_DEPTH_COMPONENT16
++        };
++        const int64_t pref_24[] = {
++            GL_DEPTH24_STENCIL8, GL_DEPTH_COMPONENT24,
++            GL_DEPTH_COMPONENT32F, GL_DEPTH32F_STENCIL8, GL_DEPTH_COMPONENT16
++        };
++        const int64_t* prefs = (src_ahb_fmt == WXR_AHB_FMT_D32_FLOAT ||
++                                src_ahb_fmt == WXR_AHB_FMT_D32_FLOAT_S8_UINT) ? pref_32f : pref_24;
++        for (size_t p = 0; p < 5 && !g_v3_depth_gl_fmt; p++) {
++            for (uint32_t i = 0; i < count; i++) {
++                if (fmts[i] == prefs[p]) {
++                    g_v3_depth_gl_fmt = prefs[p];
++                    break;
++                }
++            }
++        }
++    }
++    free(fmts);
++    LOG("v3 selected OpenXR depth swapchain GL format=0x%llx (src_ahb=0x%x)",
++        (unsigned long long)g_v3_depth_gl_fmt, src_ahb_fmt);
++    return g_v3_depth_gl_fmt;
++}
++
++static bool ensure_v3_depth(XrSession session, uint32_t idx, int w, int h, uint32_t src_ahb_fmt)
++{
++    if (w <= 0 || h <= 0 || idx >= WXR_DIRECT_V3_MAX_VIEWS) return false;
++    int64_t fmt = select_v3_depth_gl_format(session, src_ahb_fmt);
++    if (!fmt) return false;
++    struct v3_depth_swapchain* d = &g_v3_depths[idx];
++    if (d->handle != XR_NULL_HANDLE && d->width == w && d->height == h && d->gl_format == fmt)
++        return true;
++    destroy_v3_depth(d);
++
++    XrSwapchainCreateInfo sci = { 0 };
++    sci.type = XR_TYPE_SWAPCHAIN_CREATE_INFO;
++    sci.usageFlags = XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
++    sci.format = fmt;
++    sci.sampleCount = 1;
++    sci.width = (uint32_t)w;
++    sci.height = (uint32_t)h;
++    sci.faceCount = 1;
++    sci.arraySize = 1;
++    sci.mipCount = 1;
++    if (xrCreateSwapchain(session, &sci, &d->handle) != XR_SUCCESS || d->handle == XR_NULL_HANDLE) {
++        d->handle = XR_NULL_HANDLE;
++        return false;
++    }
++    if (xrEnumerateSwapchainImages(d->handle, 0, &d->length, NULL) != XR_SUCCESS || d->length == 0) {
++        destroy_v3_depth(d);
++        return false;
++    }
++    d->images = (XrSwapchainImageOpenGLESKHR*)calloc(d->length, sizeof(XrSwapchainImageOpenGLESKHR));
++    d->fbos = (GLuint*)calloc(d->length, sizeof(GLuint));
++    if (!d->images || !d->fbos) {
++        destroy_v3_depth(d);
++        return false;
++    }
++    for (uint32_t i = 0; i < d->length; i++) d->images[i].type = XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR;
++    if (xrEnumerateSwapchainImages(d->handle, d->length, &d->length,
++                                   (XrSwapchainImageBaseHeader*)d->images) != XR_SUCCESS) {
++        destroy_v3_depth(d);
++        return false;
++    }
++    glGenFramebuffers((GLsizei)d->length, d->fbos);
++    GLenum attach = (fmt == GL_DEPTH24_STENCIL8 || fmt == GL_DEPTH32F_STENCIL8)
++                    ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT;
++    const GLenum draw_none = GL_NONE;
++    for (uint32_t i = 0; i < d->length; i++) {
++        glBindFramebuffer(GL_FRAMEBUFFER, d->fbos[i]);
++        glFramebufferTexture2D(GL_FRAMEBUFFER, attach, GL_TEXTURE_2D, d->images[i].image, 0);
++        glDrawBuffers(1, &draw_none);
++        glReadBuffer(GL_NONE);
++        GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
++        glBindFramebuffer(GL_FRAMEBUFFER, 0);
++        if (st != GL_FRAMEBUFFER_COMPLETE) {
++            LOG("v3 depth FBO[%u] incomplete: 0x%x (fmt=0x%llx)", i, st, (unsigned long long)fmt);
++            destroy_v3_depth(d);
++            return false;
++        }
++    }
++    d->width = w;
++    d->height = h;
++    d->gl_format = fmt;
++    return true;
++}
++
++static bool copy_v3_depth_view(struct v3_depth_swapchain* dst, GLuint src_tex, const int32_t rect[4])
++{
++    if (!dst || dst->handle == XR_NULL_HANDLE || !src_tex || !ensure_v3_depth_program())
++        return false;
++    XrSwapchainImageAcquireInfo acquire = { XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO, NULL };
++    XrSwapchainImageWaitInfo wait = { XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, NULL, 50000000 /* 50ms */ };
++    XrResult res = xrAcquireSwapchainImage(dst->handle, &acquire, &dst->index);
++    if (res != XR_SUCCESS) return false;
++    res = xrWaitSwapchainImage(dst->handle, &wait);
++    if (res != XR_SUCCESS) {
++        XrSwapchainImageReleaseInfo rel = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO, NULL };
++        xrReleaseSwapchainImage(dst->handle, &rel);
++        return false;
++    }
++
++    GLint prev_prog = 0, prev_vao = 0, prev_active = GL_TEXTURE0, prev_tex = 0, prev_vp[4] = { 0 };
++    GLint prev_depth_func = GL_LESS;
++    GLboolean prev_blend = glIsEnabled(GL_BLEND), prev_depth = glIsEnabled(GL_DEPTH_TEST);
++    GLboolean prev_cull = glIsEnabled(GL_CULL_FACE), prev_scissor = glIsEnabled(GL_SCISSOR_TEST);
++    GLboolean prev_depth_mask = GL_TRUE, prev_color_mask[4] = { GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE };
++    glGetIntegerv(GL_CURRENT_PROGRAM, &prev_prog);
++    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prev_vao);
++    glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_active);
++    glActiveTexture(GL_TEXTURE0);
++    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
++    glGetIntegerv(GL_VIEWPORT, prev_vp);
++    glGetIntegerv(GL_DEPTH_FUNC, &prev_depth_func);
++    glGetBooleanv(GL_DEPTH_WRITEMASK, &prev_depth_mask);
++    glGetBooleanv(GL_COLOR_WRITEMASK, prev_color_mask);
++
++    glBindFramebuffer(GL_FRAMEBUFFER, dst->fbos[dst->index]);
++    glViewport(0, 0, dst->width, dst->height);
++    glDisable(GL_BLEND);
++    glDisable(GL_CULL_FACE);
++    glDisable(GL_SCISSOR_TEST);
++    glEnable(GL_DEPTH_TEST);
++    glDepthFunc(GL_ALWAYS);
++    glDepthMask(GL_TRUE);
++    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
++
++    glUseProgram(g_v3_depth_prog);
++    glBindVertexArray(g_v3_depth_vao);
++    glBindTexture(GL_TEXTURE_2D, src_tex);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
++    glUniform1i(g_v3_depth_u_tex, 0);
++    glUniform4i(g_v3_depth_u_rect, rect[0], rect[1], rect[2], rect[3]);
++    glUniform2f(g_v3_depth_u_dst_size, (float)dst->width, (float)dst->height);
++    glDrawArrays(GL_TRIANGLES, 0, 3);
++    GLenum err = glGetError();
++
++    glColorMask(prev_color_mask[0], prev_color_mask[1], prev_color_mask[2], prev_color_mask[3]);
++    glDepthMask(prev_depth_mask);
++    glDepthFunc((GLenum)prev_depth_func);
++    if (!prev_depth) glDisable(GL_DEPTH_TEST);
++    if (prev_blend) glEnable(GL_BLEND);
++    if (prev_cull) glEnable(GL_CULL_FACE);
++    if (prev_scissor) glEnable(GL_SCISSOR_TEST);
++    glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
++    glActiveTexture((GLenum)prev_active);
++    glBindVertexArray((GLuint)prev_vao);
++    glUseProgram((GLuint)prev_prog);
++    glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
++    glBindFramebuffer(GL_FRAMEBUFFER, 0);
++
++    XrSwapchainImageReleaseInfo rel = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO, NULL };
++    XrResult rrel = xrReleaseSwapchainImage(dst->handle, &rel);
++    return err == GL_NO_ERROR && rrel == XR_SUCCESS;
++}
 +
 +static bool ensure_v3_eye(XrSession session, uint32_t idx, int w, int h)
 +{
@@ -528,9 +874,11 @@
 +    return true;
 +}
 +
-+static void send_v3_release(uint64_t frame_id, uint32_t ring_index, int rel_fd)
++static void send_v3_release_conn(int expected_conn, uint64_t frame_id, uint32_t ring_index, int rel_fd)
 +{
-+    if (g_v3_conn < 0) {
++    pthread_mutex_lock(&g_v3_send_lock);
++    if (g_v3_conn < 0 || (expected_conn >= 0 && g_v3_conn != expected_conn)) {
++        pthread_mutex_unlock(&g_v3_send_lock);
 +        if (rel_fd >= 0) close(rel_fd);
 +        return;
 +    }
@@ -559,23 +907,40 @@
 +    }
 +    if (sendmsg(g_v3_conn, &mh, MSG_NOSIGNAL | MSG_DONTWAIT) != sizeof(rel))
 +        shutdown(g_v3_conn, SHUT_RDWR);
++    pthread_mutex_unlock(&g_v3_send_lock);
 +    if (rel_fd >= 0) close(rel_fd);
 +}
 +
 +void XrDirectV3Submitted(XrResult result, int layers)
 +{
 +    pthread_mutex_lock(&g_lock);
-+    if (result != XR_SUCCESS)
-+        LOG("v3 xrEndFrame failed: %d", (int)result);
-+    else if (g_v3_shown_valid && (++g_v3_submissions == 1 || g_v3_submissions % 300 == 0))
-+        LOG("v3 xrEndFrame success: submitted=%u drawn=%u frame=%llu projections=%d",
-+            g_v3_submissions, g_v3_draws, (unsigned long long)g_v3_shown.frame_id, layers);
++    if (result != XR_SUCCESS) {
++        LOG("v3 xrEndFrame failed: %d (depth_submitted=%d)", (int)result, (int)g_v3_depth_submitted);
++        if (g_v3_depth_submitted && !g_v3_depth_runtime_disabled) {
++            g_v3_depth_runtime_disabled = true;
++            memset(g_v3_shown_depth_valid, 0, sizeof(g_v3_shown_depth_valid));
++            LOG("v3 disabling composition layer depth after runtime error %d", (int)result);
++        }
++    } else if (g_v3_shown_valid && (++g_v3_submissions == 1 || g_v3_submissions % 300 == 0)) {
++        LOG("v3 xrEndFrame success: submitted=%u drawn=%u frame=%llu projections=%d depth=%d",
++            g_v3_submissions, g_v3_draws, (unsigned long long)g_v3_shown.frame_id, layers,
++            (int)g_v3_depth_submitted);
++    }
 +    pthread_mutex_unlock(&g_lock);
 +}
++
++struct v3_buf_ref {
++    GLuint texture;
++    uint32_t width;
++    uint32_t height;
++    uint32_t ahb_format;
++};
 +
 +int XrDirectBuildQuadLayers(XrSession session, XrSpace space,
 +                            XrCompositionLayerProjection* layers_out,
 +                            XrCompositionLayerProjectionView* views_out,
++                            XrCompositionLayerDepthInfoKHR* depths_out,
++                            bool enable_depth,
 +                            uint32_t* out_sr_mode,
 +                            uint32_t* out_interp_mode)
 +{
@@ -583,14 +948,20 @@
 +    int fds[WXR_DIRECT_V3_MAX_FDS];
 +    int fd_count = 0;
 +    bool fresh = false, recent;
++    int snap_conn = -1;
++    uint32_t snap_gen = 0;
++    struct v3_buf_ref csrc[WXR_DIRECT_V3_MAX_VIEWS];
++    struct v3_buf_ref dsrc[WXR_DIRECT_V3_MAX_VIEWS];
++    bool has_dsrc[WXR_DIRECT_V3_MAX_VIEWS] = { false, false, false, false };
++    bool ok = false;
 +
 +    if (out_sr_mode) *out_sr_mode = WXR_SR_OFF;
 +    if (out_interp_mode) *out_interp_mode = WXR_INTERP_NONE;
 +    if (!load_egl() || space == XR_NULL_HANDLE) return 0;
-+    pthread_mutex_lock(&g_lock);
-+    bool active = g_v3_conn >= 0;
-+    pthread_mutex_unlock(&g_lock);
-+    if (!active) return 0;
++    pthread_mutex_lock(&g_v3_send_lock);
++    snap_conn = g_v3_conn;
++    pthread_mutex_unlock(&g_v3_send_lock);
++    if (snap_conn < 0) return 0;
 +    if (!g_sgsr1_init_done) {
 +        g_sgsr1_init_done = true;
 +        stratos_quad_sgsr1_init(&g_sgsr1);
@@ -599,8 +970,14 @@
 +        g_qcom_mv = stratos_qcom_mv_create(240, 222, 4, 8);
 +    }
 +
++    memset(csrc, 0, sizeof(csrc));
++    memset(dsrc, 0, sizeof(dsrc));
++
++    /* Hold g_lock ONLY while snapshotting the latest v3 frame and resolving EGLImage textures. */
 +    pthread_mutex_lock(&g_lock);
 +    collect_locked();
++    snap_gen = g_generation;
++    bool allow_depth = enable_depth && depths_out != NULL && !g_v3_depth_runtime_disabled;
 +    recent = g_frame_time > 0 && now_ms() - g_frame_time < FRAME_TIMEOUT_MS;
 +    if (g_has_v3_frame) {
 +        frame = g_v3_frame;
@@ -609,19 +986,42 @@
 +        g_frame_fd_count = 0;
 +        g_has_v3_frame = false;
 +        fresh = true;
-+    }
-+    if (fresh) {
-+        bool ok = g_sgsr1.program && (frame.view_count == 2u || frame.view_count == 4u);
-+        struct buffer* src[WXR_DIRECT_V3_MAX_VIEWS] = { 0 };
++        ok = g_sgsr1.program && (frame.view_count == 2u || frame.view_count == 4u);
 +        for (uint32_t v = 0; ok && v < frame.view_count; v++) {
-+            src[v] = find_buffer(frame.views[v].color_slot, frame.views[v].color_layer);
-+            const int32_t *r = frame.views[v].rect;
-+            ok = src[v] && r[0] >= 0 && r[1] >= 0 && r[2] > 0 && r[3] > 0 &&
-+                 (uint32_t)r[0] + (uint32_t)r[2] <= src[v]->width &&
-+                 (uint32_t)r[1] + (uint32_t)r[3] <= src[v]->height &&
-+                 ensure_v3_eye(session, v, r[2], r[3]);
-+            if (!ok) LOG("v3 unavailable view=%u slot=%u layer=%u rect=%d,%d %dx%d",
-+                         v, frame.views[v].color_slot, frame.views[v].color_layer, r[0], r[1], r[2], r[3]);
++            struct buffer* cb = find_buffer(frame.views[v].color_slot, frame.views[v].color_layer);
++            const int32_t* r = frame.views[v].rect;
++            ok = cb && cb->texture && r[0] >= 0 && r[1] >= 0 && r[2] > 0 && r[3] > 0 &&
++                 (uint32_t)r[0] + (uint32_t)r[2] <= cb->width &&
++                 (uint32_t)r[1] + (uint32_t)r[3] <= cb->height;
++            if (!ok) {
++                LOG("v3 unavailable view=%u slot=%u layer=%u rect=%d,%d %dx%d",
++                    v, frame.views[v].color_slot, frame.views[v].color_layer, r[0], r[1], r[2], r[3]);
++                break;
++            }
++            csrc[v].texture = cb->texture;
++            csrc[v].width = cb->width;
++            csrc[v].height = cb->height;
++            csrc[v].ahb_format = cb->ahb_format;
++            if (allow_depth && frame.views[v].has_depth) {
++                struct buffer* db = find_buffer(frame.views[v].depth_slot, frame.views[v].depth_layer);
++                if (db && db->texture && db->width > 0 && db->height > 0) {
++                    dsrc[v].texture = db->texture;
++                    dsrc[v].width = db->width;
++                    dsrc[v].height = db->height;
++                    dsrc[v].ahb_format = db->ahb_format;
++                    has_dsrc[v] = true;
++                }
++            }
++        }
++    }
++    pthread_mutex_unlock(&g_lock);
++
++    /* OpenXR swapchain waits, GLES SGSR1 + depth draws, native fence export, and socket
++     * release all run WITHOUT holding g_lock so the socket thread never stalls. */
++    if (fresh) {
++        bool depth_drawn[WXR_DIRECT_V3_MAX_VIEWS] = { false, false, false, false };
++        for (uint32_t v = 0; ok && v < frame.view_count; v++) {
++            ok = ensure_v3_eye(session, v, frame.views[v].rect[2], frame.views[v].rect[3]);
 +        }
 +        EGLDisplay dpy = eglGetCurrentDisplay();
 +        if (ok && fd_count) {
@@ -629,7 +1029,9 @@
 +            fds[0] = -1;
 +            if (!ok) {
 +                LOG("v3 acquire fence failed");
-+                shutdown(g_v3_conn, SHUT_RDWR);
++                pthread_mutex_lock(&g_v3_send_lock);
++                if (g_v3_conn == snap_conn && g_v3_conn >= 0) shutdown(g_v3_conn, SHUT_RDWR);
++                pthread_mutex_unlock(&g_v3_send_lock);
 +            }
 +        }
 +        if (ok) {
@@ -648,11 +1050,9 @@
 +                }
 +                XrFramebufferSetCurrent(target);
 +                int opaque = (frame.views[v].is_foveal == 0u) ? 1 : 0;
-+                /* A mono (arraySize 1) swapchain carries both eyes side by side in one buffer: rect is
-+                 * the eye's sub-window of it, so the shader samples against the buffer's real size. */
-+                int draw = stratos_quad_sgsr1_draw(&g_sgsr1, src[v]->texture,
-+                                        src[v]->width ? (int)src[v]->width : abs(frame.views[v].rect[2]),
-+                                        src[v]->height ? (int)src[v]->height : abs(frame.views[v].rect[3]),
++                int draw = stratos_quad_sgsr1_draw(&g_sgsr1, csrc[v].texture,
++                                        csrc[v].width ? (int)csrc[v].width : abs(frame.views[v].rect[2]),
++                                        csrc[v].height ? (int)csrc[v].height : abs(frame.views[v].rect[3]),
 +                                        frame.views[v].rect,
 +                                        g_v3_eye_w[v], g_v3_eye_h[v],
 +                                        use_sgsr,
@@ -667,38 +1067,84 @@
 +                    ok = false;
 +                    break;
 +                }
++
++                if (has_dsrc[v]) {
++                    const int32_t* cr = frame.views[v].rect;
++                    uint32_t packed = frame.views[v].reserved;
++                    int32_t dw_ext = (int32_t)(packed & 0xFFFFu);
++                    int32_t dh_ext = (int32_t)((packed >> 16) & 0xFFFFu);
++                    int32_t drect[4];
++                    if (dw_ext > 0 && dh_ext > 0 &&
++                        (uint32_t)dw_ext <= dsrc[v].width && (uint32_t)dh_ext <= dsrc[v].height) {
++                        drect[0] = (cr[0] > 0 && cr[2] > 0) ? (int32_t)((int64_t)cr[0] * dw_ext / cr[2]) : 0;
++                        drect[1] = (cr[1] > 0 && cr[3] > 0) ? (int32_t)((int64_t)cr[1] * dh_ext / cr[3]) : 0;
++                        drect[2] = dw_ext;
++                        drect[3] = dh_ext;
++                    } else if (csrc[v].width > 0 && csrc[v].height > 0) {
++                        drect[0] = (int32_t)((int64_t)cr[0] * (int64_t)dsrc[v].width / (int64_t)csrc[v].width);
++                        drect[1] = (int32_t)((int64_t)cr[1] * (int64_t)dsrc[v].height / (int64_t)csrc[v].height);
++                        drect[2] = (int32_t)((int64_t)cr[2] * (int64_t)dsrc[v].width / (int64_t)csrc[v].width);
++                        drect[3] = (int32_t)((int64_t)cr[3] * (int64_t)dsrc[v].height / (int64_t)csrc[v].height);
++                    } else {
++                        drect[0] = 0; drect[1] = 0;
++                        drect[2] = (int32_t)dsrc[v].width; drect[3] = (int32_t)dsrc[v].height;
++                    }
++                    if (drect[2] > 0 && drect[3] > 0 &&
++                        (uint32_t)drect[0] + (uint32_t)drect[2] <= dsrc[v].width &&
++                        (uint32_t)drect[1] + (uint32_t)drect[3] <= dsrc[v].height &&
++                        ensure_v3_depth(session, v, drect[2], drect[3], dsrc[v].ahb_format)) {
++                        depth_drawn[v] = copy_v3_depth_view(&g_v3_depths[v], dsrc[v].texture, drect);
++                    }
++                }
 +            }
 +            glBindFramebuffer(GL_FRAMEBUFFER, 0);
 +            int rel_fd = stratos_egl_export_release_fd(dpy);
 +            if (rel_fd < 0) glFinish(); /* only on native fence export failure */
-+            send_v3_release(frame.frame_id, frame.ring_index, rel_fd);
-+            g_v3_shown_valid = ok;
-+            if (ok) {
-+                g_v3_shown = frame;
-+                double now = now_ms();
-+                g_v3_window_draws++;
-+                if (now - g_v3_window >= 1000.0) {
-+                    g_v3_fps = (float)(1000.0 * g_v3_window_draws / (now - g_v3_window));
-+                    g_v3_window = now;
-+                    g_v3_window_draws = 0;
++            send_v3_release_conn(snap_conn, frame.frame_id, frame.ring_index, rel_fd);
++
++            pthread_mutex_lock(&g_lock);
++            if (g_generation == snap_gen) {
++                g_v3_shown_valid = ok;
++                if (ok) {
++                    g_v3_shown = frame;
++                    memcpy(g_v3_shown_depth_valid, depth_drawn, sizeof(g_v3_shown_depth_valid));
++                    double now = now_ms();
++                    g_v3_window_draws++;
++                    if (now - g_v3_window >= 1000.0) {
++                        g_v3_fps = (float)(1000.0 * g_v3_window_draws / (now - g_v3_window));
++                        g_v3_window = now;
++                        g_v3_window_draws = 0;
++                    }
++                    if (++g_v3_draws == 1 || g_v3_draws % 300 == 0)
++                        LOG("v3 draw success: drawn=%u frame=%llu views=%u eye0=%dx%d depth0=%d acquire=%d release=%d fps=%.2f",
++                            g_v3_draws, (unsigned long long)frame.frame_id, frame.view_count,
++                            g_v3_eye_w[0], g_v3_eye_h[0], (int)depth_drawn[0], fd_count, rel_fd >= 0, g_v3_fps);
 +                }
-+                if (++g_v3_draws == 1 || g_v3_draws % 300 == 0)
-+                    LOG("v3 draw success: drawn=%u frame=%llu views=%u eye0=%dx%d acquire=%d release=%d fps=%.2f",
-+                        g_v3_draws, (unsigned long long)frame.frame_id, frame.view_count,
-+                        g_v3_eye_w[0], g_v3_eye_h[0], fd_count, rel_fd >= 0, g_v3_fps);
 +            }
++            pthread_mutex_unlock(&g_lock);
 +        } else if (!fd_count || fds[0] >= 0) {
-+            send_v3_release(frame.frame_id, frame.ring_index, fd_count ? fds[0] : -1);
++            send_v3_release_conn(snap_conn, frame.frame_id, frame.ring_index, fd_count ? fds[0] : -1);
 +        }
 +    }
++
++    struct wxr_v3_frame shown;
++    bool shown_depth[WXR_DIRECT_V3_MAX_VIEWS];
++    pthread_mutex_lock(&g_lock);
 +    bool show = recent && g_v3_shown_valid;
++    if (show) {
++        shown = g_v3_shown;
++        allow_depth = enable_depth && depths_out != NULL && !g_v3_depth_runtime_disabled;
++        memcpy(shown_depth, g_v3_shown_depth_valid, sizeof(shown_depth));
++    }
++    g_v3_depth_submitted = false;
 +    pthread_mutex_unlock(&g_lock);
 +    if (!show) return 0;
 +
-+    if (out_sr_mode) *out_sr_mode = g_v3_shown.sr_mode;
-+    if (out_interp_mode) *out_interp_mode = g_v3_shown.interp_mode;
++    if (out_sr_mode) *out_sr_mode = shown.sr_mode;
++    if (out_interp_mode) *out_interp_mode = shown.interp_mode;
 +
-+    int layer_count = (g_v3_shown.view_count == 4u) ? 2 : 1;
++    bool any_depth = false;
++    int layer_count = (shown.view_count == 4u) ? 2 : 1;
 +    for (int l = 0; l < layer_count; l++) {
 +        uint32_t base = (uint32_t)(l * 2);
 +        memset(&layers_out[l], 0, sizeof(layers_out[l]));
@@ -710,7 +1156,7 @@
 +                                                   XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
 +        for (uint32_t e = 0; e < 2; e++) {
 +            uint32_t v = base + e;
-+            const struct wxr_v3_view* in = &g_v3_shown.views[v];
++            const struct wxr_v3_view* in = &shown.views[v];
 +            memset(&views_out[v], 0, sizeof(views_out[v]));
 +            views_out[v].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
 +            memcpy(&views_out[v].pose.orientation, in->orientation, sizeof(in->orientation));
@@ -720,12 +1166,35 @@
 +            views_out[v].subImage.imageRect.extent.width = g_v3_eye_w[v];
 +            views_out[v].subImage.imageRect.extent.height = g_v3_eye_h[v];
 +            XrQuaternionfNormalize(&views_out[v].pose.orientation);
++
++            if (allow_depth && shown_depth[v] && g_v3_depths[v].handle != XR_NULL_HANDLE &&
++                in->near_z > 0.0f && in->far_z > 0.0f && in->near_z != in->far_z) {
++                float min_d = (in->min_depth >= 0.0f && in->min_depth < 1.0f) ? in->min_depth : 0.0f;
++                float max_d = (in->max_depth > min_d && in->max_depth <= 1.0f) ? in->max_depth : 1.0f;
++                memset(&depths_out[v], 0, sizeof(depths_out[v]));
++                depths_out[v].type = XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR;
++                depths_out[v].next = NULL;
++                depths_out[v].subImage.swapchain = g_v3_depths[v].handle;
++                depths_out[v].subImage.imageRect.extent.width = g_v3_depths[v].width;
++                depths_out[v].subImage.imageRect.extent.height = g_v3_depths[v].height;
++                depths_out[v].minDepth = min_d;
++                depths_out[v].maxDepth = max_d;
++                depths_out[v].nearZ = in->near_z;
++                depths_out[v].farZ = in->far_z;
++                views_out[v].next = &depths_out[v];
++                any_depth = true;
++            }
 +        }
 +    }
++    if (any_depth) {
++        pthread_mutex_lock(&g_lock);
++        g_v3_depth_submitted = true;
++        pthread_mutex_unlock(&g_lock);
++    }
 +    return layer_count;
-+}
---- a/app/src/main/cpp/xr/input.c	2026-12-24 00:55:47.024433552 +0800
-+++ b/app/src/main/cpp/xr/input.c	2026-12-24 00:56:27.195926407 +0800
+ }
+--- a/app/src/main/cpp/xr/input.c	2026-12-21 12:38:02.617078095 +0800
++++ b/app/src/main/cpp/xr/input.c	2026-12-24 10:58:24.790904577 +0800
 @@ -125,9 +125,15 @@
      XrSessionActionSetsAttachInfo attach_info = {};
      attach_info.type = XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO;
@@ -740,7 +1209,7 @@
 +    attach_info.actionSets = attach_sets;
      OXR(xrAttachSessionActionSets(engine->Session, &attach_info));
 +    XrEngineEyeGazeCreateSpace(engine);
-
+ 
      // Enumerate actions
      char string_buffer[256];
 @@ -220,16 +226,24 @@
@@ -759,7 +1228,7 @@
 +        activeActionSets[active_count].subactionPath = XR_NULL_PATH;
 +        active_count++;
 +    }
-
+ 
      XrActionsSyncInfo sync_info = {};
      sync_info.type = XR_TYPE_ACTIONS_SYNC_INFO;
      sync_info.next = NULL;
@@ -770,12 +1239,12 @@
      OXR(xrSyncActions(engine->Session, &sync_info));
 +    // Luna gaze + head pose are located right after the sync and published to the container.
 +    XrEngineUpdateGazeShm(engine);
-
+ 
      // query input action states
      XrActionStateGetInfo get_info = {};
---- a/app/src/main/cpp/xr/renderer.c
-+++ b/app/src/main/cpp/xr/renderer.c
-@@ -25,7 +25,14 @@
+--- a/app/src/main/cpp/xr/renderer.c	2026-12-24 10:58:23.528981819 +0800
++++ b/app/src/main/cpp/xr/renderer.c	2026-12-24 11:05:06.539302241 +0800
+@@ -25,7 +25,16 @@
  #include "math.h"
  #include "renderer.h"
  #include "direct_app.h"
@@ -785,16 +1254,19 @@
 +extern int XrDirectBuildQuadLayers(XrSession session, XrSpace space,
 +                                   XrCompositionLayerProjection* layers_out,
 +                                   XrCompositionLayerProjectionView* views_out,
++                                   XrCompositionLayerDepthInfoKHR* depths_out,
++                                   bool enable_depth,
 +                                   uint32_t* out_sr_mode,
 +                                   uint32_t* out_interp_mode);
  #include <jni.h>
  #include <stdbool.h>
  #include <unistd.h>
-@@ -559,14 +566,45 @@
-
+@@ -559,14 +568,85 @@
+ 
      XrCompositionLayerProjectionView projection_layer_elements[2] = {};
      XrCompositionLayerProjectionView direct_views[2] = {};
 +    XrCompositionLayerProjectionView quad_views[4] = {};
++    XrCompositionLayerDepthInfoKHR quad_depths[4] = {};
 +    XrCompositionLayerProjection quad_layers[2] = {};
 +    XrCompositionLayerSettingsFB quad_layer_settings[2] = {};
      XrCompositionLayerProjection direct_layer;
@@ -809,7 +1281,46 @@
 +    /* V3 uses the same CurrentSpace as the head pose in the gaze page. Its PE
 +     * handles are private to the guest and never registered with legacy XrAPI. */
 +    int quad_layer_count = XrDirectBuildQuadLayers(engine->Session, engine->CurrentSpace,
-+        quad_layers, quad_views, &quad_sr_mode, &quad_interp_mode);
++        quad_layers, quad_views, quad_depths,
++        engine->PlatformFlag[PLATFORM_EXTENSION_DEPTH],
++        &quad_sr_mode, &quad_interp_mode);
++#if defined(ANDROID) && defined(STRATOS_EXCLUSIVE_PRIME)
++    {
++        static bool s_v3_prime_pinned = false;
++        static unsigned s_v3_prime_ticks = 0;
++        static unsigned s_v3_prime_tries = 0;
++        if (quad_layer_count > 0 && engine->PlatformFlag[PLATFORM_CONTROLLER_PICO])
++        {
++            if (!s_v3_prime_pinned && s_v3_prime_tries < 12 && (s_v3_prime_ticks++ % 180 == 0))
++            {
++                uint32_t msfs_pid = stratos_find_wine_msfs_pid();
++                if (msfs_pid != 0)
++                {
++                    s_v3_prime_tries++;
++                    StratosPrimePinResult pin_res;
++                    int pin_rc = stratos_prime_pin_apply(engine->Instance, engine->Session,
++                                                         msfs_pid, STRATOS_PRIME_CPU_MASK, &pin_res);
++                    __android_log_print(ANDROID_LOG_INFO, "StratosXR",
++                                        "prime_pin(v3 try=%u) rc=%d pid=%u main=%u(xr=%d,mask=0x%x,pin=%u) rend=%u(xr=%d,mask=0x%x,pin=%u) resolved=%u",
++                                        s_v3_prime_tries, pin_rc, msfs_pid,
++                                        pin_res.winmain_tid, pin_res.winmain_xr_result, pin_res.winmain_actual_mask, pin_res.winmain_pinned,
++                                        pin_res.render_tid, pin_res.render_xr_result, pin_res.render_actual_mask, pin_res.render_pinned,
++                                        pin_res.resolved_xr_fn);
++                    if (pin_rc == 0)
++                    {
++                        s_v3_prime_pinned = true;
++                    }
++                }
++            }
++        }
++        else if (quad_layer_count == 0)
++        {
++            s_v3_prime_pinned = false;
++            s_v3_prime_ticks = 0;
++            s_v3_prime_tries = 0;
++        }
++    }
++#endif
 +    bool direct = false;
 +    if (quad_layer_count > 0)
 +    {
@@ -839,7 +1350,7 @@
      {
          // Blended so the outer-FOV passthrough shows around the eyes, whose alpha the copy forces to 1
          if (XrDirectOpaqueEyes) direct_layer.layerFlags |= XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-@@ -576,7 +614,7 @@
+@@ -576,7 +656,7 @@
          if (direct_layer.viewCount) renderer->Layers[renderer->LayerCount++].projection = direct_layer;
          for (int i = 0; i < direct_quad_count; i++) renderer->Layers[renderer->LayerCount++].quad = direct_quads[i];
      }
@@ -848,7 +1359,7 @@
      {
          // Nothing was drawn over the direct frames, so the screen swapchain is left out
          renderer->ConfigFloat[CONFIG_MENU_YAW] = renderer->HmdOrientation.y;
-@@ -775,7 +813,9 @@
+@@ -775,7 +855,9 @@
      end_frame_info.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
      end_frame_info.layerCount = renderer->LayerCount;
      end_frame_info.layers = layers;
@@ -856,6 +1367,6 @@
 +    XrResult end_result;
 +    OXR(end_result = xrEndFrame(engine->Session, &end_frame_info));
 +    if (quad_layer_count) XrDirectV3Submitted(end_result, quad_layer_count);
-
+ 
      for (int eye = 0; eye < XrMaxNumEyes; eye++) {
          struct XrFramebuffer* frameBuffer = &renderer->Framebuffer[eye];

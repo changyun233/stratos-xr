@@ -79,3 +79,19 @@ or **0.86 new draws/s**. The larger xrEndFrame count includes repeated
 images. MemAvailable reached 400 MiB during the transition, with about
 5.7 GiB game swap. The 1.2 GiB flight margin was not met. This is a
 functional static cockpit check only. No takeoff was attempted.
+
+### Quad-Views 10x profile preparation
+
+After updating the host APK (`bash scripts/build-pico.sh --quad-xr --offline`)
+and re-verifying the four-view `hello_xr` sample, apply the Quad-Views low-load
+profile before launching the clean `--10x` session (which enables 3-ring AHB
+buffering and 2D mirror sleep while keeping `--vfs-cache`, `--spirv-cache`,
+and FEX profiling counters disabled):
+
+```sh
+python3 -B scripts/vr_profile.py apply --quad-10x
+python3 -B scripts/xr_direct.py --game-webview --10x
+```
+
+Always restore `UserCfg.opt` via `python3 -B scripts/vr_profile.py restore`
+after normal shutdown and `wineserver` exit.

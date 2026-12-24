@@ -86,6 +86,8 @@ typedef int32_t  XrActionType;
 #define XR_REFERENCE_SPACE_TYPE_VIEW                   1
 #define XR_REFERENCE_SPACE_TYPE_LOCAL                  2
 #define XR_REFERENCE_SPACE_TYPE_STAGE                  3
+#define SXR_SPACE_TYPE_EYE_GAZE                        4
+#define XR_ACTION_TYPE_POSE_INPUT                      4
 #define XR_ERROR_PATH_INVALID                       -18
 #define XR_ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED -41
 #define XR_ERROR_ENVIRONMENT_BLEND_MODE_UNSUPPORTED -42
@@ -128,6 +130,9 @@ typedef int32_t  XrActionType;
 #define XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR             1000028001
 #define XR_TYPE_GRAPHICS_REQUIREMENTS_D3D12_KHR       1000028002
 #define XR_TYPE_SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT 1000030000
+#define XR_TYPE_EYE_GAZE_SAMPLE_TIME_EXT              1000030001
+#define XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING 51
+#define XR_TYPE_ACTION_STATE_GET_INFO                 43
 
 #define XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO     2
 #define XR_VIEW_CONFIGURATION_TYPE_PRIMARY_QUAD_VARJO 1000037000
@@ -164,15 +169,19 @@ typedef int32_t  XrActionType;
 #define XR_SWAPCHAIN_USAGE_SAMPLED_BIT            (1ULL << 5)
 #define XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT   (1ULL << 2)
 
-#define DXGI_FORMAT_R8G8B8A8_UNORM      28
-#define DXGI_FORMAT_R8G8B8A8_UNORM_SRGB 29
-#define DXGI_FORMAT_B8G8R8A8_UNORM      87
-#define DXGI_FORMAT_B8G8R8A8_UNORM_SRGB 91
-#define DXGI_FORMAT_D32_FLOAT           40
+#define DXGI_FORMAT_D32_FLOAT_S8X24_UINT 20
+#define DXGI_FORMAT_R8G8B8A8_UNORM       28
+#define DXGI_FORMAT_R8G8B8A8_UNORM_SRGB  29
+#define DXGI_FORMAT_D32_FLOAT            40
+#define DXGI_FORMAT_D24_UNORM_S8_UINT    45
+#define DXGI_FORMAT_D16_UNORM            55
+#define DXGI_FORMAT_B8G8R8A8_UNORM       87
+#define DXGI_FORMAT_B8G8R8A8_UNORM_SRGB  91
 
 #define SXR_MAX_SWAPCHAINS  16
 #define SXR_MAX_SPACES      64
 #define SXR_MAX_PATHS       128
+#define SXR_MAX_ACTIONS     128
 #define SXR_MAX_EVENTS      16
 #define SXR_FRAME_PERIOD_NS 13888889LL /* 72 Hz */
 #define SXR_MAX_FOV_RAD     0.6108652382f /* 35.0 deg */
@@ -456,6 +465,40 @@ typedef struct XrActionStatePose {
     XrBool32 isActive;
 } XrActionStatePose;
 
+typedef struct XrActionSuggestedBinding {
+    XrAction action;
+    XrPath binding;
+} XrActionSuggestedBinding;
+
+typedef struct XrInteractionProfileSuggestedBinding {
+    XrStructureType type;
+    const void *next;
+    XrPath interactionProfile;
+    uint32_t countSuggestedBindings;
+    const XrActionSuggestedBinding *suggestedBindings;
+} XrInteractionProfileSuggestedBinding;
+
+typedef struct XrActionSpaceCreateInfo {
+    XrStructureType type;
+    const void *next;
+    XrAction action;
+    XrPath subactionPath;
+    XrPosef poseInActionSpace;
+} XrActionSpaceCreateInfo;
+
+typedef struct XrActionStateGetInfo {
+    XrStructureType type;
+    const void *next;
+    XrAction action;
+    XrPath subactionPath;
+} XrActionStateGetInfo;
+
+typedef struct XrEyeGazeSampleTimeEXT {
+    XrStructureType type;
+    void *next;
+    XrTime time;
+} XrEyeGazeSampleTimeEXT;
+
 typedef struct XrInteractionProfileState {
     XrStructureType type; void *next;
     XrPath interactionProfile;
@@ -600,9 +643,9 @@ static const struct { const char *name; uint32_t version; } kExtensions[] = {
 struct sxr_swapchain_slot {
     int used;
     uint32_t width, height, array_size, is_depth, ahb_format;
-    uint32_t ring_slots[WXR_DIRECT_V3_RING_SIZE];
-    uint64_t vk_images[WXR_DIRECT_V3_RING_SIZE][2];
-    void *d3d12_resources[WXR_DIRECT_V3_RING_SIZE];
+    uint32_t ring_slots[WXR_DIRECT_V3_MAX_RING_SIZE];
+    uint64_t vk_images[WXR_DIRECT_V3_MAX_RING_SIZE][2];
+    void *d3d12_resources[WXR_DIRECT_V3_MAX_RING_SIZE];
     uint32_t acquired_idx;
 };
 
@@ -616,8 +659,11 @@ static struct {
     int session_alive;
     int connected;
     uint64_t frame_counter;
+    uint32_t ring_size;
+    uint32_t depth_caps;
     uint32_t sr_mode;
     uint32_t interp_mode;
+    uint32_t sleep_mirror;
     uint32_t display_w;
     uint32_t display_h;
     XrTime last_frame_time;
@@ -635,12 +681,16 @@ static struct {
     uint64_t returned_frames;
     char paths[SXR_MAX_PATHS][XR_MAX_PATH_LENGTH];
     uint32_t path_count;
+    uint8_t gaze_actions[SXR_MAX_ACTIONS];
     uint64_t next_action_set;
     uint64_t next_action;
 #ifndef STRATOS_XR_HOST_TEST
     SxrID3D12DeviceExt1 *device_ext;
     SxrID3D12DXVKInteropDevice *dxvk_device;
     ID3D12CommandQueue *d3d12_queue;
+    HWND mirror_hwnd;
+    RECT mirror_saved_rect;
+    int mirror_shrunk;
 #endif
 } g_rt;
 
@@ -654,13 +704,79 @@ static void queue_session_event(XrSessionState st) {
 }
 
 static uint32_t map_dxgi_to_ahb(int64_t fmt, uint32_t *is_depth_out) {
+    if (fmt == DXGI_FORMAT_D32_FLOAT_S8X24_UINT) {
+        if (is_depth_out) *is_depth_out = 1u;
+        return WXR_AHB_FMT_D32_FLOAT_S8_UINT;
+    }
     if (fmt == DXGI_FORMAT_D32_FLOAT) {
         if (is_depth_out) *is_depth_out = 1u;
         return WXR_AHB_FMT_D32_FLOAT;
     }
+    if (fmt == DXGI_FORMAT_D24_UNORM_S8_UINT) {
+        if (is_depth_out) *is_depth_out = 1u;
+        return WXR_AHB_FMT_D24_UNORM_S8_UINT;
+    }
+    if (fmt == DXGI_FORMAT_D16_UNORM) {
+        if (is_depth_out) *is_depth_out = 1u;
+        return WXR_AHB_FMT_D16_UNORM;
+    }
     if (is_depth_out) *is_depth_out = 0u;
     return WXR_AHB_FMT_R8G8B8A8_UNORM;
 }
+
+static int is_supported_dxgi_format(int64_t fmt) {
+    if (fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || fmt == DXGI_FORMAT_R8G8B8A8_UNORM) return 1;
+    uint32_t caps = g_rt.depth_caps ? g_rt.depth_caps : SXR_DEPTH_CAP_D32F;
+    if (fmt == DXGI_FORMAT_D32_FLOAT_S8X24_UINT) return (caps & SXR_DEPTH_CAP_D32F_S8) != 0;
+    if (fmt == DXGI_FORMAT_D32_FLOAT)            return (caps & SXR_DEPTH_CAP_D32F) != 0;
+    if (fmt == DXGI_FORMAT_D24_UNORM_S8_UINT)    return (caps & SXR_DEPTH_CAP_D24_S8) != 0;
+    if (fmt == DXGI_FORMAT_D16_UNORM)            return (caps & SXR_DEPTH_CAP_D16) != 0;
+    return 0;
+}
+
+#ifndef STRATOS_XR_HOST_TEST
+static BOOL CALLBACK find_mirror_hwnd_cb(HWND hwnd, LPARAM lparam) {
+    (void)lparam;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId() || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
+    char cls[64] = {0};
+    if (GetClassNameA(hwnd, cls, (int)sizeof(cls) - 1) > 0 && strcmp(cls, "AceApp") == 0) {
+        g_rt.mirror_hwnd = hwnd;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void sxr_mirror_enter_vr(void) {
+    if (!g_rt.sleep_mirror || g_rt.mirror_shrunk) return;
+    g_rt.mirror_hwnd = NULL;
+    EnumWindows(find_mirror_hwnd_cb, 0);
+    if (!g_rt.mirror_hwnd) return;
+    RECT rc;
+    if (!GetWindowRect(g_rt.mirror_hwnd, &rc)) return;
+    if ((rc.right - rc.left) <= 400 && (rc.bottom - rc.top) <= 300) return;
+    g_rt.mirror_saved_rect = rc;
+    if (SetWindowPos(g_rt.mirror_hwnd, NULL, 0, 0, 320, 180,
+                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS)) {
+        g_rt.mirror_shrunk = 1;
+        sxr_log("2D mirror shrunk from %ldx%ld", (long)(rc.right - rc.left), (long)(rc.bottom - rc.top));
+    }
+}
+
+static void sxr_mirror_leave_vr(void) {
+    if (!g_rt.mirror_shrunk || !g_rt.mirror_hwnd) return;
+    int w = (int)(g_rt.mirror_saved_rect.right - g_rt.mirror_saved_rect.left);
+    int h = (int)(g_rt.mirror_saved_rect.bottom - g_rt.mirror_saved_rect.top);
+    if (w > 0 && h > 0 && IsWindow(g_rt.mirror_hwnd)) {
+        SetWindowPos(g_rt.mirror_hwnd, NULL, 0, 0, w, h,
+                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        sxr_log("2D mirror restored to %dx%d", w, h);
+    }
+    g_rt.mirror_shrunk = 0;
+    g_rt.mirror_hwnd = NULL;
+}
+#endif
 
 static float clampf(float v, float lo, float hi) {
     return v < lo ? lo : (v > hi ? hi : v);
@@ -712,14 +828,20 @@ static XrResult XRAPI_CALL sxr_CreateInstance(const void *info, XrInstance *out)
     if (!out) return XR_ERROR_VALIDATION_FAILURE;
     memset(&g_rt, 0, sizeof(g_rt));
     g_rt.instance_alive = 1;
+    g_rt.ring_size = WXR_DIRECT_V3_RING_SIZE;
+    g_rt.depth_caps = SXR_DEPTH_CAP_D32F;
     g_rt.last_head.orientation.w = 1.0f;
     sxr_log("xrCreateInstance StratosXR");
     g_rt.sr_mode = WXR_SR_OFF;
     g_rt.interp_mode = WXR_INTERP_PTW_DEPTH;
     const char *sr = getenv("STRATOS_XR_SR_MODE");
     const char *im = getenv("STRATOS_XR_INTERP_MODE");
+    const char *tr = getenv("STRATOS_XR_TRIPLE_RING");
+    const char *sm = getenv("STRATOS_XR_SLEEP_MIRROR");
     if (sr && sr[0] >= '0' && sr[0] <= '3') g_rt.sr_mode = (uint32_t)(sr[0] - '0');
     if (im && im[0] >= '0' && im[0] <= '2') g_rt.interp_mode = (uint32_t)(im[0] - '0');
+    if (tr && tr[0] == '1') g_rt.ring_size = WXR_DIRECT_V3_MAX_RING_SIZE;
+    if (sm && sm[0] == '1') g_rt.sleep_mirror = 1u;
     *out = (XrInstance)1ULL;
     return XR_SUCCESS;
 }
@@ -928,6 +1050,8 @@ static XrResult XRAPI_CALL sxr_CreateSession(
 #endif
     cp.flags = WXR_HELLO_FLAG_QUAD_VIEWS | WXR_HELLO_FLAG_DEPTH_INFO |
                WXR_HELLO_FLAG_EYE_GAZE_SHM | WXR_HELLO_FLAG_SYNC_FD;
+    if (g_rt.ring_size == WXR_DIRECT_V3_MAX_RING_SIZE)
+        cp.flags |= WXR_HELLO_FLAG_TRIPLE_RING;
     cp.preferred_sr_mode = g_rt.sr_mode;
     cp.preferred_interp_mode = g_rt.interp_mode;
     memcpy(cp.socket_name, g_rt.socket_override, sizeof(cp.socket_name));
@@ -976,7 +1100,9 @@ static XrResult XRAPI_CALL sxr_CreateSession(
     sxr_log("vkd3d Vulkan handles ready family=%u index=%u", qfam, qidx);
 #endif
     if (unix_call(STRATOS_XR_OP_BIND_DEVICE, &bp) != 0) goto invalid_device;
-    sxr_log("xrCreateSession device bound");
+    g_rt.depth_caps = (bp.use_turnip_enabler_fallback & SXR_DEPTH_CAP_ALL);
+    if (!g_rt.depth_caps) g_rt.depth_caps = SXR_DEPTH_CAP_D32F;
+    sxr_log("xrCreateSession device bound ring=%u depth_caps=0x%x", g_rt.ring_size, g_rt.depth_caps >> 16);
     g_rt.session_alive = 1;
     queue_session_event(XR_SESSION_STATE_READY);
     *out = (XrSession)1ULL;
@@ -991,7 +1117,8 @@ static XrResult XRAPI_CALL sxr_DestroySwapchain(XrSwapchain sw) {
     if (sw == XR_NULL_HANDLE || sw > SXR_MAX_SWAPCHAINS) return XR_ERROR_HANDLE_INVALID;
     struct sxr_swapchain_slot *sc = &g_rt.swapchains[sw - 1];
     if (!sc->used) return XR_SUCCESS;
-    for (uint32_t r = 0; r < WXR_DIRECT_V3_RING_SIZE; r++) {
+    uint32_t rmax = g_rt.ring_size ? g_rt.ring_size : WXR_DIRECT_V3_RING_SIZE;
+    for (uint32_t r = 0; r < rmax; r++) {
 #ifndef STRATOS_XR_HOST_TEST
         if (sc->d3d12_resources[r]) {
             ID3D12Resource_Release((ID3D12Resource *)sc->d3d12_resources[r]);
@@ -1008,6 +1135,9 @@ static XrResult XRAPI_CALL sxr_DestroySwapchain(XrSwapchain sw) {
 
 static XrResult XRAPI_CALL sxr_DestroySession(XrSession sess) {
     (void)sess;
+#ifndef STRATOS_XR_HOST_TEST
+    sxr_mirror_leave_vr();
+#endif
     for (int i = 0; i < SXR_MAX_SWAPCHAINS; i++) {
         if (g_rt.swapchains[i].used) sxr_DestroySwapchain((XrSwapchain)(uint64_t)(i + 1));
     }
@@ -1029,6 +1159,9 @@ static XrResult XRAPI_CALL sxr_DestroySession(XrSession sess) {
 
 static XrResult XRAPI_CALL sxr_BeginSession(XrSession sess, const void *info) {
     (void)sess; (void)info;
+#ifndef STRATOS_XR_HOST_TEST
+    sxr_mirror_enter_vr();
+#endif
     queue_session_event(XR_SESSION_STATE_SYNCHRONIZED);
     queue_session_event(XR_SESSION_STATE_VISIBLE);
     queue_session_event(XR_SESSION_STATE_FOCUSED);
@@ -1037,6 +1170,9 @@ static XrResult XRAPI_CALL sxr_BeginSession(XrSession sess, const void *info) {
 
 static XrResult XRAPI_CALL sxr_EndSession(XrSession sess) {
     (void)sess;
+#ifndef STRATOS_XR_HOST_TEST
+    sxr_mirror_leave_vr();
+#endif
     queue_session_event(XR_SESSION_STATE_IDLE);
     queue_session_event(XR_SESSION_STATE_EXITING);
     return XR_SUCCESS;
@@ -1089,16 +1225,20 @@ static XrResult XRAPI_CALL sxr_BeginFrame(XrSession sess, const void *info) {
 /* ==== Swapchains ==== */
 static XrResult XRAPI_CALL sxr_EnumerateSwapchainFormats(XrSession sess, uint32_t cap, uint32_t *cnt, int64_t *fmts) {
     (void)sess;
-    static const int64_t kFormats[] = {
-        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
-        DXGI_FORMAT_R8G8B8A8_UNORM,
-        DXGI_FORMAT_D32_FLOAT,
-    };
     if (!cnt) return XR_ERROR_VALIDATION_FAILURE;
-    *cnt = (uint32_t)(sizeof(kFormats) / sizeof(kFormats[0]));
+    int64_t list[8];
+    uint32_t n = 0;
+    list[n++] = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    list[n++] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    uint32_t caps = g_rt.depth_caps ? g_rt.depth_caps : SXR_DEPTH_CAP_D32F;
+    if (caps & SXR_DEPTH_CAP_D32F_S8) list[n++] = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+    if (caps & SXR_DEPTH_CAP_D32F)    list[n++] = DXGI_FORMAT_D32_FLOAT;
+    if (caps & SXR_DEPTH_CAP_D24_S8)  list[n++] = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    if (caps & SXR_DEPTH_CAP_D16)     list[n++] = DXGI_FORMAT_D16_UNORM;
+    *cnt = n;
     if (cap == 0) return XR_SUCCESS;
-    if (cap < *cnt || !fmts) return XR_ERROR_SIZE_INSUFFICIENT;
-    memcpy(fmts, kFormats, sizeof(kFormats));
+    if (cap < n || !fmts) return XR_ERROR_SIZE_INSUFFICIENT;
+    memcpy(fmts, list, n * sizeof(int64_t));
     return XR_SUCCESS;
 }
 
@@ -1108,8 +1248,7 @@ static XrResult XRAPI_CALL sxr_CreateSwapchain(
     if (!info || !out) return XR_ERROR_VALIDATION_FAILURE;
     sxr_log("xrCreateSwapchain %ux%u layers=%u format=%lld usage=%llu", info->width, info->height,
             info->arraySize, (long long)info->format, (unsigned long long)info->usageFlags);
-    if (info->format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB && info->format != DXGI_FORMAT_R8G8B8A8_UNORM &&
-        info->format != DXGI_FORMAT_D32_FLOAT) return XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED;
+    if (!is_supported_dxgi_format(info->format)) return XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED;
 #ifndef STRATOS_XR_HOST_TEST
     if (!g_rt.device_ext) return XR_ERROR_GRAPHICS_DEVICE_INVALID;
     /* The imported VkImage has exactly one array layer, mip and sample. */
@@ -1132,7 +1271,8 @@ static XrResult XRAPI_CALL sxr_CreateSwapchain(
     if (sc->array_size > 2u) sc->array_size = 2u;
     sc->ahb_format = map_dxgi_to_ahb(info->format, &sc->is_depth);
 
-    for (uint32_t r = 0; r < WXR_DIRECT_V3_RING_SIZE; r++) {
+    uint32_t rmax = g_rt.ring_size ? g_rt.ring_size : WXR_DIRECT_V3_RING_SIZE;
+    for (uint32_t r = 0; r < rmax; r++) {
         struct sxr_create_buffer_params cp;
         memset(&cp, 0, sizeof(cp));
         cp.width = sc->width;
@@ -1189,10 +1329,11 @@ static XrResult XRAPI_CALL sxr_EnumerateSwapchainImages(
     if (!count || sw == XR_NULL_HANDLE || sw > SXR_MAX_SWAPCHAINS) return XR_ERROR_HANDLE_INVALID;
     struct sxr_swapchain_slot *sc = &g_rt.swapchains[sw - 1];
     if (!sc->used) return XR_ERROR_HANDLE_INVALID;
-    *count = WXR_DIRECT_V3_RING_SIZE;
+    uint32_t rmax = g_rt.ring_size ? g_rt.ring_size : WXR_DIRECT_V3_RING_SIZE;
+    *count = rmax;
     if (capacity == 0) return XR_SUCCESS;
-    if (capacity < WXR_DIRECT_V3_RING_SIZE || !imgs) return XR_ERROR_SIZE_INSUFFICIENT;
-    for (uint32_t r = 0; r < WXR_DIRECT_V3_RING_SIZE; r++) {
+    if (capacity < rmax || !imgs) return XR_ERROR_SIZE_INSUFFICIENT;
+    for (uint32_t r = 0; r < rmax; r++) {
         imgs[r].type = XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR;
         imgs[r].next = NULL;
         imgs[r].texture = sc->d3d12_resources[r];
@@ -1206,7 +1347,8 @@ static XrResult XRAPI_CALL sxr_AcquireSwapchainImage(XrSwapchain sw, const void 
     struct sxr_swapchain_slot *sc = &g_rt.swapchains[sw - 1];
     if (!sc->used) return XR_ERROR_HANDLE_INVALID;
     /* EndFrame uses one ring for all color/depth chains, including late joins. */
-    uint32_t r = (uint32_t)(g_rt.frame_counter % WXR_DIRECT_V3_RING_SIZE);
+    uint32_t rmax = g_rt.ring_size ? g_rt.ring_size : WXR_DIRECT_V3_RING_SIZE;
+    uint32_t r = (uint32_t)(g_rt.frame_counter % rmax);
     sc->acquired_idx = r;
     *index = r;
     return XR_SUCCESS;
@@ -1272,11 +1414,23 @@ static XrResult XRAPI_CALL sxr_CreateReferenceSpace(XrSession sess, const XrRefe
 }
 
 static XrResult XRAPI_CALL sxr_CreateActionSpace(XrSession sess, const void *info, XrSpace *out) {
-    (void)info;
+    const XrActionSpaceCreateInfo *asci = (const XrActionSpaceCreateInfo *)info;
+    XrPosef offset = { .orientation.w = 1.0f };
+    int is_gaze = 0;
+    if (asci) {
+        offset = asci->poseInActionSpace;
+        if (offset.orientation.x == 0.0f && offset.orientation.y == 0.0f &&
+            offset.orientation.z == 0.0f && offset.orientation.w == 0.0f)
+            offset.orientation.w = 1.0f;
+        if (asci->action > 0 && asci->action < SXR_MAX_ACTIONS && g_rt.gaze_actions[asci->action])
+            is_gaze = 1;
+    }
     XrReferenceSpaceCreateInfo ref = { .referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL,
-                                       .poseInReferenceSpace.orientation.w = 1.0f };
+                                       .poseInReferenceSpace = offset };
     XrResult result = sxr_CreateReferenceSpace(sess, &ref, out);
-    if (result == XR_SUCCESS) g_rt.spaces[*out - 1].type = 0; /* inactive until controller data is available */
+    if (result == XR_SUCCESS) {
+        g_rt.spaces[*out - 1].type = is_gaze ? SXR_SPACE_TYPE_EYE_GAZE : 0;
+    }
     return result;
 }
 
@@ -1316,13 +1470,22 @@ static XrPosef relative_to(XrPosef base, XrPosef pose) {
 }
 
 /* The shared sample is VIEW relative to the host's CurrentSpace. Both LOCAL
- * and STAGE share this origin until the host supplies a separate floor pose. */
-static XrPosef host_pose(XrSpace space) {
+ * and STAGE share this origin until the host supplies a separate floor pose.
+ * Eye-gaze ActionSpaces are reported by the host relative to VIEW (HeadSpace). */
+static XrPosef host_pose_ex(XrSpace space, const XrPosef *gaze_in_view) {
     if (!space || space > SXR_MAX_SPACES || !g_rt.spaces[space - 1].used)
         return (XrPosef){ .orientation.w = 1.0f };
     XrPosef offset = g_rt.spaces[space - 1].offset;
-    return g_rt.spaces[space - 1].type == XR_REFERENCE_SPACE_TYPE_VIEW
-        ? compose(g_rt.last_head, offset) : offset;
+    XrReferenceSpaceType st = g_rt.spaces[space - 1].type;
+    if (st == XR_REFERENCE_SPACE_TYPE_VIEW)
+        return compose(g_rt.last_head, offset);
+    if (st == SXR_SPACE_TYPE_EYE_GAZE && gaze_in_view)
+        return compose(g_rt.last_head, compose(*gaze_in_view, offset));
+    return offset;
+}
+
+static XrPosef host_pose(XrSpace space) {
+    return host_pose_ex(space, NULL);
 }
 
 static XrResult XRAPI_CALL sxr_LocateSpace(XrSpace sp, XrSpace base, XrTime t, XrSpaceLocation *loc) {
@@ -1331,8 +1494,28 @@ static XrResult XRAPI_CALL sxr_LocateSpace(XrSpace sp, XrSpace base, XrTime t, X
     if (!sp || sp > SXR_MAX_SPACES || !g_rt.spaces[sp - 1].used ||
         !base || base > SXR_MAX_SPACES || !g_rt.spaces[base - 1].used) return XR_ERROR_HANDLE_INVALID;
     loc->locationFlags = 0;
-    if (!g_rt.spaces[sp - 1].type || !g_rt.spaces[base - 1].type) return XR_SUCCESS;
-    loc->pose = relative_to(host_pose(base), host_pose(sp));
+    XrReferenceSpaceType t_sp = g_rt.spaces[sp - 1].type;
+    XrReferenceSpaceType t_base = g_rt.spaces[base - 1].type;
+    if (!t_sp || !t_base) return XR_SUCCESS;
+
+    XrPosef gaze_view = { .orientation.w = 1.0f };
+    if (t_sp == SXR_SPACE_TYPE_EYE_GAZE || t_base == SXR_SPACE_TYPE_EYE_GAZE) {
+        struct sxr_read_gaze_params gp;
+        memset(&gp, 0, sizeof(gp));
+        unix_call(STRATOS_XR_OP_READ_GAZE, &gp);
+        if (!gp.out_valid || !gp.out_state.gaze_valid) return XR_SUCCESS;
+        memcpy(&g_rt.last_head.orientation, gp.out_state.head_orientation, sizeof(XrQuaternionf));
+        memcpy(&g_rt.last_head.position, gp.out_state.head_position, sizeof(XrVector3f));
+        memcpy(&gaze_view.orientation, gp.out_state.gaze_orientation, sizeof(XrQuaternionf));
+        memcpy(&gaze_view.position, gp.out_state.gaze_position, sizeof(XrVector3f));
+        for (XrBaseOutStructure *out = (XrBaseOutStructure *)loc->next; out; out = out->next) {
+            if (out->type == XR_TYPE_EYE_GAZE_SAMPLE_TIME_EXT) {
+                XrTime st = gp.out_state.predicted_display_time;
+                ((XrEyeGazeSampleTimeEXT *)out)->time = st > 0 ? st : (t > 0 ? t : sxr_now_ns());
+            }
+        }
+    }
+    loc->pose = relative_to(host_pose_ex(base, &gaze_view), host_pose_ex(sp, &gaze_view));
     loc->locationFlags = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT |
                          XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT | XR_SPACE_LOCATION_POSITION_TRACKED_BIT;
     return XR_SUCCESS;
@@ -1399,7 +1582,8 @@ static XrResult XRAPI_CALL sxr_EndFrame(XrSession sess, const XrFrameEndInfo *in
 
     struct sxr_end_frame_params ep;
     memset(&ep, 0, sizeof(ep));
-    uint32_t ring = (uint32_t)(g_rt.frame_counter % WXR_DIRECT_V3_RING_SIZE);
+    uint32_t rmax = g_rt.ring_size ? g_rt.ring_size : WXR_DIRECT_V3_RING_SIZE;
+    uint32_t ring = (uint32_t)(g_rt.frame_counter % rmax);
     ep.frame.hdr.type = WXR_DIRECT_V3_FRAME;
     ep.frame.hdr.version = WXR_DIRECT_V3_VERSION;
     ep.frame.hdr.payload_size = (uint32_t)(sizeof(ep.frame) - sizeof(ep.frame.hdr));
@@ -1442,6 +1626,10 @@ static XrResult XRAPI_CALL sxr_EndFrame(XrSession sess, const XrFrameEndInfo *in
                         if (di->subImage.swapchain > 0 && di->subImage.swapchain <= SXR_MAX_SWAPCHAINS)
                             dv->depth_slot = g_rt.swapchains[di->subImage.swapchain - 1].ring_slots[ring];
                         dv->depth_layer = di->subImage.imageArrayIndex;
+                        int32_t dw = di->subImage.imageRect.extent.width;
+                        int32_t dh = di->subImage.imageRect.extent.height;
+                        if (dw > 0 && dw <= 65535 && dh > 0 && dh <= 65535)
+                            dv->reserved = (uint32_t)(uint16_t)dw | ((uint32_t)(uint16_t)dh << 16);
                         dv->min_depth = di->minDepth;
                         dv->max_depth = di->maxDepth;
                         dv->near_z = di->nearZ;
@@ -1535,7 +1723,30 @@ static XrResult XRAPI_CALL sxr_CreateAction(XrActionSet as, const void *info, Xr
     return XR_SUCCESS;
 }
 static XrResult XRAPI_CALL sxr_DestroyAction(XrAction a) { (void)a; return XR_SUCCESS; }
-static XrResult XRAPI_CALL sxr_SuggestInteractionProfileBindings(XrInstance i, const void *b) { (void)i; (void)b; return XR_SUCCESS; }
+static int sxr_path_matches(XrPath path, const char *target) {
+    if (path == XR_NULL_PATH || path > g_rt.path_count || !target) return 0;
+    return strcmp(g_rt.paths[path - 1], target) == 0;
+}
+
+static XrResult XRAPI_CALL sxr_SuggestInteractionProfileBindings(XrInstance i, const void *b) {
+    (void)i;
+    const XrInteractionProfileSuggestedBinding *sb = (const XrInteractionProfileSuggestedBinding *)b;
+    if (sb && sb->suggestedBindings && sb->countSuggestedBindings > 0) {
+        int profile_is_gaze = sxr_path_matches(sb->interactionProfile,
+                                               "/interaction_profiles/ext/eye_gaze_interaction");
+        for (uint32_t k = 0; k < sb->countSuggestedBindings; k++) {
+            XrAction act = sb->suggestedBindings[k].action;
+            XrPath bp = sb->suggestedBindings[k].binding;
+            if (act > 0 && act < SXR_MAX_ACTIONS &&
+                (profile_is_gaze ||
+                 sxr_path_matches(bp, "/user/eyes_ext/input/gaze_ext/pose") ||
+                 sxr_path_matches(bp, "/user/eyes_ext/input/gaze_ext"))) {
+                g_rt.gaze_actions[act] = 1u;
+            }
+        }
+    }
+    return XR_SUCCESS;
+}
 static XrResult XRAPI_CALL sxr_AttachSessionActionSets(XrSession s, const void *a) { (void)s; (void)a; return XR_SUCCESS; }
 static XrResult XRAPI_CALL sxr_GetCurrentInteractionProfile(XrSession s, XrPath p, XrInteractionProfileState *st) {
     (void)s; (void)p;
@@ -1562,9 +1773,16 @@ static XrResult XRAPI_CALL sxr_GetActionStateVector2f(XrSession s, const void *i
     return XR_SUCCESS;
 }
 static XrResult XRAPI_CALL sxr_GetActionStatePose(XrSession s, const void *info, XrActionStatePose *st) {
-    (void)s; (void)info;
+    (void)s;
     if (!st) return XR_ERROR_VALIDATION_FAILURE;
     st->isActive = XR_FALSE;
+    const XrActionStateGetInfo *gi = (const XrActionStateGetInfo *)info;
+    if (gi && gi->action > 0 && gi->action < SXR_MAX_ACTIONS && g_rt.gaze_actions[gi->action]) {
+        struct sxr_read_gaze_params gp;
+        memset(&gp, 0, sizeof(gp));
+        unix_call(STRATOS_XR_OP_READ_GAZE, &gp);
+        if (gp.out_valid && gp.out_state.gaze_valid) st->isActive = XR_TRUE;
+    }
     return XR_SUCCESS;
 }
 static XrResult XRAPI_CALL sxr_SyncActions(XrSession s, const void *info) { (void)s; (void)info; return XR_SUCCESS; }

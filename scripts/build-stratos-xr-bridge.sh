@@ -21,7 +21,7 @@ mkdir -p "$out/aarch64-windows" "$out/aarch64-unix"
 # 1. PE Half: stratos_xr.dll (ARM64EC + mandatory Wine builtin signature at offset 64)
 "$pe_cc" -std=c11 -O2 -Wall -Wextra -Werror -shared -Wl,--no-insert-timestamp \
     -I"$root/bridge" \
-    "$root/bridge/stratos_xr_pe.c" \
+    "$root/bridge/stratos_xr_pe.c" -luser32 \
     -o "$out/aarch64-windows/stratos_xr.dll"
 printf 'Wine builtin DLL\000' | dd of="$out/aarch64-windows/stratos_xr.dll" bs=1 seek=64 conv=notrunc status=none
 

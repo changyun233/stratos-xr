@@ -1,0 +1,163 @@
+--- a/tools/media/gststratos.c
++++ b/tools/media/gststratos.c
+@@ -27,6 +27,10 @@
+     GQueue pending;
+     gint64 last_token, report_time;
+     guint64 finished, reported;
++    /* STRATOS_BOOT_VIDEO_FREEZE=1 (4K streams only) */
++    gboolean freeze_enabled, freeze_eligible, freeze_active;
++    GstBuffer *frozen_buf;
++    gsize frozen_size;
+ } GstStratos;
+ typedef GstVideoDecoderClass GstStratosClass;
+ G_DEFINE_TYPE(GstStratos, gst_stratos, GST_TYPE_VIDEO_DECODER)
+@@ -60,6 +64,9 @@
+     if (s->codec) stratos_codec_destroy(s->codec);
+     s->codec = NULL;
+     s->last_token = 0;
++    gst_clear_buffer(&s->frozen_buf);
++    s->freeze_active = FALSE;
++    s->frozen_size = 0;
+     s->finished = s->reported = 0;
+     return TRUE;
+ }
+@@ -183,6 +190,21 @@
+     return NULL;
+ }
+ 
++static gboolean freeze_env_enabled(void)
++{
++    const char *v = g_getenv("STRATOS_BOOT_VIDEO_FREEZE");
++    return v && v[0] == '1' && v[1] == '\0';
++}
++
++/* Require tight packing so Wine wg_parser.c buffer_fix_align() never runs
++ * an in-place GST_MAP_READWRITE memmove against shared read-only memory. */
++static gboolean freeze_tight_nv12(const GstVideoInfo *info)
++{
++    gint expected = GST_ROUND_UP_2(info->width);
++    return GST_VIDEO_INFO_FORMAT(info) == GST_VIDEO_FORMAT_NV12 &&
++           info->stride[0] == expected && info->stride[1] == expected;
++}
++
+ static GstFlowReturn publish(GstStratos *s, const StratosFrame *out)
+ {
+     GstVideoDecoder *dec = GST_VIDEO_DECODER(s);
+@@ -209,11 +231,28 @@
+             memcpy(dst + (gsize)row * stride, out->data[i] + (gsize)row * out->stride[i], bytes);
+     }
+     gst_video_frame_unmap(&image);
++    if (s->freeze_enabled && s->freeze_eligible && !s->freeze_active &&
++        freeze_tight_nv12(&s->output->info)) {
++        s->frozen_buf = gst_buffer_copy_deep(frame->output_buffer);
++        if (s->frozen_buf) {
++            guint n_mem = gst_buffer_n_memory(s->frozen_buf);
++            for (guint m = 0; m < n_mem; m++) {
++                GstMemory *mem = gst_buffer_peek_memory(s->frozen_buf, m);
++                if (mem) GST_MINI_OBJECT_FLAG_SET(mem, GST_MEMORY_FLAG_READONLY);
++            }
++            s->frozen_size = gst_buffer_get_size(s->frozen_buf);
++            s->freeze_active = TRUE;
++        }
++    }
+     g_queue_remove(&s->pending, p);
+     g_free(p);
+     flow = gst_video_decoder_finish_frame(dec, frame);
+     if (flow == GST_FLOW_OK) {
+         s->finished++;
++        if (s->freeze_active && s->codec && g_queue_is_empty(&s->pending)) {
++            stratos_codec_destroy(s->codec);
++            s->codec = NULL;
++        }
+         if (gst_debug_category_get_threshold(stratos_category) >= GST_LEVEL_INFO) {
+             gint64 now = g_get_monotonic_time();
+             if (s->finished == 1 || now - s->report_time >= G_USEC_PER_SEC) {
+@@ -244,12 +283,16 @@
+     return failure(s, "Hardware output failed");
+ }
+ 
+-static GstFlowReturn drain(GstVideoDecoder *dec)
++static GstFlowReturn drain_inner(GstVideoDecoder *dec, gboolean keep_frozen)
+ {
+     GstStratos *s = (GstStratos *)dec;
+     gint64 deadline = g_get_monotonic_time() + STALL_US;
+     gboolean sent = FALSE;
+-    if (!s->codec) return GST_FLOW_OK;
++    if (!s->codec) {
++        if (s->freeze_active)
++            GST_INFO_OBJECT(s, "hardware-eos frozen=1 total=%" G_GUINT64_FORMAT, s->finished);
++        return GST_FLOW_OK;
++    }
+     for (;;) {
+         int status;
+         if (!sent) {
+@@ -259,15 +302,24 @@
+         }
+         GstFlowReturn flow = pull(s, WAIT_US, &status);
+         if (flow != GST_FLOW_OK) return flow;
+-        if (status == STRATOS_EOS) break;
++        if (!s->codec || status == STRATOS_EOS) break;
+         if (status == STRATOS_OK) deadline = g_get_monotonic_time() + STALL_US;
+         if (g_get_monotonic_time() >= deadline) return failure(s, "Hardware EOS timed out");
+     }
+     if (!g_queue_is_empty(&s->pending)) return failure(s, "Hardware EOS preceded pending pictures");
+     GST_INFO_OBJECT(s, "hardware-eos component=%s total=%" G_GUINT64_FORMAT,
+-                    stratos_codec_name(s->codec), s->finished);
+-    flush(dec);
++                    s->codec ? stratos_codec_name(s->codec) : "frozen", s->finished);
++    if (keep_frozen && s->freeze_active) {
++        if (s->codec) { stratos_codec_destroy(s->codec); s->codec = NULL; }
++    } else {
++        flush(dec);
++    }
+     return GST_FLOW_OK;
++}
++
++static GstFlowReturn drain(GstVideoDecoder *dec)
++{
++    return drain_inner(dec, FALSE);
+ }
+ 
+ static gboolean set_format(GstVideoDecoder *dec, GstVideoCodecState *state)
+@@ -276,6 +328,8 @@
+     if (drain(dec) != GST_FLOW_OK) return FALSE;
+     stop(dec);
+     s->input = gst_video_codec_state_ref(state);
++    s->freeze_enabled = freeze_env_enabled();
++    s->freeze_eligible = (state->info.width >= 3840 && state->info.height >= 2160);
+     /* h264parse usually injects SPS/PPS in-band on byte-stream negotiation. */
+     const GValue *header = gst_structure_get_value(gst_caps_get_structure(state->caps, 0), "streamheader");
+     if (header && GST_VALUE_HOLDS_BUFFER(header)) {
+@@ -317,6 +371,23 @@
+         flow = GST_FLOW_OK;
+         goto unmap;
+     }
++    if (s->freeze_active && s->codec) {
++        flow = drain_inner(dec, TRUE);
++        if (flow != GST_FLOW_OK) goto unmap;
++    }
++    if (s->freeze_active && !s->codec) {
++        GstBuffer *shared = gst_buffer_copy_region(
++            s->frozen_buf, GST_BUFFER_COPY_MEMORY, 0, s->frozen_size);
++        if (!shared) {
++            flow = failure(s, "Cannot share frozen video frame buffer");
++            goto unmap;
++        }
++        frame->output_buffer = shared;
++        flow = gst_video_decoder_finish_frame(dec, frame);
++        frame = NULL;
++        if (flow == GST_FLOW_OK) s->finished++;
++        goto unmap;
++    }
+     if (!s->input || !open_hardware(s)) goto unmap;
+     token = GST_CLOCK_TIME_IS_VALID(frame->pts) ? (gint64)(frame->pts / GST_USECOND) : s->last_token+1;
+     while (find_pending(s, token)) token++;
+@@ -341,7 +412,7 @@
+     frame = NULL;
+     do {
+         flow = pull(s, 0, &status);
+-    } while (flow == GST_FLOW_OK && status == STRATOS_OK);
++    } while (flow == GST_FLOW_OK && s->codec && status == STRATOS_OK);
+     if (flow == GST_FLOW_OK && status == STRATOS_EOS) flow = failure(s, "Unexpected hardware EOS");
+ unmap:
+     gst_buffer_unmap(input, &map);

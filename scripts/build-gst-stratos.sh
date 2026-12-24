@@ -4,12 +4,18 @@ cd "$(dirname "$0")/.."
 out=${GST_STRATOS_BUILD:-$PWD/build/gst-stratos}
 trace=0
 if (( $# )); then
-    if [[ $# != 1 || ( $1 != --conversion-trace && $1 != --conversion-meta && $1 != --heap-sample ) ]]; then
-        echo "Usage: $0 [--conversion-trace|--conversion-meta|--heap-sample]" >&2
+    if [[ $# != 1 || ( $1 != --conversion-trace && $1 != --conversion-meta && $1 != --heap-sample && $1 != --boot-freeze && $1 != --boot-freeze-meta ) ]]; then
+        echo "Usage: $0 [--conversion-trace|--conversion-meta|--heap-sample|--boot-freeze|--boot-freeze-meta]" >&2
         exit 2
     fi
     # Never inherit a production output directory for a diagnostic build.
-    if [[ $1 == --heap-sample ]]; then
+    if [[ $1 == --boot-freeze-meta ]]; then
+        trace=5
+        out=$PWD/build/gst-stratos-freeze-meta
+    elif [[ $1 == --boot-freeze ]]; then
+        trace=4
+        out=$PWD/build/gst-stratos-freeze
+    elif [[ $1 == --heap-sample ]]; then
         trace=3
         out=$PWD/build/gst-stratos-heap
     elif [[ $1 == --conversion-meta ]]; then
@@ -30,20 +36,38 @@ plugins=(coreelements app typefindfunctions videoparsersbad videoconvertscale pl
 audio_plugins=(libav asf audioconvert audioresample audioparsers)
 args=()
 source_file=tools/media/gststratos.c
-if (( trace == 3 )); then
+if (( trace == 4 )); then
+    mkdir -p "$out/src/tools/media"
+    cp "$source_file" "$out/src/tools/media/"
+    patch --batch --forward --fuzz=0 -d "$out/src" -p1 < patches/gstreamer/stratos-boot-freeze.patch
+    source_file=build/gst-stratos-freeze/src/tools/media/gststratos.c
+    args+=(-Itools/media)
+elif (( trace == 5 )); then
+    mkdir -p "$out/src/tools/media"
+    cp "$source_file" "$out/src/tools/media/"
+    patch --batch --forward --fuzz=0 -d "$out/src" -p1 < patches/gstreamer/stratos-boot-freeze.patch
+    source_file=build/gst-stratos-freeze-meta/src/tools/media/gststratos.c
+    args+=(-DSTRATOS_CONVERSION_META -Itools/media)
+elif (( trace == 3 )); then
     mkdir -p "$out/src/tools/media"
     cp "$source_file" "$out/src/tools/media/"
     patch --batch --forward --fuzz=0 -d "$out/src" -p1 < patches/gstreamer/stratos-heap-sample.patch
     source_file=build/gst-stratos-heap/src/tools/media/gststratos.c
     args+=(-DSTRATOS_HEAP_SAMPLE -Itools/media)
 fi
-if (( trace )); then
+if (( trace == 5 )); then
+    libs+=(libgstbase-1.0.so.0.2601.0)
+    audio_plugins=()
+elif (( trace && trace != 4 )); then
     if (( trace >= 2 )); then
         args+=(-DSTRATOS_CONVERSION_META)
     else
         args+=(-DSTRATOS_REVIEW_CONVERSION)
     fi
     libs+=(libgstbase-1.0.so.0.2601.0)
+    audio_plugins=()
+fi
+if (( trace == 4 || trace == 5 )); then
     audio_plugins=()
 fi
 members=()
@@ -63,7 +87,15 @@ else
     glibconfig=("$cache"/glib-2.80.3-*/lib/glib-2.0/include)
     [[ -f "${gst[0]}/gst/gst.h" && -f "${video[0]}/gst/video/gstvideodecoder.h" &&
        -f "${glib[0]}/glib.h" && -f "${glibconfig[0]}/glibconfig.h" ]] || {
-        echo "Provide GST_ANDROID_SDK_ROOT with GStreamer 1.26 and GLib headers" >&2; exit 1;
+        if [[ -f /usr/include/gstreamer-1.0/gst/gst.h && -f /usr/include/gstreamer-1.0/gst/video/gstvideodecoder.h &&
+              -f /usr/include/glib-2.0/glib.h && -f /usr/lib/glib-2.0/include/glibconfig.h ]]; then
+            gst=(/usr/include/gstreamer-1.0)
+            video=(/usr/include/gstreamer-1.0)
+            glib=(/usr/include/glib-2.0)
+            glibconfig=(/usr/lib/glib-2.0/include)
+        else
+            echo "Provide GST_ANDROID_SDK_ROOT with GStreamer 1.26 and GLib headers" >&2; exit 1;
+        fi
     }
     args+=(-I"${gst[0]}" -I"${video[0]}" -I"${glib[0]}" -I"${glibconfig[0]}")
 fi

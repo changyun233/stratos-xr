@@ -45,6 +45,23 @@ class DirectTest(unittest.TestCase):
         self.assertEqual(libs[-2], "/data/app/test/lib/arm64/libmap_merge_shim.so")
         self.assertTrue(libs[-1].endswith("/libstratos_turnip_ahb.so"))
 
+    def test_vfs_preload(self):
+        p = Mock(base="files/stratos-xr")
+        env = {"LD_PRELOAD": "libmap_merge_shim.so:ahb.so"}
+        with patch.object(xr.Path, "read_bytes", return_value=b"test"), patch.object(
+                xr, "VFS_SHA256", xr.hashlib.sha256(b"test").hexdigest()):
+            p.private.side_effect = ["", xr.VFS_SHA256, "/data/user/0/com.winlator.cmod"]
+            xr.stage_vfs(p, env)
+        self.assertEqual(env["STRATOS_VFS_CACHE"], "1")
+        self.assertEqual(env["LD_PRELOAD"], "libmap_merge_shim.so:ahb.so:"
+                         "/data/user/0/com.winlator.cmod/files/stratos-xr/vr/direct/libstratos_vfs_cache.so")
+
+    def test_vfs_rejects_unverified_library(self):
+        p = Mock()
+        with patch.object(xr.Path, "read_bytes", return_value=b"unknown"), self.assertRaises(ValueError):
+            xr.stage_vfs(p, {})
+        p.put.assert_not_called()
+
     def test_probes(self):
         for name in ("net", "html"):
             packet = xr.vr.packet(name)
@@ -119,3 +136,84 @@ class DirectTest(unittest.TestCase):
         with patch.object(xr.vr, "device", return_value="stopped"):
             with self.assertRaises(SystemExit):
                 xr.activate_webview()
+
+    def test_environment_10x_options(self):
+        p = Mock()
+        p.private.return_value = "/data/user/0/com.winlator.cmod"
+        p.shell.return_value = "package:/data/app/test/base.apk"
+        env = xr.environment(
+            p,
+            spirv_cache=True,
+            tso_mode="no-vec-tso",
+            jsc_baseline=True,
+            uma_clamp=(2560, 2560),
+            quiet_logs=True,
+            sleep_mirror=True,
+            triple_ring=True,
+        )
+        self.assertIn("VK_EXT_shader_module_identifier", env["VKD3D_DISABLE_EXTENSIONS"])
+        self.assertEqual(env["VKD3D_SHADER_CACHE_PATH"], r"C:\stratos-xr\vkd3d-spirv")
+        self.assertEqual(env["DXVK_CONFIG"], "dxgi.maxDeviceMemory=2560;dxgi.maxSharedMemory=2560")
+        self.assertEqual(env["FEX_TSOENABLED"], "1")
+        self.assertEqual(env["FEX_VECTORTSOENABLED"], "0")
+        self.assertEqual(env["FEX_MEMCPYSETTSOENABLED"], "0")
+        self.assertEqual(env["JSC_useJIT"], "true")
+        self.assertEqual(env["JSC_useDFGJIT"], "false")
+        self.assertEqual(env["JSC_useFTLJIT"], "false")
+        self.assertEqual(env["VKD3D_DEBUG"], "err")
+        self.assertEqual(env["DXVK_LOG_LEVEL"], "none")
+        self.assertEqual(env["WINEDEBUG"], "-all")
+        self.assertEqual(env["STRATOS_XR_SLEEP_MIRROR"], "1")
+        self.assertEqual(env["STRATOS_XR_TRIPLE_RING"], "1")
+
+        relaxed = xr.environment(p, tso_mode="relaxed")
+        self.assertEqual(relaxed["FEX_TSOENABLED"], "0")
+        self.assertEqual(relaxed["FEX_VOLATILEMETADATA"], "1")
+        with self.assertRaises(ValueError):
+            xr.environment(p, uma_clamp=(512, 2560))
+
+    def test_apply_desktop_env_deduplicates_deterministically(self):
+        desktop = (
+            "[Desktop Entry]\n"
+            "Name=StratosSteam\n"
+            "envVars=DXVK_CONFIG=dxgi.maxDeviceMemory=4096;dxgi.maxSharedMemory=5120 "
+            "FEX_TSOENABLED=1 FEX_VECTORTSOENABLED=1 JSC_useJIT=false FEX_TSOENABLED=1\n"
+        )
+        overrides = {
+            "DXVK_CONFIG": "dxgi.maxDeviceMemory=2560;dxgi.maxSharedMemory=2560",
+            "FEX_TSOENABLED": "1",
+            "FEX_VECTORTSOENABLED": "0",
+            "JSC_useJIT": "true",
+            "VKD3D_SHADER_CACHE_PATH": r"C:\stratos-xr\vkd3d-spirv",
+        }
+        keys = ("DXVK_CONFIG", "FEX_TSOENABLED", "FEX_VECTORTSOENABLED", "JSC_useJIT", "VKD3D_SHADER_CACHE_PATH")
+        once = xr.apply_desktop_env(desktop, overrides, keys)
+        twice = xr.apply_desktop_env(once, overrides, keys)
+        self.assertEqual(once, twice)
+        env_line = [l for l in once.splitlines() if l.startswith("envVars=")][0]
+        tokens = env_line[len("envVars="):].split()
+        names = [t.partition("=")[0] for t in tokens]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertIn("DXVK_CONFIG=dxgi.maxDeviceMemory=2560;dxgi.maxSharedMemory=2560", tokens)
+        self.assertIn("FEX_VECTORTSOENABLED=0", tokens)
+        self.assertIn("JSC_useJIT=true", tokens)
+        self.assertIn(r"VKD3D_SHADER_CACHE_PATH=C:\stratos-xr\vkd3d-spirv", tokens)
+
+    def test_parse_args_10x_preset(self):
+        args = xr.parse_args(["--game-webview", "--10x"])
+        self.assertFalse(args.spirv_cache)
+        self.assertFalse(args.vfs_cache)
+        self.assertFalse(args.boot_video_freeze)
+        self.assertFalse(args.arm64ec_middleware)
+        self.assertTrue(args.sleep_2d_mirror)
+        self.assertTrue(args.triple_ring)
+        self.assertIsNone(args.uma_clamp)
+        self.assertEqual(args.tso_mode, "strict")
+        self.assertIsNone(args.fex_mode)
+        self.assertFalse(args.jsc_baseline)
+
+    @patch.object(xr.time, "sleep")
+    def test_wait_for_game_custom_uma_clamp(self, sleep):
+        with patch.object(xr.vr, "device", return_value="ready\n") as device:
+            xr.wait_game(expected_dxgi=(2560, 2560))
+            self.assertIn("dxgi.maxDeviceMemory=2560;dxgi.maxSharedMemory=2560", device.call_args_list[0].args[0])

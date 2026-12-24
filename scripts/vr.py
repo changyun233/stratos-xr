@@ -26,8 +26,8 @@ TRACK2_ARTIFACTS = {
 TRACK2_PINNED_SHA256 = {
     "d3d12core.dll": "bc728ad94902b809441f4ef13d736b18e5189891dd77bb07618bf07a0e5c60c1",
     "libstratos_turnip_ahb.so": "2d30a59f84a2cbd719a7498853a8defc737fed57b2e5b568ebd876a84ebf81ed",
-    "stratos_xr.dll": "04a3dbb8595c4f522a494e9b4870bb2fda227ce7be598b6798b67f15b9030c4d",
-    "stratos_xr.so": "08e846218aedc305c25ec05bdf02680b336aaf2b9a6c0756e5e28617a934817a",
+    "stratos_xr.dll": "f824e4b2c58f4c98ef3ffb3014e0cc3da6409e74f76230453d46819cad202434",
+    "stratos_xr.so": "0998541be21c7924056be3b4e9d7892e9283bc281dc61ad902782d6496fdf3da",
     "stratos_xr.json": "28a5e31007b0e9e3c0f5bd01374124da08c82b52a929538176bd5810c1c9e3ae",
 }
 HOME = r'''

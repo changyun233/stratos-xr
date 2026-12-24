@@ -58,11 +58,13 @@ def render(base, directory, ranks, *, gpu_color=False, heap_sample=False):
     return base.replace(env, env + b" " + " ".join(k+"="+v for k, v in settings.items()).encode(), 1)
 
 
-def hardware_plugin(conversion_trace=False, *, conversion_meta=False, heap_sample=False):
+def hardware_plugin(conversion_trace=False, *, conversion_meta=False, heap_sample=False, boot_video_freeze=False):
     if conversion_trace and conversion_meta:
         raise ValueError("Choose one video conversion diagnostic")
     if heap_sample and not conversion_meta:
         raise ValueError("Heap sampling requires conversion metadata")
+    if boot_video_freeze and (conversion_trace or heap_sample):
+        raise ValueError("Boot video freeze cannot combine with conversion tracing or heap sampling")
     folder = ROOT / "build/gst-stratos"
     if conversion_trace:
         folder = ROOT / "build/gst-stratos-review"
@@ -70,6 +72,8 @@ def hardware_plugin(conversion_trace=False, *, conversion_meta=False, heap_sampl
         folder = ROOT / "build/gst-stratos-meta"
     if heap_sample:
         folder = ROOT / "build/gst-stratos-heap"
+    if boot_video_freeze:
+        folder = ROOT / ("build/gst-stratos-freeze-meta" if conversion_meta else "build/gst-stratos-freeze")
     plugin = (folder / "profile/libgststratos.so").read_bytes()
     if ((b"heap-sample 1 " in plugin) != heap_sample or
             (heap_sample and sha(plugin) != HEAP_SHA256)):
@@ -77,12 +81,16 @@ def hardware_plugin(conversion_trace=False, *, conversion_meta=False, heap_sampl
     if ((b"raw-conversion stage=" in plugin) != conversion_trace or
             (b"converter-meta in=" in plugin) != conversion_meta):
         raise ValueError("Unexpected video conversion tracing configuration")
+    if (b"Cannot share frozen video frame buffer" in plugin) != boot_video_freeze:
+        raise ValueError("Unexpected boot video freeze plugin configuration")
     return plugin
 
 
-def prepare(base, *, conversion_trace=False, conversion_meta=False, gpu_color=False, heap_sample=False):
+def prepare(base, *, conversion_trace=False, conversion_meta=False, gpu_color=False, heap_sample=False,
+            boot_video_freeze=False):
     color = color_filter() if gpu_color else None
-    plugin = hardware_plugin(conversion_trace, conversion_meta=conversion_meta, heap_sample=heap_sample)
+    plugin = hardware_plugin(conversion_trace, conversion_meta=conversion_meta, heap_sample=heap_sample,
+                             boot_video_freeze=boot_video_freeze)
     audio_dir = ROOT / "build/gst-audio-only"
     audio = (audio_dir / "libgststratosavaudio.so").read_bytes()
     audit = (audio_dir / "strict-check").read_bytes()

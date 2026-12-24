@@ -104,9 +104,14 @@ int stratos_find_msfs_tids(uint32_t wine_pid,
         char comm[32];
         if (fgets(comm, sizeof(comm), f) != NULL) {
             strip_newline(comm);
-            if (found_winmain == 0 && strcmp(comm, STRATOS_COMM_WINMAIN) == 0) {
-                found_winmain = (uint32_t)tid_ul;
-            } else if (found_render == 0 && strcmp(comm, STRATOS_COMM_RENDER_THR) == 0) {
+            /* Match both exact "ACE: WinMain" and live build 27379955 "ACE: WinMain_Z " */
+            if (strncmp(comm, STRATOS_COMM_WINMAIN, strlen(STRATOS_COMM_WINMAIN)) == 0) {
+                if (found_winmain == 0 || (uint32_t)tid_ul == wine_pid) {
+                    found_winmain = (uint32_t)tid_ul;
+                }
+            } else if (found_render == 0 &&
+                       (strcmp(comm, STRATOS_COMM_RENDER_THR) == 0 ||
+                        strncmp(comm, "ACE: Render", 11) == 0)) {
                 found_render = (uint32_t)tid_ul;
             }
         }
@@ -201,6 +206,13 @@ int stratos_prime_pin_apply(XrInstance instance,
                 res.requested_cpu_mask,
                 &res.winmain_actual_mask,
                 &res.winmain_pinned);
+        /* If cross-process /top-app cpuset (0-5) blocks Prime mask 0xc0 (EINVAL),
+         * pin WinMain to dedicated top Perf core CPU 5 (0x20) to stop 74.7% migration,
+         * while keeping winmain_pinned=0 so telemetry truthfully reflects Prime status. */
+        if (res.winmain_affinity_errno == EINVAL && res.requested_cpu_mask == STRATOS_PRIME_CPU_MASK) {
+            uint32_t fb_pinned = 0;
+            (void)stratos_pin_tid_to_mask(res.winmain_tid, (1u << 5), &res.winmain_actual_mask, &fb_pinned);
+        }
         LOGI("WinMain tid=%u xr_resolved=%u xr=%d aff_errno=%d actual_mask=0x%x pinned=%u",
              res.winmain_tid, res.resolved_xr_fn, res.winmain_xr_result,
              res.winmain_affinity_errno, res.winmain_actual_mask, res.winmain_pinned);
@@ -223,6 +235,10 @@ int stratos_prime_pin_apply(XrInstance instance,
                 res.requested_cpu_mask,
                 &res.render_actual_mask,
                 &res.render_pinned);
+        if (res.render_affinity_errno == EINVAL && res.requested_cpu_mask == STRATOS_PRIME_CPU_MASK) {
+            uint32_t fb_pinned = 0;
+            (void)stratos_pin_tid_to_mask(res.render_tid, (1u << 4), &res.render_actual_mask, &fb_pinned);
+        }
         LOGI("RenderThr tid=%u xr_resolved=%u xr=%d aff_errno=%d actual_mask=0x%x pinned=%u",
              res.render_tid, res.resolved_xr_fn, res.render_xr_result,
              res.render_affinity_errno, res.render_actual_mask, res.render_pinned);

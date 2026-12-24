@@ -88,7 +88,17 @@ def parse_point(line):
     return fps.parse_uint(fields[1], "timestamp_ns")
 
 
-def capture(pid, name, scene, *, conversion_trace=False, conversion_meta=False, gpu_color=False):
+def send_keep_alive_jitter(dx):
+    """Send a harmless 1px relative WM_MOUSEMOVE jitter to reset MSFS 2024's 60s AFK cap."""
+    step = 1 if dx >= 0 else -1
+    subprocess.run([ROOT / "scripts/live-probe.sh", "mousemove-rel", str(step), "0"],
+                   timeout=15, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def capture(pid, name, scene, *, conversion_trace=False, conversion_meta=False, gpu_color=False,
+            keep_alive_sec=None, keep_alive_fn=None):
+    if keep_alive_sec is not None and (type(keep_alive_sec) is not int or not 10 <= keep_alive_sec <= 55):
+        raise ValueError("keep_alive_sec must be an integer between 10 and 55 seconds")
     # Select the scene before starting. Never infer the start from a good frame rate.
     graphics = config_digest()
     token = identify(pid, name)
@@ -116,11 +126,21 @@ def capture(pid, name, scene, *, conversion_trace=False, conversion_meta=False, 
     folder.mkdir(mode=0o700, parents=True, exist_ok=False)
     print(f"{scene} {start}..{end} ns in {folder}", flush=True)
     deadline = time.monotonic() + 240
+    last_keep_alive = time.monotonic()
+    keep_alive_count = 0
+    jitter_fn = keep_alive_fn if keep_alive_fn is not None else send_keep_alive_jitter
     while cursor < end:
         left = deadline - time.monotonic()
         if left <= 0:
             raise ValueError("Present stream did not cover the scene")
-        time.sleep(min(5, left))
+        if keep_alive_sec is not None and (time.monotonic() - last_keep_alive) >= keep_alive_sec:
+            jitter_fn(1 if keep_alive_count % 2 == 0 else -1)
+            keep_alive_count += 1
+            last_keep_alive = time.monotonic()
+        sleep_s = min(5, left)
+        if keep_alive_sec is not None:
+            sleep_s = min(sleep_s, max(0.1, keep_alive_sec - (time.monotonic() - last_keep_alive)))
+        time.sleep(sleep_s)
         now = read_point(pid, name, token)
         if time.monotonic() >= deadline:
             raise ValueError("Present stream did not cover the scene before timeout")
@@ -146,6 +166,9 @@ def capture(pid, name, scene, *, conversion_trace=False, conversion_meta=False, 
                     graphics_sha256=graphics, timestamp_file_sha256=sha(csv.read_bytes()))
     if scene == "c172-runway":
         metadata["aircraft"] = "Cessna 172"
+    if keep_alive_sec is not None:
+        metadata["input_keep_alive_sec"] = keep_alive_sec
+        metadata["input_keep_alive_count"] = keep_alive_count
     settings = folder / "scene.json"
     settings.write_text(json.dumps(metadata, indent=2) + "\n")
     report = fps.analyze(csv, settings, scene=scene)
@@ -161,6 +184,8 @@ if __name__ == "__main__":
     parser.add_argument("name", help="Current Wine game swapchain CSV basename")
     parser.add_argument("scene", choices=fps.SCENES, help="Scene already verified in the headset")
     parser.add_argument("--gpu-color", action="store_true", help="verify the opt-in raw Vulkan color filter")
+    parser.add_argument("--keep-alive-sec", type=int,
+                        help="opt-in 1px WM_MOUSEMOVE jitter interval (10..55 s, e.g. 45) to prevent the 60s AFK 10 FPS cap")
     video = parser.add_mutually_exclusive_group()
     video.add_argument("--conversion-trace", action="store_true",
                        help="require the matching hardware plugin with raw pixel format diagnostics")
@@ -169,6 +194,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         sys.exit(capture(args.pid, args.name, args.scene, conversion_trace=args.conversion_trace,
-                         conversion_meta=args.conversion_meta, gpu_color=args.gpu_color))
+                         conversion_meta=args.conversion_meta, gpu_color=args.gpu_color,
+                         keep_alive_sec=args.keep_alive_sec))
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         parser.exit(2, f"No valid benchmark: {exc}\n")

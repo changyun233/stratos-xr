@@ -2,7 +2,7 @@
 
 2026-12-24，B3110，Proton 11 ARM64EC，Turnip Gen8 V37，独立测试容器 xuser-4。仅用于已有 Steam Win32 测试环境。
 
-渲染线程绑核仅在 `--exclusive-prime` 构建中启用。本轮 `--quad-xr` 实测未启用该选项。
+渲染线程绑核默认在 `scripts/build-pico.sh --quad-xr` 中随 `STRATOS_EXCLUSIVE_PRIME=1` 一并启用（`--exclusive-prime` 仍可单独用于非四视图构建）。
 
 **当前复测入口**　已有账号会话使用下文的 `--game-webview` 路径。四视图样例验证通过后，可按[塞多纳静态座舱流程](SEDONA.md)复测。早期普通 `--game` 和 WebView 的认证现象分别记录在下文。
 
@@ -123,3 +123,30 @@ bash scripts/live-probe.sh toggle-vr
 10:23:28 至 10:23:36 的 SimConnect 采样确认相机为 2、VR 为 1、驻车为 1、运动模拟为 0。宿主在 10:23:23.668 至 10:23:45.707 期间的 `drawn` 从 965 增至 984，约 0.86 次新绘制/秒。`submitted` 包含重复画面，不能用作游戏帧率。切入座舱时可用内存最低为 400 MiB，未起飞。测试后恢复了原始画质和 SimConnect 配置。
 
 见[复测步骤与场景校验](SEDONA.md)和[独立 FEX 对照结果](FEX_PRIVATE_EXEC.md)。本次座舱复测未比较两种 FEX 构建。
+
+
+## 2026-12-24 宿主锁解耦、三缓冲深度层与四视图眼动空间落地
+
+针对上午 `11.74 FPS` 主菜单与 `0.86 draws/s` 静态座舱的瓶颈画像，已完成以下端到端管线改造并部署至 B3110 实机验证基础链路：
+
+1. **宿主 `:vr_process` 合成器解耦与深度提交**（`patches/winlatorxr/pico-quad-sr-depth.patch`）：
+   * **解除 `g_lock` 阻塞**：`XrDirectBuildQuadLayers` 仅在持锁瞬间拷贝帧快照，OpenXR 交换链等待、GLES SGSR v1 绘制、深度纹理拷贝、原生栅栏导出及 `send_v3_release_conn` 全部移至锁外（由独立 `g_v3_send_lock` 串行化 socket 写回），避免容器侧提交线程被宿主 72 Hz 渲染相位卡死。
+   * **3-ring AHB 交换链缓冲**（`WXR_DIRECT_V3_MAX_RING_SIZE = 3`，`--triple-ring` / `STRATOS_XR_TRIPLE_RING=1`）：将单条交换链 AHB 环形槽位从 2 扩展为 3，降低容器与合成器相位抖动耦合。
+   * **OpenXR GLES 深度交换链与 PTW 透传**：新增 `ensure_v3_depth` 与 Y 轴翻转 `copy_v3_depth_view`，组装 `XrCompositionLayerDepthInfoKHR` 透传至 PICO Pampas PTW；若 `xrEndFrame` 拒绝深度层则当帧自动回退纯颜色提交。
+   * **动态 Prime/Perf 绑核**（`tools/android/xr_prime_pin.c`、`scripts/build-pico.sh`）：`--quad-xr` 默认开启 `STRATOS_EXCLUSIVE_PRIME=1`，前缀匹配游戏构建 27379955 的 15 字节截断线程名 `"ACE: WinMain_Z "` 与 `vkd3d_queue`，当 `/top-app`（`0-5`）限制 `0xc0` 时自动回退绑定至独占大核（`CPU 5` / `CPU 4`）。
+2. **容器 `stratos_xr` 运行时加固**（`bridge/wxr_direct_v3.h`、`bridge/stratos_xr_pe.c`、`bridge/stratos_xr_unix.c`）：
+   * **Adreno Gen8 深度 AHB 实机能力探测**：修正 Android NDK `AHardwareBuffer` 深度格式常量（`D16=0x30`、`D24=0x31`、`D24_S8=0x32`、`D32F=0x33`、`D32F_S8=0x34`）并在 `op_bind_device` 启动 `16×16` 实时探测 `probe_depth_ahb_caps()`。B3110（Turnip Gen8 V37 + Adreno 840 Gralloc）实机测得 `caps=0xe`（`D32F=1, D24S8=1, D16=1, D32FS8=0`），`xrEnumerateSwapchainFormats` 据此自动过滤 Gralloc 不支持的 `DXGI_FORMAT_D32_FLOAT_S8X24_UINT`（`20`）并暴露 `D32_FLOAT`（`40`）、`D24_UNORM_S8_UINT`（`45`）、`D16_UNORM`（`55`）。
+   * **完整 `XR_EXT_eye_gaze_interaction` ActionSpace 闭环**：补齐 `xrSuggestInteractionProfileBindings`、`xrCreateActionSpace`、`xrGetActionStatePose` 及带非零 `XrEyeGazeSampleTimeEXT` 的 `xrLocateSpace`，供开启 `FoveatedRendering 1` 后的 MSFS 2024 四视图（`XR_VARJO_quad_views`）读取眼动射线。
+   * **2D 桌面镜像休眠**（`--sleep-2d-mirror` / `STRATOS_XR_SLEEP_MIRROR=1`）：`xrBeginSession` / `xrEndSession` 异步缩减与恢复容器侧 `AceApp` 2D 镜像窗口。
+3. **B3110 真机基础验证与 `--10x` 预设排雷结论**：
+   * **四视图 `hello_xr -g D3D12` 实测通过**：新 APK 与桥接下实测 **`73.98 FPS`**（`P50 13.46 ms`，`P95 14.35 ms`，`views=4`，`projections=2`，`acquire=1 release=1`，`released=2098`，`xrDestroyInstance success`）。
+   * **排雷并从 `--10x` 默认预设剔除的高风险实验项（均保留为独立可选参数）**：
+     1. `--spirv-cache`：Turnip Gen8 V41（2D 窗口实验）生成的 `vkd3d-spirv` 不可跨驱动用于 Turnip Gen8 V37 VR 容器（符合 [Phase 2 缓存约束](PHASE2.md)）。
+     2. `--vfs-cache`：与 [目录查找实测](WINE_DIRECTORY_LOOKUP.md) 一致，开启 `STRATOS_VFS_CACHE=1` 后开始界面 UI 与 `Ctrl+Tab` OpenXR 会话均未激活，必须保持默认关闭。
+     3. `UserCfg.opt` 版本 66 中 `VolumetricClouds` 与 `OffscreenTerrainPreCaching` 不可设为 `Enabled 0`（会导致 `LOADING_FULLCHAPTER` 世界章节阻塞），`scripts/vr_profile.py --quad-10x` 已修正为保持 `Enabled 1` + `Quality 0` 并启用 `FoveatedRendering 1`、`AntiAliasingVR TAA`、`PrimaryScalingVR 0.670000`。
+     4. `--boot-video-freeze`、`--jsc-baseline`、`--arm64ec-middleware` 均保持默认关闭（`tools/middleware/zlib.def` 已扩充至 94 项含 `Z_PREFIX` `z_*` 导出，`aftermath_stub` 已补齐资源注册导出）。
+   * **下一轮无干扰游戏 VR 复测命令**（设备已恢复原始 `UserCfg.opt` 与干净容器状态）：
+     ```bash
+     python3 -B scripts/vr_profile.py apply --quad-10x
+     python3 -B scripts/xr_direct.py --game-webview --10x
+     ```

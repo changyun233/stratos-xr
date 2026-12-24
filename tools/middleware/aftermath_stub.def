@@ -1,0 +1,16 @@
+LIBRARY GFSDK_Aftermath_Lib.x64.dll
+EXPORTS
+    GFSDK_Aftermath_EnableGpuCrashDumps
+    GFSDK_Aftermath_DisableGpuCrashDumps
+    GFSDK_Aftermath_DX12_Initialize
+    GFSDK_Aftermath_DX12_CreateContextHandle
+    GFSDK_Aftermath_ReleaseContextHandle
+    GFSDK_Aftermath_SetEventMarker
+    GFSDK_Aftermath_GetData
+    GFSDK_Aftermath_GetDeviceStatus
+    GFSDK_Aftermath_GetPageFaultInformation
+    GFSDK_Aftermath_GetCrashDumpStatus
+    GFSDK_Aftermath_GpuCrashDump_CreateDecoder
+    GFSDK_Aftermath_GpuCrashDump_DestroyDecoder
+    GFSDK_Aftermath_DX12_RegisterResource
+    GFSDK_Aftermath_DX12_UnregisterResource

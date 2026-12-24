@@ -43,6 +43,13 @@ struct sxr_connect_params {
     char     socket_name[104]; /* optional override; empty => abstract "@winlatorxr.direct" */
 };
 
+/* Depth format capability bits returned in upper 16 bits of use_turnip_enabler_fallback */
+#define SXR_DEPTH_CAP_D32F_S8  (1u << 16)
+#define SXR_DEPTH_CAP_D32F     (1u << 17)
+#define SXR_DEPTH_CAP_D24_S8   (1u << 18)
+#define SXR_DEPTH_CAP_D16      (1u << 19)
+#define SXR_DEPTH_CAP_ALL      (SXR_DEPTH_CAP_D32F_S8 | SXR_DEPTH_CAP_D32F | SXR_DEPTH_CAP_D24_S8 | SXR_DEPTH_CAP_D16)
+
 /* BIND_DEVICE: bind native Turnip VkDevice / VkQueue handles from vkd3d-proton */
 struct sxr_bind_device_params {
     uint64_t vk_instance;
@@ -50,7 +57,7 @@ struct sxr_bind_device_params {
     uint64_t vk_device;
     uint64_t vk_queue;
     uint32_t vk_queue_family;
-    uint32_t use_turnip_enabler_fallback;
+    uint32_t use_turnip_enabler_fallback; /* bit 0: in fallback; bits 16..19: out SXR_DEPTH_CAP_* */
     uint64_t out_resolved_device;
 };
 

@@ -9,24 +9,58 @@ import subprocess
 import time
 
 if __package__:
-    from . import phase1, steam, vr, window_fex, fex_profile_device
+    from . import phase1, steam, vr, window_fex, fex_profile_device, window_hwvideo, window_mf_freeze
 else:
-    import phase1, steam, vr, window_fex, fex_profile_device
+    import phase1, steam, vr, window_fex, fex_profile_device, window_hwvideo, window_mf_freeze
+
+TSO_MODES = ("strict", "no-vec-tso", "relaxed")
 
 
-def environment(p):
+def environment(p, *, sr_mode="sgsr1", interp_mode="ptw-depth", spirv_cache=False,
+                tso_mode="strict", jsc_baseline=False, uma_clamp=None, quiet_logs=False,
+                sleep_mirror=False, triple_ring=False):
+    if tso_mode not in TSO_MODES:
+        raise ValueError(f"Unsupported TSO mode: {tso_mode}")
+    if uma_clamp is not None:
+        dev_mib, shared_mib = int(uma_clamp[0]), int(uma_clamp[1])
+        if not (1024 <= dev_mib <= 6144 and 1024 <= shared_mib <= 6144):
+            raise ValueError("UMA clamp out of safe 16GB bounds")
     root = p.private("pwd") + "/files/imagefs"
     native = p.shell("pm path com.winlator.cmod").splitlines()[0].removeprefix("package:").rsplit("/", 1)[0] + "/lib/arm64"
     preload = [root + "/usr/lib/libandroid-sysvshm.so", root + "/usr/lib/libevshim.so",
                native + "/libmap_merge_shim.so", root + "/home/xuser-4/.wine/drive_c/stratos-xr/vr/libstratos_turnip_ahb.so"]
     for path in preload:
         p.private("test -s " + shlex.quote(path))
-    env = vr.track2_env(remote_ahb_so=":".join(preload))
+    env = vr.track2_env(sr_mode=sr_mode, interp_mode=interp_mode, remote_ahb_so=":".join(preload))
+    disabled_ext = "VK_EXT_fragment_shader_interlock"
+    if spirv_cache:
+        disabled_ext += ",VK_EXT_shader_module_identifier"
     env.update(WINEDLLOVERRIDES="stratos_xr=b;wineopenxr=;openxr_loader,dxgi,d3d12,d3d12core,d3dcompiler_47=n,b",
-               VKD3D_DISABLE_EXTENSIONS="VK_EXT_fragment_shader_interlock",
+               VKD3D_CONFIG="no_upload_hvv",
+               VKD3D_DISABLE_EXTENSIONS=disabled_ext,
                VKD3D_FEATURE_LEVEL="12_1", VKD3D_SHADER_MODEL="6_7",
                VKD3D_LOG_FILE=r"C:\stratos-xr\vr\direct-vkd3d.log",
-               FEX_TSOENABLED="1", FEX_VECTORTSOENABLED="1", FEX_MEMCPYSETTSOENABLED="1")
+               FEX_TSOENABLED="0" if tso_mode == "relaxed" else "1",
+               FEX_VECTORTSOENABLED="1" if tso_mode == "strict" else "0",
+               FEX_MEMCPYSETTSOENABLED="1" if tso_mode == "strict" else "0",
+               FEX_HALFBARRIERTSOENABLED="0")
+    if tso_mode == "relaxed":
+        env["FEX_VOLATILEMETADATA"] = "1"
+    if spirv_cache:
+        env["VKD3D_SHADER_CACHE_PATH"] = r"C:\stratos-xr\vkd3d-spirv"
+    if uma_clamp is not None:
+        env["DXVK_CONFIG"] = f"dxgi.maxDeviceMemory={int(uma_clamp[0])};dxgi.maxSharedMemory={int(uma_clamp[1])}"
+    if jsc_baseline:
+        env.update(JSC_useLLInt="true", JSC_useJIT="true",
+                   JSC_useDFGJIT="false", JSC_useFTLJIT="false",
+                   JSC_useRegExpJIT="false",
+                   JSC_useConcurrentJIT="false", JSC_useConcurrentGC="false")
+    if quiet_logs:
+        env.update(VKD3D_DEBUG="err", DXVK_LOG_LEVEL="none", WINEDEBUG="-all")
+    if sleep_mirror:
+        env["STRATOS_XR_SLEEP_MIRROR"] = "1"
+    if triple_ring:
+        env["STRATOS_XR_TRIPLE_RING"] = "1"
     return env
 
 
@@ -94,6 +128,182 @@ touch "$vr/direct/registry-ready"
 ''')
 
 
+def append_dll_path(overrides, path):
+    cur = overrides.get("WINEDLLPATH", "")
+    parts = [x for x in cur.split(":") if x]
+    if path not in parts:
+        parts.append(path)
+    overrides["WINEDLLPATH"] = ":".join(parts)
+
+
+def apply_desktop_env(desktop: str, overrides: dict, keys) -> str:
+    """Deterministically replace or append envVars keys without duplicate entries."""
+    lines = desktop.splitlines()
+    idx = -1
+    for i, line in enumerate(lines):
+        if line.startswith("envVars="):
+            idx = i
+            break
+    if idx < 0:
+        raise ValueError("Shortcut missing envVars= line")
+    existing = lines[idx][len("envVars="):].split()
+    selected = {k: overrides[k] for k in keys if k in overrides}
+    for k, v in selected.items():
+        if any(c.isspace() for c in k + v):
+            raise ValueError(f"Invalid whitespace in env override {k}")
+    out_tokens = []
+    replaced = set()
+    for tok in existing:
+        k, sep, _ = tok.partition("=")
+        if not sep:
+            out_tokens.append(tok)
+            continue
+        if k in selected:
+            if k not in replaced:
+                out_tokens.append(f"{k}={selected[k]}")
+                replaced.add(k)
+        else:
+            out_tokens.append(tok)
+    for k in keys:
+        if k in selected and k not in replaced:
+            out_tokens.append(f"{k}={selected[k]}")
+            replaced.add(k)
+    lines[idx] = "envVars=" + " ".join(out_tokens)
+    return "\n".join(lines) + "\n"
+
+
+def stage_boot_video_freeze(p, overrides, *, quiet_logs=False):
+    """Stage 4K boot video first-frame freeze (GStreamer + stratosmffreeze.dll) reversibly."""
+    mf_data, mf_sha = window_mf_freeze.artifact()
+    gst_plugin = window_hwvideo.hardware_plugin(boot_video_freeze=True)
+    gst_sha = hashlib.sha256(gst_plugin).hexdigest()
+    audio_dir = vr.ROOT / "build/gst-audio-only"
+    audio = (audio_dir / "libgststratosavaudio.so").read_bytes()
+    audio_sha = hashlib.sha256(audio).hexdigest()
+    audit = (audio_dir / "strict-check").read_bytes()
+    audit_sha = hashlib.sha256(audit).hexdigest()
+    color = window_hwvideo.color_filter()
+    color_sha = hashlib.sha256(color).hexdigest()
+
+    # 1. Stage stratosmffreeze PE/unixlib pair + reversible system32/winegstreamer.dll swap
+    mf_rel = f"{p.base}/vr/direct/mf-freeze"
+    vr.device(f"""
+test -f "$vr/.stratos-test"
+mkdir -p "$vr/direct/mf-freeze/aarch64-windows" "$vr/direct/mf-freeze/aarch64-unix"
+wg=.wine/drive_c/windows/system32/winegstreamer.dll
+stock_bak=.window-1080/winegstreamer.stock.{window_mf_freeze.STOCK}
+test -f "$wg" && test ! -L "$wg"
+if ! test -f "$vr/direct/winegstreamer.before"; then
+    cur_sha=$(sha256sum "$wg" | cut -c1-64)
+    if test "$cur_sha" = {window_mf_freeze.STOCK}; then
+        cp -p "$wg" "$vr/direct/winegstreamer.before.tmp"
+    elif test -f "$stock_bak" && test ! -L "$stock_bak" && test "$(sha256sum "$stock_bak" | cut -c1-64)" = {window_mf_freeze.STOCK}; then
+        cp -p "$stock_bak" "$vr/direct/winegstreamer.before.tmp"
+    else
+        echo "Unrecognized winegstreamer.dll without stock backup" >&2; exit 1
+    fi
+    mv -f "$vr/direct/winegstreamer.before.tmp" "$vr/direct/winegstreamer.before"
+fi
+test "$(sha256sum "$vr/direct/winegstreamer.before" | cut -c1-64)" = {window_mf_freeze.STOCK}
+u="$vr/direct/mf-freeze/aarch64-unix/{window_mf_freeze.MODULE}.so"
+test ! -L "$u"
+if ! test -e "$u"; then
+    cp -p "$proton/lib/wine/aarch64-unix/winegstreamer.so" "$u.tmp" && mv -f "$u.tmp" "$u"
+fi
+test "$(sha256sum "$u" | cut -c1-64)" = {window_mf_freeze.UNIX}
+""")
+    pe_dest = f"{mf_rel}/aarch64-windows/{window_mf_freeze.MODULE}.dll"
+    p.put(pe_dest, mf_data)
+    if p.private("sha256sum " + pe_dest).split()[0] != mf_sha:
+        raise ValueError("stratosmffreeze staging failed")
+    vr.device(f"""
+wg=.wine/drive_c/windows/system32/winegstreamer.dll
+cp "$vr/direct/mf-freeze/aarch64-windows/{window_mf_freeze.MODULE}.dll" "$wg.next"
+test "$(sha256sum "$wg.next" | cut -c1-64)" = {mf_sha}
+mv -f "$wg.next" "$wg"
+""")
+
+    # 2. Stage private GStreamer registry (4K freeze decoder + GPU NV12->BGRA + audio-only)
+    gst_rel = f"{p.base}/vr/direct/gst-freeze"
+    vr.device("""
+test ! -L "$vr/direct/gst-freeze"
+rm -rf "$vr/direct/gst-freeze"
+mkdir -p "$vr/direct/gst-freeze/plugins" "$vr/direct/gst-freeze/empty"
+""")
+    p.put(f"{gst_rel}/plugins/libgststratos.so", gst_plugin)
+    p.put(f"{gst_rel}/plugins/libgststratosavaudio.so", audio)
+    p.put(f"{gst_rel}/plugins/libgstvideoconvertscale.so", color)
+    p.put(f"{gst_rel}/audit", audit)
+    modules = [m for m in window_hwvideo.MODULES.split() if m != "videoconvertscale"]
+    gst_abs = vr.device(f"""
+cd "$vr/direct/gst-freeze"
+test "$(sha256sum plugins/libgststratos.so | cut -c1-64)" = {gst_sha}
+test "$(sha256sum plugins/libgststratosavaudio.so | cut -c1-64)" = {audio_sha}
+test "$(sha256sum plugins/libgstvideoconvertscale.so | cut -c1-64)" = {color_sha}
+test "$(sha256sum audit | cut -c1-64)" = {audit_sha}
+chmod 700 audit
+for m in {" ".join(modules)}; do
+    f="$image/usr/lib/gstreamer-1.0/libgst$m.so"
+    test -f "$f"
+    ln -s "$f" plugins/
+done
+export LD_LIBRARY_PATH="$image/usr/lib:/system/lib64" HOME="$image/home/xuser-4"
+export GST_PLUGIN_SYSTEM_PATH="$PWD/empty" GST_PLUGIN_SYSTEM_PATH_1_0="$PWD/empty"
+export GST_PLUGIN_PATH="$PWD/plugins" GST_PLUGIN_PATH_1_0="$PWD/plugins"
+export GST_REGISTRY="$PWD/registry.bin" GST_REGISTRY_1_0="$PWD/registry.bin" GST_REGISTRY_FORK=no
+export GST_PLUGIN_FEATURE_RANK={window_hwvideo.RANKS}
+./audit >/dev/null
+pwd
+""").strip()
+    priv_root = p.private("pwd").strip()
+    append_dll_path(overrides, f"{priv_root}/{mf_rel}")
+    overrides.update(
+        STRATOS_BOOT_VIDEO_FREEZE="1",
+        STRATOS_MF_POOL="1",
+        STRATOS_CODEC_BINDER="1",
+        GST_REGISTRY_FORK="no",
+        GST_PLUGIN_FEATURE_RANK=window_hwvideo.RANKS,
+        GST_DEBUG="none" if quiet_logs else "stratoscodec:3",
+        GST_DEBUG_FILE=f"{gst_abs}/video-%p.log",
+        GST_DEBUG_NO_COLOR="1",
+        GST_PLUGIN_SYSTEM_PATH=f"{gst_abs}/empty",
+        GST_PLUGIN_SYSTEM_PATH_1_0=f"{gst_abs}/empty",
+        GST_PLUGIN_PATH=f"{gst_abs}/plugins",
+        GST_PLUGIN_PATH_1_0=f"{gst_abs}/plugins",
+        GST_REGISTRY=f"{gst_abs}/registry.bin",
+        GST_REGISTRY_1_0=f"{gst_abs}/registry.bin",
+    )
+
+
+MIDDLEWARE_DLLS = ("zlib.dll", "GFSDK_Aftermath_Lib.x64.dll", "tobii_gameintegration_x64.dll")
+
+
+def stage_middleware_arm64ec(p, overrides):
+    """Stage native ARM64EC middleware builtins into a private DLL path (leaves game tree untouched)."""
+    mw_dir = vr.ROOT / "build/middleware-arm64ec"
+    sha_lines = (mw_dir / "sha256.txt").read_text().splitlines()
+    expected = {}
+    for line in sha_lines:
+        parts = line.split()
+        if len(parts) >= 2:
+            expected[Path(parts[1]).name] = parts[0]
+    vr.device('test -f "$vr/.stratos-test" && test ! -L "$vr/direct/middleware" && '
+              'mkdir -p "$vr/direct/middleware/aarch64-windows"')
+    dest_base = f"{p.base}/vr/direct/middleware"
+    for name in MIDDLEWARE_DLLS:
+        if name not in expected:
+            raise ValueError(f"Missing expected SHA-256 for {name}")
+        blob = (mw_dir / name).read_bytes()
+        if hashlib.sha256(blob).hexdigest() != expected[name] or blob[64:81] != b"Wine builtin DLL\0":
+            raise ValueError(f"Invalid ARM64EC middleware artifact: {name}")
+        dest = f"{dest_base}/aarch64-windows/{name}"
+        p.put(dest, blob)
+        if p.private("sha256sum " + dest).split()[0] != expected[name]:
+            raise ValueError(f"Staging failed for {name}")
+    append_dll_path(overrides, p.private("pwd").strip() + "/" + dest_base)
+    overrides["WINEDLLOVERRIDES"] += ";zlib,GFSDK_Aftermath_Lib.x64,tobii_gameintegration_x64=b,n"
+
+
 def webview_environment(p, overrides):
     # Stage in a private search directory. Dock must load its native client first.
     client = "71b391fe9f3e2006cbc81a5c75eef3eb4186012deabfdb2c8b7e8d4850ecf640"
@@ -120,7 +330,24 @@ if test -s surface.log; then mv surface.log "surface.$(date +%s).log"; fi
     if p.private(f"sha256sum {dest}/surface.pending").split()[0] != hashlib.sha256(data).hexdigest():
         raise ValueError("WebView staging failed")
     vr.device('touch "$vr/direct/webview.enabled"')
-    overrides["WINEDLLPATH"] = p.private("pwd") + "/" + dest
+    append_dll_path(overrides, p.private("pwd") + "/" + dest)
+
+
+VFS_SHA256 = "8ae2523f3ac554fa3ca5b2b1c68db3dae896ffde6b7f739a2a0ad1855e52cf09"
+
+
+def stage_vfs(p, overrides):
+    name = "libstratos_vfs_cache.so"
+    data = (vr.ROOT / "build/vfs-cache" / name).read_bytes()
+    if hashlib.sha256(data).hexdigest() != VFS_SHA256:
+        raise ValueError("Unexpected VFS library. Rebuild and repeat the Wine lookup probe")
+    dest = p.base + "/vr/direct/" + name
+    p.private(f"test ! -L {dest} && test ! -e {dest}.tmp && test ! -L {dest}.tmp || exit 1")
+    p.put(dest, data)
+    if p.private("sha256sum " + dest).split()[0] != VFS_SHA256:
+        raise ValueError("VFS staging failed")
+    overrides["LD_PRELOAD"] += ":" + p.private("pwd") + "/" + dest
+    overrides["STRATOS_VFS_CACHE"] = "1"
 
 
 def verify_fex_profile(mode):
@@ -135,7 +362,13 @@ def verify_fex_profile(mode):
     print(f"FEX {mode} verified for Wine PID {pid}, partial invalidations={counters['exec_pages']['partial']}")
 
 
-def game(p, *, webview=False, fex_mode=None):
+def game(p, *, webview=False, vfs_cache=False, fex_mode=None, sr_mode="sgsr1",
+         interp_mode="ptw-depth", spirv_cache=False, tso_mode="strict",
+         jsc_baseline=False, uma_clamp=None, boot_video_freeze=False,
+         arm64ec_middleware=False, quiet_logs=False, sleep_mirror=False,
+         triple_ring=False):
+    if jsc_baseline and not fex_mode:
+        raise ValueError("--jsc-baseline requires --fex-mode (e.g. oryon-10x)")
     if fex_mode:
         if fex_mode not in fex_profile_device.EXEC_MODES:
             raise ValueError("Unsupported FEX execution profile")
@@ -153,6 +386,7 @@ if ! test -f "$vr/direct/d3d12core.before"; then cp -p "$lib" "$vr/direct/d3d12c
 cmp "$lib" "$vr/direct/d3d12core.before" || cmp "$lib" "$vr/direct/d3d12core.dll"
 desktop=.wine/drive_c/users/xuser/Desktop/StratosSteam.desktop
 if ! test -f "$vr/direct/steam.before"; then cp -p "$desktop" "$vr/direct/steam.before"; fi
+cp -p "$vr/direct/steam.before" "$desktop.clean" && mv -f "$desktop.clean" "$desktop"
 ''')
     for name, dest in (("stratos_xr.dll", "windows/system32/stratos_xr.dll"),
                        ("libstratos_turnip_ahb.so", "stratos-xr/vr/libstratos_turnip_ahb.so"),
@@ -167,25 +401,73 @@ if ! test -f "$vr/direct/steam.before"; then cp -p "$desktop" "$vr/direct/steam.
     steam.install(p)
     steam.prepare_redist(p, apps)
     steam.prepare_game(p, apps)
+    if spirv_cache:
+        vr.device('test ! -L "$vr/../vkd3d-spirv" && mkdir -p "$vr/../vkd3d-spirv"')
     entry = p.desktop + "/StratosSteam.desktop"
     desktop = p.private("cat " + entry)
-    overrides = environment(p)
-    keys = ("WINEDLLOVERRIDES", "LD_PRELOAD", "XR_RUNTIME_JSON", "STRATOS_XR_AHB",
-            "STRATOS_XR_SR_MODE", "STRATOS_XR_INTERP_MODE")
+    overrides = environment(
+        p, sr_mode=sr_mode, interp_mode=interp_mode, spirv_cache=spirv_cache,
+        tso_mode=tso_mode, jsc_baseline=jsc_baseline, uma_clamp=uma_clamp,
+        quiet_logs=quiet_logs, sleep_mirror=sleep_mirror, triple_ring=triple_ring,
+    )
+    keys = ["WINEDLLOVERRIDES", "LD_PRELOAD", "XR_RUNTIME_JSON", "STRATOS_XR_AHB",
+            "STRATOS_XR_SR_MODE", "STRATOS_XR_INTERP_MODE"]
+    if interp_mode == "qcom-appsw":
+        keys.append("STRATOS_XR_SPACEWARP")
+    if spirv_cache:
+        keys.extend(["VKD3D_CONFIG", "VKD3D_DISABLE_EXTENSIONS", "VKD3D_SHADER_CACHE_PATH"])
+    if uma_clamp is not None:
+        keys.append("DXVK_CONFIG")
+    if tso_mode != "strict":
+        keys.extend(["FEX_TSOENABLED", "FEX_VECTORTSOENABLED", "FEX_MEMCPYSETTSOENABLED",
+                     "FEX_HALFBARRIERTSOENABLED"])
+        if tso_mode == "relaxed":
+            keys.append("FEX_VOLATILEMETADATA")
     if fex_mode:
-        # Keep the original TSO and JSC settings in both arms of the comparison.
         if "STRATOS_FEX_" in desktop or "FEX_PROFILESTATS=" in desktop:
             raise ValueError("Conflicting FEX profile")
         overrides.update(STRATOS_FEX_PROFILE_STATS="1", STRATOS_FEX_EXEC_PAGES="1")
-        keys += ("STRATOS_FEX_PROFILE_STATS", "STRATOS_FEX_EXEC_PAGES")
+        keys.extend(["STRATOS_FEX_PROFILE_STATS", "STRATOS_FEX_EXEC_PAGES"])
+    if jsc_baseline:
+        keys.extend(["JSC_useLLInt", "JSC_useJIT", "JSC_useDFGJIT", "JSC_useFTLJIT",
+                     "JSC_useRegExpJIT", "JSC_useConcurrentJIT", "JSC_useConcurrentGC"])
+    if vfs_cache:
+        stage_vfs(p, overrides)
+        keys.append("STRATOS_VFS_CACHE")
     if webview:
         webview_environment(p, overrides)
-        desktop = desktop.replace("stratosDiagnostics=0", "stratosDiagnostics=1")
-        overrides["WINEDEBUG"] = "-all,err+module,err+mscoree"
-        keys += ("WINEDEBUG", "WINEDLLPATH")
+        if not quiet_logs:
+            desktop = desktop.replace("stratosDiagnostics=0", "stratosDiagnostics=1")
+            overrides["WINEDEBUG"] = "-all,err+module,err+mscoree"
+            keys.append("WINEDEBUG")
     else:
         vr.device('rm -f "$vr/direct/webview.enabled"')
-    desktop += " " + " ".join(f"{k}={overrides[k]}" for k in keys) + "\n"
+    if boot_video_freeze:
+        stage_boot_video_freeze(p, overrides, quiet_logs=quiet_logs)
+        keys.extend([
+            "STRATOS_BOOT_VIDEO_FREEZE", "STRATOS_MF_POOL", "STRATOS_CODEC_BINDER",
+            "GST_REGISTRY_FORK", "GST_PLUGIN_FEATURE_RANK", "GST_DEBUG", "GST_DEBUG_FILE",
+            "GST_DEBUG_NO_COLOR", "GST_PLUGIN_SYSTEM_PATH", "GST_PLUGIN_SYSTEM_PATH_1_0",
+            "GST_PLUGIN_PATH", "GST_PLUGIN_PATH_1_0", "GST_REGISTRY", "GST_REGISTRY_1_0",
+        ])
+    else:
+        vr.device(r'''
+if test -f "$vr/direct/winegstreamer.before"; then
+    cp -p "$vr/direct/winegstreamer.before" .wine/drive_c/windows/system32/winegstreamer.dll.restore
+    mv -f .wine/drive_c/windows/system32/winegstreamer.dll.restore .wine/drive_c/windows/system32/winegstreamer.dll
+fi
+''')
+    if arm64ec_middleware:
+        stage_middleware_arm64ec(p, overrides)
+    if "WINEDLLPATH" in overrides:
+        keys.append("WINEDLLPATH")
+    if quiet_logs:
+        keys.extend(["VKD3D_DEBUG", "DXVK_LOG_LEVEL", "WINEDEBUG"])
+    if sleep_mirror:
+        keys.append("STRATOS_XR_SLEEP_MIRROR")
+    if triple_ring:
+        keys.append("STRATOS_XR_TRIPLE_RING")
+    desktop = apply_desktop_env(desktop, overrides, keys)
     p.put(entry, desktop.encode())
     vr.device('''
 lib=.wine/drive_c/windows/system32/d3d12core.dll
@@ -197,7 +479,16 @@ if test -f "$vr/stratos_xr.log"; then mv "$vr/stratos_xr.log" "$vr/direct/sample
     steam.request_session(p, "resume")
     if webview:
         activate_webview()
-    wait_game()
+    expected_dxgi = overrides.get("DXVK_CONFIG", "dxgi.maxDeviceMemory=4096;dxgi.maxSharedMemory=5120")
+    wait_game(expected_dxgi=expected_dxgi)
+    if vfs_cache:
+        vr.device(r"""
+pid=$(ps -A -o PID,NAME | awk '/MSFS2024.*FlightSimulator2024[.]exe$/ {print $1}')
+grep -Fq '/vr/direct/libstratos_vfs_cache.so' "/proc/$pid/maps"
+tr '\000' '\n' < "/proc/$pid/environ" | grep -Fxq 'STRATOS_VFS_CACHE=1'
+""")
+        print("Package cache mapped in MSFS.")
+    wait_swapchain(quiet_logs=quiet_logs)
     if fex_mode:
         verify_fex_profile(fex_mode)
 
@@ -224,8 +515,14 @@ fi
     raise SystemExit("Native client startup not confirmed")
 
 
-def wait_game():
+def wait_game(expected_dxgi="dxgi.maxDeviceMemory=4096;dxgi.maxSharedMemory=5120"):
     # An Android activity may finish before Dock has even launched the title.
+    if isinstance(expected_dxgi, (tuple, list)) and len(expected_dxgi) == 2:
+        expected_dxgi = f"dxgi.maxDeviceMemory={int(expected_dxgi[0])};dxgi.maxSharedMemory={int(expected_dxgi[1])}"
+    if not isinstance(expected_dxgi, str) or not re.fullmatch(
+        r"dxgi\.maxDeviceMemory=\d+;dxgi\.maxSharedMemory=\d+", expected_dxgi
+    ):
+        raise ValueError("Invalid expected DXGI config")
     for _ in range(90):
         state = vr.device(r'''
 if ps -A -o NAME | grep -qi 'steamwebhelper[.]exe$'; then exit 1; fi
@@ -234,7 +531,7 @@ if grep -Eq 'shutdown-complete=1|probe-result=[1-9]' "$vr/../steam.txt"; then ec
 if test -n "$pid" && grep -q 'launch-game-running=1' "$vr/../steam.txt"; then
     grep -q libmap_merge_shim.so "/proc/$pid/maps"
     grep -q libstratos_turnip_ahb.so "/proc/$pid/maps"
-    tr '\000' '\n' < "/proc/$pid/environ" | grep -Fxq 'DXVK_CONFIG=dxgi.maxDeviceMemory=4096;dxgi.maxSharedMemory=5120'
+    tr '\000' '\n' < "/proc/$pid/environ" | grep -Fxq ''' + shlex.quote("DXVK_CONFIG=" + expected_dxgi) + r'''
     tr '\000' '\n' < "/proc/$pid/environ" | grep -Fxq 'STRATOS_XR_AHB=1'
     echo ready
 fi
@@ -249,12 +546,20 @@ fi
     raise SystemExit("Steam did not report a running MSFS process within 90 seconds")
 
 
-def wait_swapchain(attempts=120):
+def wait_swapchain(attempts=120, *, quiet_logs=False):
     # Steam reports running before the title finishes its single-threaded startup.
-    # Only trust the current PID's graphics log, even after a failed launch.
+    # Only trust the current PID's graphics log (or Asobo frame>=1 report when VKD3D info logs are silenced).
     boot = subprocess.check_output(["adb", "shell", "awk '/^btime / {print $2}' /proc/stat"], text=True, timeout=10).strip()
     if not boot.isdecimal():
         raise ValueError("Missing boot time")
+    quiet_clause = ""
+    if quiet_logs:
+        quiet_clause = r'''
+rep=".wine/drive_c/users/xuser/AppData/Roaming/Microsoft Flight Simulator 2024/AsoboReport-RunningSession.txt"
+if test -s "$rep" && test "$(stat -c %Y "$rep")" -ge "$start" && grep -Eq '^FrameCount=[1-9]' "$rep"; then
+    echo graphics; exit 0
+fi
+'''
     for _ in range(attempts):
         state = vr.device(f"boot={boot}\n" + r'''
 pid=$(ps -A -o PID,NAME | awk '/MSFS2024.*FlightSimulator2024[.]exe$/ {print $1}')
@@ -262,9 +567,9 @@ if test -z "$pid"; then echo ended; exit 0; fi
 start=$(sed 's/^.*) //' "/proc/$pid/stat" | awk -v boot="$boot" -v hz="$(getconf CLK_TCK)" '{printf "%.0f", boot + int($20/hz)}')
 file="$vr/../msfs-vkd3d.log"
 if test -s "$file" && test "$(stat -c %Y "$file")" -ge "$start" && grep -q 'Creating swapchain' "$file"; then
-    echo graphics
+    echo graphics; exit 0
 fi
-''').strip()
+''' + quiet_clause).strip()
         if state == "graphics":
             print("Current MSFS launch reached D3D12 swapchain creation.")
             return
@@ -327,7 +632,7 @@ cat > HtmlProbe.exe.tmp && mv HtmlProbe.exe.tmp HtmlProbe.exe
         raise SystemExit("HTML shutdown failed")
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", default=None)
     mode = parser.add_mutually_exclusive_group()
@@ -336,11 +641,55 @@ def main():
     mode.add_argument("--stereo", action="store_true")
     mode.add_argument("--html-probe", action="store_true")
     mode.add_argument("--network-probe", action="store_true")
+    parser.add_argument("--vfs-cache", action="store_true",
+                        help="Use the verified package directory cache during an MSFS run")
     parser.add_argument("--fex-mode", choices=fex_profile_device.EXEC_MODES,
                         help="Require a preinstalled, verified FEX DLL and a fresh private profile")
-    args = parser.parse_args()
+    parser.add_argument("--sr-mode", choices=tuple(vr.SR_MODES), default="sgsr1",
+                        help="Host OpenXR super-resolution/sharpening mode")
+    parser.add_argument("--interp-mode", choices=tuple(vr.INTERP_MODES), default="ptw-depth",
+                        help="Host OpenXR depth-PTW or SpaceWarp interpolation mode")
+    parser.add_argument("--spirv-cache", action="store_true",
+                        help="Enable persistent serialized SPIR-V disk cache (disable shader_module_identifier)")
+    parser.add_argument("--tso-mode", choices=TSO_MODES, default="strict",
+                        help="FEX memory ordering mode: strict, no-vec-tso (safe SIMD barrier drop), or relaxed")
+    parser.add_argument("--jsc-baseline", action="store_true",
+                        help="Enable bounded CoherentGT JSC Baseline JIT (requires --fex-mode)")
+    parser.add_argument("--uma-clamp", nargs=2, type=int, metavar=("DEVICE_MIB", "SHARED_MIB"), default=None,
+                        help="Override DXGI dedicated/shared VRAM budget (e.g. 2560 2560 to stop ZRAM thrashing)")
+    parser.add_argument("--boot-video-freeze", action="store_true",
+                        help="Enable 4K boot video first-frame freeze (GStreamer + stratosmffreeze.dll)")
+    parser.add_argument("--arm64ec-middleware", action="store_true",
+                        help="Enable native ARM64EC zlib + Aftermath/Tobii stubs via private WINEDLLPATH")
+    parser.add_argument("--quiet-logs", action="store_true",
+                        help="Silence per-frame VKD3D/DXVK/Wine debug log disk writes during benchmarks")
+    parser.add_argument("--sleep-2d-mirror", action="store_true",
+                        help="Automatically shrink 2D desktop mirror window while VR session is active")
+    parser.add_argument("--triple-ring", action="store_true",
+                        help="Use 3-ring AHB swapchain buffering to decouple guest submit from host 72Hz phase")
+    parser.add_argument("--10x", dest="preset_10x", action="store_true",
+                        help="Enable full verified 10x VR optimization bundle (SPIR-V cache, UMA 2560/2560, "
+                             "boot-video-freeze, no-vec-tso, JSC baseline, ARM64EC middleware, mirror sleep, 3-ring)")
+    args = parser.parse_args(argv)
+    if args.preset_10x:
+        if not (args.game or args.game_webview):
+            parser.error("--10x requires --game or --game-webview")
+        args.sleep_2d_mirror = True
+        args.triple_ring = True
     if args.fex_mode and not args.game_webview:
         parser.error("--fex-mode requires --game-webview")
+    if args.jsc_baseline and not args.fex_mode:
+        parser.error("--jsc-baseline requires --fex-mode")
+    game_only = (args.vfs_cache or args.spirv_cache or args.tso_mode != "strict" or
+                 args.jsc_baseline or args.uma_clamp is not None or args.boot_video_freeze or
+                 args.arm64ec_middleware or args.quiet_logs or args.sleep_2d_mirror)
+    if game_only and not (args.game or args.game_webview):
+        parser.error("Game optimization flags require --game or --game-webview")
+    return args
+
+
+def main():
+    args = parse_args()
     serial = subprocess.check_output(["adb", "get-serialno"], text=True).strip()
     if args.serial and args.serial != serial:
         raise ValueError("Set ANDROID_SERIAL to the target PICO device")
@@ -355,10 +704,18 @@ def main():
     if p.shell(phase1.ACTIVE_DISPLAY):
         raise ValueError("Close the previous WinlatorXR display first")
     if args.game or args.game_webview:
-        game(p, webview=args.game_webview, fex_mode=args.fex_mode)
+        game(
+            p, webview=args.game_webview, vfs_cache=args.vfs_cache, fex_mode=args.fex_mode,
+            sr_mode=args.sr_mode, interp_mode=args.interp_mode, spirv_cache=args.spirv_cache,
+            tso_mode=args.tso_mode, jsc_baseline=args.jsc_baseline, uma_clamp=args.uma_clamp,
+            boot_video_freeze=args.boot_video_freeze, arm64ec_middleware=args.arm64ec_middleware,
+            quiet_logs=args.quiet_logs, sleep_mirror=args.sleep_2d_mirror,
+            triple_ring=args.triple_ring,
+        )
         return
     stage(p)
-    env = environment(p)
+    env = environment(p, sr_mode=args.sr_mode, interp_mode=args.interp_mode,
+                      triple_ring=args.triple_ring)
     env["STRATOS_XR_WAIT_REGISTRY"] = "1"
     if args.stereo:
         env["STRATOS_XR_STEREO_PROBE"] = "1"

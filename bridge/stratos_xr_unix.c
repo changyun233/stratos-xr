@@ -84,25 +84,27 @@ struct sxr_vk_procs {
 static struct {
     int sock;
     int gaze_fd;
+    uint32_t ring_size;
     const struct stratos_xr_gaze_shm *gaze_shm;
     uint64_t vk_instance;
     uint64_t vk_physical_device;
     uint64_t vk_device;
     uint64_t vk_queue;
     uint32_t vk_queue_family;
-    uint64_t pending_frame[WXR_DIRECT_V3_RING_SIZE];
-    int release_sync_fd[WXR_DIRECT_V3_RING_SIZE];
+    uint64_t pending_frame[WXR_DIRECT_V3_MAX_RING_SIZE];
+    int release_sync_fd[WXR_DIRECT_V3_MAX_RING_SIZE];
     struct sxr_slot slots[STRATOS_XR_MAX_SLOTS];
     uint32_t next_slot;
 #ifndef STRATOS_XR_HOST_TEST
     struct sxr_vk_procs vk;
-    VkSemaphore sem[WXR_DIRECT_V3_RING_SIZE];
+    VkSemaphore sem[WXR_DIRECT_V3_MAX_RING_SIZE];
     int vk_ready;
 #endif
 } g = {
     .sock = -1,
     .gaze_fd = -1,
-    .release_sync_fd = { -1, -1 },
+    .ring_size = WXR_DIRECT_V3_RING_SIZE,
+    .release_sync_fd = { -1, -1, -1 },
 };
 
 static int send_msg_fds(int sock, const void *msg, size_t len, const int *fds, size_t fd_count) {
@@ -171,7 +173,7 @@ static int receive_release(void) {
     if (n != sizeof(rel) || rel.hdr.type != WXR_DIRECT_V3_RELEASE ||
         rel.hdr.version != WXR_DIRECT_V3_VERSION ||
         rel.hdr.payload_size != sizeof(rel) - sizeof(rel.hdr) ||
-        rel.ring_index >= WXR_DIRECT_V3_RING_SIZE || !rel.frame_id ||
+        rel.ring_index >= g.ring_size || !rel.frame_id ||
         rel.frame_id != g.pending_frame[rel.ring_index] || rel.status ||
         count > 1 || rel.has_sync_fd != count) {
         while (count) close(fds[--count]);
@@ -205,7 +207,7 @@ static uint32_t find_mem_type(uint32_t type_bits) {
 static void cleanup_vk_sync(void) {
     if (!g.vk_device || !g.vk.pvkDestroySemaphore) return;
     VkDevice dev = (VkDevice)(uintptr_t)g.vk_device;
-    for (uint32_t r = 0; r < WXR_DIRECT_V3_RING_SIZE; r++) {
+    for (uint32_t r = 0; r < WXR_DIRECT_V3_MAX_RING_SIZE; r++) {
         if (g.sem[r] != VK_NULL_HANDLE) {
             g.vk.pvkDestroySemaphore(dev, g.sem[r], NULL);
             g.sem[r] = VK_NULL_HANDLE;
@@ -244,7 +246,7 @@ static int init_vk_procs_and_sync(PFN_vkGetDeviceProcAddr gdpa) {
     }
 
     cleanup_vk_sync();
-    for (uint32_t r = 0; r < WXR_DIRECT_V3_RING_SIZE; r++) {
+    for (uint32_t r = 0; r < WXR_DIRECT_V3_MAX_RING_SIZE; r++) {
         VkExportSemaphoreCreateInfo esci = {
             .sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
             .handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
@@ -285,8 +287,31 @@ static void destroy_slot_resources(struct sxr_slot *s) {
     s->used = 0;
 }
 
+static uint32_t ahb_format_to_native(uint32_t ahb_fmt, uint32_t is_depth) {
+    if (!is_depth) return AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+    switch (ahb_fmt) {
+    case WXR_AHB_FMT_D32_FLOAT_S8_UINT: return AHARDWAREBUFFER_FORMAT_D32_FLOAT_S8_UINT;
+    case WXR_AHB_FMT_D24_UNORM_S8_UINT: return AHARDWAREBUFFER_FORMAT_D24_UNORM_S8_UINT;
+    case WXR_AHB_FMT_D16_UNORM:         return AHARDWAREBUFFER_FORMAT_D16_UNORM;
+    case WXR_AHB_FMT_D32_FLOAT:
+    default:                            return AHARDWAREBUFFER_FORMAT_D32_FLOAT;
+    }
+}
+
+static VkFormat native_ahb_to_vk_format(uint32_t native_fmt, uint32_t is_depth) {
+    if (!is_depth) return VK_FORMAT_R8G8B8A8_UNORM;
+    switch (native_fmt) {
+    case AHARDWAREBUFFER_FORMAT_D32_FLOAT_S8_UINT: return VK_FORMAT_D32_SFLOAT_S8_UINT;
+    case AHARDWAREBUFFER_FORMAT_D24_UNORM_S8_UINT: return VK_FORMAT_D24_UNORM_S8_UINT;
+    case AHARDWAREBUFFER_FORMAT_D16_UNORM:         return VK_FORMAT_D16_UNORM;
+    case AHARDWAREBUFFER_FORMAT_D32_FLOAT:
+    default:                                       return VK_FORMAT_D32_SFLOAT;
+    }
+}
+
 static int import_ahb_to_vk(AHardwareBuffer *ahb, uint32_t width, uint32_t height,
-                            uint32_t is_depth, VkImage *out_img, VkDeviceMemory *out_mem) {
+                            uint32_t is_depth, uint32_t native_fmt,
+                            VkImage *out_img, VkDeviceMemory *out_mem) {
     VkDevice dev = (VkDevice)(uintptr_t)g.vk_device;
     VkAndroidHardwareBufferFormatPropertiesANDROID fmt_props = {
         .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID,
@@ -301,7 +326,7 @@ static int import_ahb_to_vk(AHardwareBuffer *ahb, uint32_t width, uint32_t heigh
         return -1;
     }
 
-    VkFormat expected = is_depth ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
+    VkFormat expected = native_ahb_to_vk_format(native_fmt, is_depth);
     if (fmt_props.format != expected || !ahb_props.memoryTypeBits || !ahb_props.allocationSize) {
         SXR_LOGE("Invalid AHB import: format=%d expected=%d memoryTypes=%#x size=%llu",
                  fmt_props.format, expected, ahb_props.memoryTypeBits,
@@ -381,9 +406,44 @@ static int import_ahb_to_vk(AHardwareBuffer *ahb, uint32_t width, uint32_t heigh
     return 0;
 }
 
+static uint32_t probe_depth_ahb_caps(void) {
+    static const struct { uint32_t native_fmt; uint32_t cap; } kProbes[] = {
+        { AHARDWAREBUFFER_FORMAT_D32_FLOAT_S8_UINT, SXR_DEPTH_CAP_D32F_S8 },
+        { AHARDWAREBUFFER_FORMAT_D32_FLOAT,         SXR_DEPTH_CAP_D32F    },
+        { AHARDWAREBUFFER_FORMAT_D24_UNORM_S8_UINT, SXR_DEPTH_CAP_D24_S8  },
+        { AHARDWAREBUFFER_FORMAT_D16_UNORM,         SXR_DEPTH_CAP_D16     },
+    };
+    VkDevice dev = (VkDevice)(uintptr_t)g.vk_device;
+    uint64_t usage = (1ULL << 8) /* GPU_SAMPLED_IMAGE */ | (1ULL << 9) /* GPU_FRAMEBUFFER */;
+    uint32_t mask = 0u;
+    for (size_t i = 0; i < sizeof(kProbes) / sizeof(kProbes[0]); i++) {
+        AHardwareBuffer_Desc desc;
+        memset(&desc, 0, sizeof(desc));
+        desc.width = 16u;
+        desc.height = 16u;
+        desc.layers = 1u;
+        desc.format = kProbes[i].native_fmt;
+        desc.usage = usage;
+        AHardwareBuffer *ahb = NULL;
+        if (AHardwareBuffer_allocate(&desc, &ahb) != 0 || !ahb) continue;
+        VkImage img = VK_NULL_HANDLE;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        if (import_ahb_to_vk(ahb, 16u, 16u, 1u, kProbes[i].native_fmt, &img, &mem) == 0) {
+            mask |= kProbes[i].cap;
+            g.vk.pvkDestroyImage(dev, img, NULL);
+            g.vk.pvkFreeMemory(dev, mem, NULL);
+        }
+        AHardwareBuffer_release(ahb);
+    }
+    SXR_LOGI("Probed Gralloc+Turnip depth AHB caps=0x%x (D32FS8=%u D32F=%u D24S8=%u D16=%u)",
+             mask >> 16, !!(mask & SXR_DEPTH_CAP_D32F_S8), !!(mask & SXR_DEPTH_CAP_D32F),
+             !!(mask & SXR_DEPTH_CAP_D24_S8), !!(mask & SXR_DEPTH_CAP_D16));
+    return mask;
+}
+
 static int export_acquire_sync_fd(uint32_t ring_index, int *fd) {
     if (!g.vk_ready || !g.vk_queue) return -1;
-    uint32_t r = ring_index % WXR_DIRECT_V3_RING_SIZE;
+    uint32_t r = ring_index % g.ring_size;
     VkDevice dev = (VkDevice)(uintptr_t)g.vk_device;
     VkQueue queue = (VkQueue)(uintptr_t)g.vk_queue;
     VkSemaphore sem = g.sem[r];
@@ -479,6 +539,9 @@ static NTSTATUS op_connect(void *args) {
     SXR_LOGI("Connected to Direct v%u gaze=%u", wc.hdr.version, wc.has_gaze_shm);
 #endif
     g.sock = sock;
+    g.ring_size = (p->flags & WXR_HELLO_FLAG_TRIPLE_RING)
+                      ? WXR_DIRECT_V3_MAX_RING_SIZE
+                      : WXR_DIRECT_V3_RING_SIZE;
     p->out_display_width = wc.display_width;
     p->out_display_height = wc.display_height;
     p->out_has_gaze_shm = 0u;
@@ -509,11 +572,12 @@ static NTSTATUS op_disconnect(void *args) {
         g.gaze_shm = NULL;
     }
     if (g.gaze_fd >= 0) { close(g.gaze_fd); g.gaze_fd = -1; }
-    for (int i = 0; i < (int)WXR_DIRECT_V3_RING_SIZE; i++) {
+    for (int i = 0; i < (int)WXR_DIRECT_V3_MAX_RING_SIZE; i++) {
         g.pending_frame[i] = 0;
         if (g.release_sync_fd[i] >= 0) { close(g.release_sync_fd[i]); g.release_sync_fd[i] = -1; }
     }
     if (g.sock >= 0) { close(g.sock); g.sock = -1; }
+    g.ring_size = WXR_DIRECT_V3_RING_SIZE;
     g.next_slot = 0;
     return STATUS_SUCCESS;
 }
@@ -547,7 +611,7 @@ static NTSTATUS op_bind_device(void *args) {
         gdpa = (PFN_vkGetDeviceProcAddr)dlsym(loader, "vkGetDeviceProcAddr");
         dlclose(loader); /* win32u retains its reference for the device lifetime */
     }
-    if (!gdpa && p->use_turnip_enabler_fallback) {
+    if (!gdpa && (p->use_turnip_enabler_fallback & 1u)) {
         typedef int (*PFN_get_last)(VkInstance *, VkPhysicalDevice *, VkDevice *, PFN_vkGetDeviceProcAddr *);
         PFN_get_last fn = (PFN_get_last)dlsym(RTLD_DEFAULT, "stratos_turnip_get_last_device");
         VkDevice dev = NULL;
@@ -561,6 +625,9 @@ static NTSTATUS op_bind_device(void *args) {
     if (!init_vk_procs_and_sync(gdpa)) {
         return STATUS_UNSUCCESSFUL;
     }
+    p->use_turnip_enabler_fallback = (p->use_turnip_enabler_fallback & 1u) | probe_depth_ahb_caps();
+#else
+    p->use_turnip_enabler_fallback = (p->use_turnip_enabler_fallback & 1u) | SXR_DEPTH_CAP_ALL;
 #endif
     p->out_resolved_device = g.vk_device;
     return STATUS_SUCCESS;
@@ -589,8 +656,7 @@ static NTSTATUS op_create_buffer(void *args) {
             destroy_slot_resources(s);
             return STATUS_UNSUCCESSFUL;
         }
-        uint32_t native_fmt = p->is_depth ? AHARDWAREBUFFER_FORMAT_D32_FLOAT
-                                          : AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+        uint32_t native_fmt = ahb_format_to_native(p->ahb_format, p->is_depth);
         AHardwareBuffer_Desc desc;
         memset(&desc, 0, sizeof(desc));
         desc.width = p->width;
@@ -608,7 +674,7 @@ static NTSTATUS op_create_buffer(void *args) {
 
         VkImage img = VK_NULL_HANDLE;
         VkDeviceMemory mem = VK_NULL_HANDLE;
-        if (import_ahb_to_vk(ahb, p->width, p->height, p->is_depth, &img, &mem) != 0) {
+        if (import_ahb_to_vk(ahb, p->width, p->height, p->is_depth, native_fmt, &img, &mem) != 0) {
             destroy_slot_resources(s);
             return STATUS_UNSUCCESSFUL;
         }
@@ -681,7 +747,7 @@ static NTSTATUS op_end_frame(void *args) {
     p->out_released_frames = 0u;
     p->out_had_sync_fd = 0u;
     uint32_t r = p->frame.ring_index;
-    if (r >= WXR_DIRECT_V3_RING_SIZE || !p->frame.frame_id ||
+    if (r >= g.ring_size || !p->frame.frame_id ||
         g.pending_frame[r] || g.release_sync_fd[r] >= 0) return STATUS_INVALID_PARAMETER;
 
     int sync_fd = -1;
@@ -719,7 +785,7 @@ static int64_t monotonic_ns(void) {
 
 static NTSTATUS op_wait_ring(void *args) {
     struct sxr_wait_ring_params *p = args;
-    if (!p || g.sock < 0 || p->ring_index >= WXR_DIRECT_V3_RING_SIZE)
+    if (!p || g.sock < 0 || p->ring_index >= g.ring_size)
         return STATUS_INVALID_PARAMETER;
     uint32_t r = p->ring_index;
     p->out_waited = p->out_status = 0;

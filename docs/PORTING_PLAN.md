@@ -235,16 +235,11 @@ flowchart TD
 
 ### Phase 2：D3D12 → `vkd3d-proton` → `AHardwareBuffer` 双目 VR 零拷贝闭环（预计第 3~5 周）
 
-* 2026-12-21 的[双眼基线](PHASE2.md)已在头显验证游戏的立体画面和头部追踪，使用 WinlatorXR 预览复制。性能见 [Perfetto 报告](../perfetto_analysis_report.md)。AHB 跨驱动链路仍待实现。
-* **核心任务**：
-  1. 执行 `./scripts/sync-submodules.sh --with-vkd3d --with-wine` 拉取所需底层源码。
-  2. 为 `vkd3d-proton` 打上 `VK_ANDROID_external_memory_android_hardware_buffer` 扩展注入补丁（归档于 `patches/vkd3d-proton/`）。
-  3. 在 `bridge/` 与 `WinlatorXR/tools/wxr_bridge`（或移植去 SteamVR 化的 `external/Proton/wineopenxr`）中实现基于 `ID3D12DeviceExt1::CreateResourceFromBorrowedHandle` 的 D3D12 AHB 零拷贝 Swapchain。
-  4. 先使用轻量级 **OpenXR SDK `hello_xr` (`-g D3D12`)** 测试程序验证双目立体画面、6DoF 头部追踪与帧同步 fd 正常，再接入 MSFS 2024 切换 `Ctrl+Tab` 进入 VR 模式。
-* **里程碑验收标准 (Exit Criteria)**：
-  * `hello_xr (D3D12)` 在 PICO Space Pro 上满帧 72Hz/90Hz 零拷贝立体显示；MSFS 2024 成功识别头显并切入双目 VR 座舱（初始低分辨率降采样下画面无撕裂、无左右眼反相、头部 6DoF 位姿严丝合缝）。
+* 2026-12-21 的[双眼基线](PHASE2.md)已在头显验证游戏的立体画面和头部追踪，使用 WinlatorXR 预览复制。性能见 [Perfetto 报告](../perfetto_analysis_report.md)。
+* **2026-12-24 落地更新**：已完成 `vkd3d-proton` `VK_ANDROID_external_memory_android_hardware_buffer` 扩展注入与 `bridge/stratos_xr_{pe,unix}.c` Direct v3 零拷贝 `AHardwareBuffer` + `SYNC_FD` 闭环，宿主 `direct.c` 已解除 `g_lock` 阻塞并支持 3-ring AHB 缓冲（见 [Direct 实测记录](DIRECT_PICO.md)）。
 
 ### Phase 3：PICO Luna 眼动 Quad-Views 四视图与飞行外设适配（预计第 6~7 周）
+* **2026-12-24 落地更新**：宿主 `patches/winlatorxr/pico-quad-sr-depth.patch` 已支持 `MAX_VIEWS = 4` 双投影层羽化合成与 `ashmem` 眼动共享；容器侧 `stratos_xr` 已同时暴露 `XR_VARJO_quad_views` 与完整 `XR_EXT_eye_gaze_interaction` Action + `ActionSpace`（含非零 `XrEyeGazeSampleTimeEXT`），`hello_xr -g D3D12` 四视图真机实测 `73.98 FPS`（`P50 13.46 ms`，`P95 14.35 ms`）。
 * **核心任务**：
   1. 更新 `AndroidManifest.xml` 中 `com.winlator.xr.runtime.Pico` 的 PICO OS 6 眼动权限与独占沉浸模式声明。
   2. 改造 `cpp/xr/engine.c`、`direct.h`、`direct.c`，支持 `MAX_VIEWS = 4`、`XR_EXT_eye_gaze_interaction` 眼动位姿 `ashmem` 共享回传，以及四视图合成提交。
@@ -254,6 +249,7 @@ flowchart TD
   * 眼球转动时，注视焦点内嵌区（`1440×1440`）无感跟随（端到端感知延迟 `< 25ms`），座舱仪表文字清晰可读，GPU 着色负载相比全分辨率双目下降 `>70%`。
 
 ### Phase 4：着色器预编译缓存、深度层 SSW 插帧与动态 LOD 稳帧（预计第 8 周+）
+* **2026-12-24 落地更新**：宿主已接入 OpenXR GLES 深度交换链（`XrCompositionLayerDepthInfoKHR`）与 `XR_FB_composition_layer_settings` / SGSR v1 超分（见 [超分与插帧调研](PICO_QUALCOMM_SR_INTERP.md)），容器侧已通过 `probe_depth_ahb_caps()` 完成 Adreno 840 Gralloc + Turnip Gen8 V37 深度 AHB 格式探测（`caps=0xe`），并在 `--quad-xr` 构建中默认启用 `STRATOS_EXCLUSIVE_PRIME=1` 动态渲染/主线程绑核与 2D 镜像窗口休眠（`--sleep-2d-mirror`）。
 * **核心任务**：
   1. 通过 `VKD3D_SHADER_CACHE_PATH` 将 `vkd3d-proton` 的管线缓存保存在容器私有目录，比较冷启动和再次载入同一场景。当前版本的 `pipeline_library_app_cache` 会关闭内部缓存，只依赖游戏自己的缓存。
   2. 打通 `XR_KHR_composition_layer_depth` 深度缓冲提交，锁定游戏引擎帧率上限为 `36 FPS`（72Hz 模式）或 `45 FPS`（90Hz 模式），激活 PICO Spatial Engine 硬件 SSW 空间插帧。

@@ -56,6 +56,19 @@ wine="$files/contents/Proton/$6/bin/wine"
 for lib in libandroid-sysvshm.so libevshim.so; do test -f "$image/usr/lib/$lib"; done
 idle
 [ "$server" = "$2" ] || die "Wine session changed"
+case "${9:-0}" in
+    0) unset STRATOS_MF_POOL ;;
+    1) export STRATOS_MF_POOL=1 ;;
+    *) die "invalid pool mode" ;;
+esac
+if [ "${10:-0}" = 1 ]; then
+    media="$home/.window-1080/mf-204188b7a0c41dd9"
+    pe=204188b7a0c41dd97e5fcb299170cf8c4351955bba9c0e8680a20a6406ff3cf8
+    verify "$home/.wine/drive_c/windows/system32/winegstreamer.dll" "$pe"
+    verify "$media/aarch64-windows/stratosmfpool.dll" "$pe"
+    verify "$media/aarch64-unix/stratosmfpool.so" 1f16aa3cbabedc84ed312190566132ed84fac85a3fcb2aa3bdf7a8b4ecee29fb
+    export WINEDLLPATH="$media"
+fi
 exec env LD_LIBRARY_PATH="$image/usr/lib:/system/lib64" \
     STRATOS_TEST_PRELOAD="$image/usr/lib/libandroid-sysvshm.so:$image/usr/lib/libevshim.so:$shim" \
     HOME="$home" USER=xuser TMPDIR="$image/usr/tmp" WINEPREFIX="$home/.wine" \

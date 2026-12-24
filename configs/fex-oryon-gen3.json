@@ -1,11 +1,11 @@
 {
   "Config": {
     "Multiblock": "1",
-    "MaxInst": "5000",
-    "TSOEnabled": "1",
+    "MaxInst": "500",
+    "TSOEnabled": "0",
     "VectorTSOEnabled": "0",
     "MemcpySetTSOEnabled": "0",
-    "HalfBarrierTSOEnabled": "1",
+    "HalfBarrierTSOEnabled": "0",
     "VolatileMetadata": "1",
     "X87ReducedPrecision": "0",
     "SMCChecks": "mtrack",

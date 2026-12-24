@@ -1,0 +1,4 @@
+LIBC {
+    global: stat; lstat; fstatat; access; openat; opendir; fdopendir; readdir; readdir64; closedir; seekdir; telldir; rewinddir;
+    local: *;
+};

@@ -211,9 +211,86 @@ def capture_issues(metadata, header, scene, surface_sizes, buffer_sizes):
     return issues
 
 
-def analyze(path, metadata_path=None, scene=None, *, expected_graphics_sha256=None):
+def read_active_idle_runs(idle_path, max_idle_age_ms, max_gap_ns=1_500_000_000):
+    """Return contiguous (start_ns, end_ns) runs where focus holds and idle age <= limit."""
+    import csv as _csv
+    if type(max_idle_age_ms) is not int or max_idle_age_ms < 0:
+        raise ValueError("max_idle_age_ms must be a non-negative integer")
+    obs = []
+    with idle_path.open(encoding="utf-8", newline="") as f:
+        for row in _csv.DictReader(f):
+            age_s = (row.get("last_input_age_ms") or "").strip()
+            if not age_s:
+                obs.append((parse_uint(row["timestamp_ns"], "idle timestamp_ns"), False))
+                continue
+            ts = parse_uint(row["timestamp_ns"], "idle timestamp_ns")
+            ok = (row.get("foreground") == "1" and row.get("thread_focus") == "1"
+                  and row.get("minimized") == "0" and int(age_s) <= max_idle_age_ms)
+            obs.append((ts, ok))
+    obs.sort(key=lambda item: item[0])
+    runs = []
+    cur_start = cur_end = None
+    for ts, ok in obs:
+        if not ok:
+            if cur_start is not None and cur_end > cur_start:
+                runs.append((cur_start, cur_end))
+            cur_start = cur_end = None
+            continue
+        if cur_start is None:
+            cur_start = cur_end = ts
+        elif ts - cur_end <= max_gap_ns:
+            cur_end = ts
+        else:
+            if cur_end > cur_start:
+                runs.append((cur_start, cur_end))
+            cur_start = cur_end = ts
+    if cur_start is not None and cur_end > cur_start:
+        runs.append((cur_start, cur_end))
+    return runs
+
+
+def measure_active_only(timestamps, idle_path, max_idle_age_ms):
+    """Measure only intervals wholly contained in valid active (<60s idle) runs."""
+    runs = read_active_idle_runs(idle_path, max_idle_age_ms)
+    active_intervals = []
+    dropped = 0
+    for t0, t1 in zip(timestamps, timestamps[1:]):
+        if any(lo <= t0 and t1 <= hi for lo, hi in runs):
+            active_intervals.append(t1 - t0)
+        else:
+            dropped += 1
+    if not active_intervals:
+        raise ValueError(f"no Present intervals wholly within last_input_age_ms <= {max_idle_age_ms}")
+    s = sorted(active_intervals)
+    count = len(s)
+    total_ns = sum(s)
+    p50_ns = s[ceiling_fraction(count, 50, 100) - 1]
+    p75_ns = s[ceiling_fraction(count, 75, 100) - 1]
+    p95_ns = s[ceiling_fraction(count, 95, 100) - 1]
+    slowest_25_count = ceiling_fraction(count, 25, 100)
+    slowest_25_ns = sum(s[-slowest_25_count:])
+    return {
+        "max_idle_age_ms": max_idle_age_ms,
+        "idle_csv": str(idle_path),
+        "interval_count": count,
+        "dropped_intervals": dropped,
+        "duration_ns": total_ns,
+        "average_fps": count * NANOSECONDS / total_ns,
+        "p50_frame_time_ns": p50_ns,
+        "p75_frame_time_ns": p75_ns,
+        "p95_frame_time_ns": p95_ns,
+        "slowest_25_percent_fps": slowest_25_count * NANOSECONDS / slowest_25_ns,
+        "max_frame_time_ns": s[-1],
+        "slowest_25_percent_meets_target": slowest_25_ns * TARGET_FPS <= slowest_25_count * NANOSECONDS,
+    }
+
+
+def analyze(path, metadata_path=None, scene=None, *, expected_graphics_sha256=None,
+            max_idle_age_ms=None, idle_csv=None):
     if expected_graphics_sha256 is not None and not is_sha256(expected_graphics_sha256):
         raise ValueError("expected graphics SHA-256 must be a lowercase digest")
+    if (max_idle_age_ms is None) != (idle_csv is None):
+        raise ValueError("--max-idle-age-ms and --idle-csv must be supplied together")
     data = path.read_bytes()
     presents, header = read_presents(StringIO(data.decode("ascii")))
     digest = hashlib.sha256(data).hexdigest()
@@ -240,7 +317,7 @@ def analyze(path, metadata_path=None, scene=None, *, expected_graphics_sha256=No
         verdict = "pass" if metrics["slowest_25_percent_meets_target"] else "fail"
     sequence = presents[0].sequence
     absent_sequences = None if sequence is None else presents[-1].sequence - sequence - len(presents) + 1
-    return {
+    result = {
         "verdict": verdict,
         "acceptance_issues": issues,
         "target_slowest_25_percent_fps": TARGET_FPS,
@@ -258,6 +335,9 @@ def analyze(path, metadata_path=None, scene=None, *, expected_graphics_sha256=No
         "metadata": metadata,
         "metrics": metrics,
     }
+    if max_idle_age_ms is not None and idle_csv is not None:
+        result["active_only"] = measure_active_only(timestamps, Path(idle_csv), max_idle_age_ms)
+    return result
 
 
 def suite(captures, *, expected_graphics_sha256=None):
@@ -300,6 +380,10 @@ def main(argv=None):
     single = commands.add_parser("measure", help="Report one capture")
     single.add_argument("timestamps", type=Path)
     single.add_argument("--metadata", type=Path, help="JSON scene bounds and settings in the Present clock")
+    single.add_argument("--max-idle-age-ms", type=int,
+                        help="Opt-in active-only split (e.g. 59000) requiring --idle-csv")
+    single.add_argument("--idle-csv", type=Path,
+                        help="Paired hw*-idle.csv for --max-idle-age-ms active-only evaluation")
     group = commands.add_parser("suite", help="Require a pass in each scene")
     for command in (single, group):
         command.add_argument("--expected-graphics-sha256", help="Desktop graphics SHA-256 recorded before the benchmark")
@@ -311,7 +395,9 @@ def main(argv=None):
         if args.command == "measure":
             if args.expected_graphics_sha256 is not None and args.metadata is None:
                 parser.error("--expected-graphics-sha256 requires --metadata")
-            report = analyze(args.timestamps, args.metadata, expected_graphics_sha256=args.expected_graphics_sha256)
+            report = analyze(args.timestamps, args.metadata,
+                             expected_graphics_sha256=args.expected_graphics_sha256,
+                             max_idle_age_ms=args.max_idle_age_ms, idle_csv=args.idle_csv)
         else:
             captures = {scene: getattr(args, scene.replace("-", "_")) for scene in SCENES
                         if getattr(args, scene.replace("-", "_")) is not None}

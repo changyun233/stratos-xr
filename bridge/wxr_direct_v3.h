@@ -22,8 +22,9 @@ extern "C" {
 #define WXR_DIRECT_V3_VERSION     3u
 #define WXR_DIRECT_V3_MAX_VIEWS   4u   /* 0,1 = peripheral (960x888); 2,3 = foveal (1440x1440) */
 #define WXR_DIRECT_V3_MAX_QUADS   4u
-#define WXR_DIRECT_V3_RING_SIZE   2u
-#define WXR_DIRECT_V3_MAX_FDS     12u
+#define WXR_DIRECT_V3_RING_SIZE     2u
+#define WXR_DIRECT_V3_MAX_RING_SIZE 3u
+#define WXR_DIRECT_V3_MAX_FDS       12u
 
 /* Default MSFS 2024 Quad-Views dimensions */
 #define WXR_QUAD_PERIPH_W         960u
@@ -55,16 +56,21 @@ enum {
     WXR_INTERP_QCOM_APPSW = 2u
 };
 
-/* AHardwareBuffer format constants (matches android/hardware_buffer.h) */
-#define WXR_AHB_FMT_R8G8B8A8_UNORM   1u
-#define WXR_AHB_FMT_R8G8B8X8_UNORM   2u
-#define WXR_AHB_FMT_D32_FLOAT        0x32u
+/* AHardwareBuffer format constants (exact match with <android/hardware_buffer.h>) */
+#define WXR_AHB_FMT_R8G8B8A8_UNORM       1u
+#define WXR_AHB_FMT_R8G8B8X8_UNORM       2u
+#define WXR_AHB_FMT_D16_UNORM            0x30u
+#define WXR_AHB_FMT_D24_UNORM            0x31u
+#define WXR_AHB_FMT_D24_UNORM_S8_UINT    0x32u
+#define WXR_AHB_FMT_D32_FLOAT            0x33u
+#define WXR_AHB_FMT_D32_FLOAT_S8_UINT    0x34u
 
 /* HELLO flags */
 #define WXR_HELLO_FLAG_QUAD_VIEWS    (1u << 0)
 #define WXR_HELLO_FLAG_DEPTH_INFO    (1u << 1)
 #define WXR_HELLO_FLAG_EYE_GAZE_SHM  (1u << 2)
 #define WXR_HELLO_FLAG_SYNC_FD       (1u << 3)
+#define WXR_HELLO_FLAG_TRIPLE_RING   (1u << 4)
 
 /* Header (16 bytes) */
 struct wxr_v3_msg_hdr {

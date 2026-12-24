@@ -7,6 +7,7 @@ case "${1:-window}" in
     focus) exe=StratosFocus.exe; report=window.txt ;;
     center-vr) exe=StratosCenterVR.exe; report=window.txt ;;
     toggle-vr) exe=StratosToggleVR.exe; report=window.txt ;;
+    press-start) exe=StratosPressStart.exe; report=window.txt ;;
     mirror-small) exe=StratosMirror.exe; report=mirror.txt ;;
     mirror-restore) exe=StratosRestore.exe; report=mirror.txt ;;
     sm67) exe=StratosSM67.exe; report=sm67.txt ;;
@@ -25,14 +26,14 @@ if [[ ${1:-window} == foreground ]]; then
     "${device[@]}" shell -T sh -es "$pid" < tools/android/window-focus.sh
     exit
 fi
-if [[ $exe == StratosCenterVR.exe || $exe == StratosToggleVR.exe || $exe == StratosMirror.exe || $exe == StratosRestore.exe ]]; then
+if [[ $exe == StratosCenterVR.exe || $exe == StratosToggleVR.exe || $exe == StratosPressStart.exe || $exe == StratosMirror.exe || $exe == StratosRestore.exe ]]; then
     "${device[@]}" "${app[@]}" sh -es <<'GUARD'
 cd files/imagefs/home
 test "$(readlink xuser)" = ./xuser-4
 test -f xuser-4/.stratos-ui-test
 cd xuser-4/.wine
 test "$(readlink dosdevices/d:)" = ../stratos-drive-d
-test -f drive_c/stratos-xr/vr/.verified
+test -f drive_c/stratos-xr/vr/.verified || test -f drive_c/stratos-xr/vr/.verified-stratos
 if ps -A -o NAME | grep -Eiq '(hello_xr|Handshake)[.]exe$'; then exit 1; fi
 GUARD
 fi
@@ -158,6 +159,7 @@ cat "$base/$3"
 if test "$2" = StratosFocus.exe; then grep -qx gameFocused=yes "$base/$3" || exit 1; fi
 if test "$2" = StratosCenterVR.exe; then grep -q '^Shift sent' "$base/$3" || exit 1; fi
 if test "$2" = StratosToggleVR.exe; then grep -q '^Ctrl+Tab sent' "$base/$3" || exit 1; fi
+if test "$2" = StratosPressStart.exe; then grep -q '^Start sent' "$base/$3" || exit 1; fi
 test -s "$base/$3"
 exit "$result"
 DEVICE

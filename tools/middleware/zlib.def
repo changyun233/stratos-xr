@@ -1,0 +1,96 @@
+LIBRARY zlib.dll
+EXPORTS
+    adler32
+    adler32_combine
+    adler32_z
+    compress
+    compress2
+    compressBound
+    crc32
+    crc32_combine
+    crc32_z
+    deflate
+    deflateBound
+    deflateCopy
+    deflateEnd
+    deflateInit2_
+    deflateInit_
+    deflateParams
+    deflatePending
+    deflatePrime
+    deflateReset
+    deflateResetKeep
+    deflateSetDictionary
+    deflateSetHeader
+    deflateTune
+    get_crc_table
+    inflate
+    inflateCodesUsed
+    inflateCopy
+    inflateEnd
+    inflateGetDictionary
+    inflateGetHeader
+    inflateInit2_
+    inflateInit_
+    inflateMark
+    inflatePrime
+    inflateReset
+    inflateReset2
+    inflateResetKeep
+    inflateSetDictionary
+    inflateSync
+    inflateSyncPoint
+    inflateUndermine
+    inflateValidate
+    uncompress
+    uncompress2
+    zError
+    zlibCompileFlags
+    zlibVersion
+    z_adler32 = adler32
+    z_adler32_combine = adler32_combine
+    z_adler32_z = adler32_z
+    z_compress = compress
+    z_compress2 = compress2
+    z_compressBound = compressBound
+    z_crc32 = crc32
+    z_crc32_combine = crc32_combine
+    z_crc32_z = crc32_z
+    z_deflate = deflate
+    z_deflateBound = deflateBound
+    z_deflateCopy = deflateCopy
+    z_deflateEnd = deflateEnd
+    z_deflateInit2_ = deflateInit2_
+    z_deflateInit_ = deflateInit_
+    z_deflateParams = deflateParams
+    z_deflatePending = deflatePending
+    z_deflatePrime = deflatePrime
+    z_deflateReset = deflateReset
+    z_deflateResetKeep = deflateResetKeep
+    z_deflateSetDictionary = deflateSetDictionary
+    z_deflateSetHeader = deflateSetHeader
+    z_deflateTune = deflateTune
+    z_get_crc_table = get_crc_table
+    z_inflate = inflate
+    z_inflateCodesUsed = inflateCodesUsed
+    z_inflateCopy = inflateCopy
+    z_inflateEnd = inflateEnd
+    z_inflateGetDictionary = inflateGetDictionary
+    z_inflateGetHeader = inflateGetHeader
+    z_inflateInit2_ = inflateInit2_
+    z_inflateInit_ = inflateInit_
+    z_inflateMark = inflateMark
+    z_inflatePrime = inflatePrime
+    z_inflateReset = inflateReset
+    z_inflateReset2 = inflateReset2
+    z_inflateResetKeep = inflateResetKeep
+    z_inflateSetDictionary = inflateSetDictionary
+    z_inflateSync = inflateSync
+    z_inflateSyncPoint = inflateSyncPoint
+    z_inflateUndermine = inflateUndermine
+    z_inflateValidate = inflateValidate
+    z_uncompress = uncompress
+    z_uncompress2 = uncompress2
+    z_zError = zError
+    z_zlibCompileFlags = zlibCompileFlags
+    z_zlibVersion = zlibVersion

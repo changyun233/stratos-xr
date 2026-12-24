@@ -182,16 +182,18 @@ def require_gpu_queue(gpu_queue, wsi, pace, *, alloc_stats=False, blit_timing=Fa
 def shortcut(original, *, wsi=False, pace=False, alloc_stats=False, gpu_queue=False, memory_trace=False, four_images=False,
              blit_timing=False, profiled=False, prefer_sysmem=False, cache_stats=False, link_stats=False,
              fex_collect=None, scratch_stats=False, cmdpool_trim=None, texture_shadow=False, boot_30hz=False,
-             profile_stats=False, private_exec=False):
+             profile_stats=False, private_exec=False, tso_relaxed=False, oryon_10x=False, jsc_baseline=False):
     require_scratch_experiment(cmdpool_trim, texture_shadow, scratch_stats, fex_collect=fex_collect,
                                cache_stats=cache_stats, link_stats=link_stats, memory_trace=memory_trace)
     require_scratch_stats(scratch_stats, alloc_stats, wsi, pace, gpu_queue=gpu_queue, blit_timing=blit_timing,
                           four_images=four_images, profiled=profiled, prefer_sysmem=prefer_sysmem)
     if private_exec and not profile_stats:
         raise ValueError("Private execution cache requires profiling")
-    if profile_stats and (fex_collect is not None or cache_stats or link_stats):
+    if jsc_baseline and not (private_exec or oryon_10x):
+        raise ValueError("--jsc-baseline requires --fex-private-exec or --fex-oryon-10x")
+    if (profile_stats or oryon_10x) and (fex_collect is not None or cache_stats or link_stats):
         raise ValueError("Select one FEX build")
-    if fex_collect is not None and (fex_collect not in ("control", "exit") or cache_stats or link_stats):
+    if fex_collect is not None and (fex_collect not in ("control", "exit") or cache_stats or link_stats or oryon_10x):
         raise ValueError("Select one FEX build and a supported collection mode")
     require_prefer_sysmem(prefer_sysmem, profiled=profiled, gpu_queue=gpu_queue, alloc_stats=alloc_stats)
     require_gpu_queue(gpu_queue, wsi, pace, alloc_stats=alloc_stats, blit_timing=blit_timing,
@@ -239,10 +241,18 @@ def shortcut(original, *, wsi=False, pace=False, alloc_stats=False, gpu_queue=Fa
         trace += b" STRATOS_FEX_CACHE_STATS=1"
     if link_stats:
         trace += b" STRATOS_FEX_LINK_STATS=1"
-    if profile_stats:
+    if profile_stats or oryon_10x:
         trace += b" " + PROFILE_ENV + b"=1"
-    if private_exec:
+    if private_exec or oryon_10x:
         trace += b" " + EXEC_ENV + b"=1"
+    tso_keys = {b"FEX_TSOENABLED", b"FEX_VECTORTSOENABLED", b"FEX_MEMCPYSETTSOENABLED",
+                b"FEX_HALFBARRIERTSOENABLED", b"FEX_VOLATILEMETADATA"}
+    if tso_relaxed:
+        trace += (b" FEX_TSOENABLED=0 FEX_VECTORTSOENABLED=0 FEX_MEMCPYSETTSOENABLED=0"
+                  b" FEX_HALFBARRIERTSOENABLED=0 FEX_VOLATILEMETADATA=1")
+    if jsc_baseline:
+        trace += (b" JSC_useLLInt=true JSC_useJIT=true JSC_useDFGJIT=false JSC_useFTLJIT=false"
+                  b" JSC_useRegExpJIT=false JSC_useConcurrentJIT=false JSC_useConcurrentGC=false")
     if fex_collect is not None:
         trace += b" " + FEX_COLLECT_ENV + (b"=1" if fex_collect == "exit" else b"=0")
     if four_images:
@@ -254,7 +264,12 @@ def shortcut(original, *, wsi=False, pace=False, alloc_stats=False, gpu_queue=Fa
         if not wsi:
             raise ValueError("Blit timestamps require WSI request tracking")
         trace += b" VKD3D_WINDOW_BLIT_TIMING=1"
-    launch_env = env
+    launch_fields = fields
+    if tso_relaxed:
+        launch_fields = [f for f in launch_fields if f.partition(b"=")[0].upper() not in tso_keys]
+    if jsc_baseline:
+        launch_fields = [f for f in launch_fields if not f.partition(b"=")[0].upper().startswith(b"JSC_")]
+    launch_env = b"envVars=" + b" ".join(launch_fields)
     expected = b"VKD3D_CONFIG=no_upload_hvv"
     if memory_trace or blit_timing:
         if (expected not in fields or b"VKD3D_DEBUG=info" not in fields or
@@ -262,7 +277,7 @@ def shortcut(original, *, wsi=False, pace=False, alloc_stats=False, gpu_queue=Fa
             raise ValueError("Expected the existing private vkd3d budget and log settings")
     if memory_trace:
         launch_env = re.sub(rb"(?<!\S)" + expected + rb"(?=\s|$)",
-                            expected + b",log_memory_budget", env[8:])
+                            expected + b",log_memory_budget", launch_env[8:])
         launch_env = b"envVars=" + launch_env
     updates = {b"screenSize=1280x720": b"screenSize=1920x1080",
                env: launch_env + b" VKD3D_WINDOW_PRESENT=1" + trace}
@@ -364,10 +379,10 @@ def alternate(name, *, diagnostic=False, pace=False, alloc_stats=False, scratch_
     return data, "|".join(sorted(accepted))
 
 
-def fex_mode(lifetime, helper_mib, cache_stats=False, link_stats=False, l1_layout=False, fex_collect=None, *, core_lto=False, profile_stats=False, profile_causes=False, private_exec=False):
+def fex_mode(lifetime, helper_mib, cache_stats=False, link_stats=False, l1_layout=False, fex_collect=None, *, core_lto=False, profile_stats=False, profile_causes=False, private_exec=False, oryon_10x=False):
     if fex_collect not in (None, "control", "exit"):
         raise ValueError("Unsupported FEX collection mode")
-    variants = [(private_exec, "private-exec"), (profile_causes, "profile-causes"), (profile_stats, "profile-stats"), (core_lto, "core-lto"), (lifetime, "lifetime"), (cache_stats, "cache-stats"), (link_stats, "link-stats"),
+    variants = [(oryon_10x, "oryon-10x"), (private_exec, "private-exec"), (profile_causes, "profile-causes"), (profile_stats, "profile-stats"), (core_lto, "core-lto"), (lifetime, "lifetime"), (cache_stats, "cache-stats"), (link_stats, "link-stats"),
                 (l1_layout, "l1-layout"), (helper_mib is not None, "helper"), (fex_collect is not None, "collect")]
     selected = [mode for enabled, mode in variants if enabled]
     if len(selected) > 1 or (helper_mib is not None and (type(helper_mib) is not int or helper_mib not in (32, 64))):
@@ -376,7 +391,7 @@ def fex_mode(lifetime, helper_mib, cache_stats=False, link_stats=False, l1_layou
 
 
 def install(*, wsi=False, pace=False, control=False, alloc_stats=False, scratch_stats=False,
-            gpu_queue=False, fex_lifetime=False, core_lto=False, profile_stats=False, profile_causes=False, private_exec=False, helper_mib=None,
+            gpu_queue=False, fex_lifetime=False, core_lto=False, profile_stats=False, profile_causes=False, private_exec=False, oryon_10x=False, helper_mib=None,
             cache_stats=False, link_stats=False, l1_layout=False, pace_2816=False, pace_tail=False, fex_collect=None,
             cmdpool_trim=None, texture_shadow=False):
     require_scratch_experiment(cmdpool_trim, texture_shadow, scratch_stats, fex_lifetime=fex_lifetime,
@@ -387,9 +402,10 @@ def install(*, wsi=False, pace=False, control=False, alloc_stats=False, scratch_
     require_gpu_queue(gpu_queue, wsi, pace, alloc_stats=alloc_stats, control=control)
     require_alloc_stats(alloc_stats, wsi, pace, control, pace_2816=pace_2816, pace_tail=pace_tail)
     mode = fex_mode(fex_lifetime, helper_mib, cache_stats, link_stats, l1_layout, fex_collect,
-                    core_lto=core_lto, profile_stats=profile_stats, profile_causes=profile_causes, private_exec=private_exec)
+                    core_lto=core_lto, profile_stats=profile_stats, profile_causes=profile_causes, private_exec=private_exec,
+                    oryon_10x=oryon_10x)
     check_build(mode)
-    profile_stats = mode in ("profile-stats", "profile-causes", "private-exec")
+    profile_stats = mode in ("profile-stats", "profile-causes", "private-exec", "oryon-10x")
     files = {name: alternate(name, diagnostic=wsi or control, pace=pace, alloc_stats=alloc_stats, scratch_stats=scratch_stats,
                              gpu_queue=gpu_queue, pace_2816=pace_2816, pace_tail=pace_tail, cmdpool_trim=cmdpool_trim,
                              texture_shadow=texture_shadow)
@@ -553,9 +569,52 @@ mv {path} "$dest/"
 """)
 
 
+def stage_library(path, data):
+    """Atomically (re)place a private native library and verify its SHA-256 on the device."""
+    private(f"""
+test ! -L {path}
+tmp=$(mktemp {BASE}/stage.XXXXXX)
+cat >"$tmp"
+test "$(sha256sum "$tmp" | cut -d' ' -f1)" = {sha(data)}
+chmod 700 "$tmp"
+mv -f "$tmp" {path}
+test -f {path} && test ! -L {path} && test "$(sha256sum {path} | cut -d' ' -f1)" = {sha(data)}
+""", data)
+
+
+def remote_library(name, data):
+    """Stage a native library under C:\\stratos-xr and return its absolute app-private path."""
+    rel = f"{BASE}/{name}"
+    stage_library(rel, data)
+    app = private(f"test ! -L {rel} && test -f {rel} && test \"$(sha256sum {rel} | cut -c1-64)\" = {sha(data)} && pwd").decode().strip()
+    if not app.startswith("/") or any(c.isspace() for c in app):
+        raise ValueError("Unexpected application directory")
+    return f"{app}/{rel}"
+
+
+def ahb_activate(entry, remote_path):
+    """Append the Turnip AHB enabler to LD_PRELOAD and set STRATOS_XR_AHB=1 for this launch."""
+    if not remote_path.startswith("/") or any(c.isspace() for c in remote_path):
+        raise ValueError("Invalid remote library path")
+    rows = [row for row in entry.splitlines() if row.lstrip().startswith(b"envVars=")]
+    if len(rows) != 1 or not rows[0].startswith(b"envVars=") or b"STRATOS_XR_AHB" in entry:
+        raise ValueError("Unexpected or conflicting Turnip AHB shortcut")
+    parts, preload = [], False
+    for part in rows[0][len(b"envVars="):].split():
+        if part.startswith(b"LD_PRELOAD="):
+            preload = True
+            if remote_path.encode() not in part[len(b"LD_PRELOAD="):].split(b":"):
+                part += b":" + remote_path.encode()
+        parts.append(part)
+    if not preload:
+        parts.append(b"LD_PRELOAD=" + remote_path.encode())
+    parts.append(b"STRATOS_XR_AHB=1")
+    return entry.replace(rows[0], b"envVars=" + b" ".join(parts), 1)
+
+
 def launch(*, wsi=False, pace=False, control=False, alloc_stats=False, scratch_stats=False,
-           gpu_queue=False, sync_normal=False, conversion_trace=False,
-           conversion_meta=False, heap_sample=False, memory_trace=False, gpu_color=False, fex_lifetime=False, core_lto=False, profile_stats=False, profile_causes=False, private_exec=False, steam_tray=False, boot_30hz=False,
+           gpu_queue=False, sync_normal=False, conversion_trace=False, mf_pool=False,
+           conversion_meta=False, heap_sample=False, memory_trace=False, gpu_color=False, fex_lifetime=False, core_lto=False, profile_stats=False, profile_causes=False, private_exec=False, oryon_10x=False, tso_relaxed=False, jsc_baseline=False, vfs_cache=False, boot_video_freeze=False, stratos_ahb=False, steam_tray=False, boot_30hz=False,
            helper_mib=None, four_images=False, blit_timing=False, profiled=False, cache_stats=False, link_stats=False,
            l1_layout=False, tray_clock=False, prefer_sysmem=False, pace_2816=False, pace_tail=False, fex_collect=None,
            cmdpool_trim=None, texture_shadow=False):
@@ -563,6 +622,12 @@ def launch(*, wsi=False, pace=False, control=False, alloc_stats=False, scratch_s
                                fex_collect=fex_collect, helper_mib=helper_mib, cache_stats=cache_stats,
                                link_stats=link_stats, l1_layout=l1_layout, memory_trace=memory_trace,
                                conversion_trace=conversion_trace, heap_sample=heap_sample, tray_clock=tray_clock)
+    if boot_video_freeze and mf_pool:
+        raise ValueError("--boot-video-freeze conflicts with --mf-pool")
+    if jsc_baseline and not (private_exec or oryon_10x):
+        raise ValueError("--jsc-baseline requires --fex-private-exec or --fex-oryon-10x")
+    if mf_pool and not (gpu_color and conversion_meta and steam_tray):
+        raise ValueError("The media pool trial requires hardware color conversion, metadata and the tray")
     if boot_30hz and (not (wsi and pace and conversion_meta and gpu_color) or four_images or sync_normal):
         raise ValueError("Boot rate experiment requires --pace --wsi --conversion-meta --gpu-color and normal image count")
     if heap_sample and (not conversion_meta or not gpu_color or conversion_trace):
@@ -581,9 +646,10 @@ def launch(*, wsi=False, pace=False, control=False, alloc_stats=False, scratch_s
     else:
         from window_hwvideo import prepare
     mode = fex_mode(fex_lifetime, helper_mib, cache_stats, link_stats, l1_layout, fex_collect,
-                    core_lto=core_lto, profile_stats=profile_stats, profile_causes=profile_causes, private_exec=private_exec)
+                    core_lto=core_lto, profile_stats=profile_stats, profile_causes=profile_causes, private_exec=private_exec,
+                    oryon_10x=oryon_10x)
     check_build(mode)
-    profile_stats = mode in ("profile-stats", "profile-causes", "private-exec")
+    profile_stats = mode in ("profile-stats", "profile-causes", "private-exec", "oryon-10x")
     base = private(f"cat {ENTRY}")
     original = private("cat " + DESKTOP + "StratosView.desktop")
     if base != shortcut(original):
@@ -607,6 +673,7 @@ def launch(*, wsi=False, pace=False, control=False, alloc_stats=False, scratch_s
     instance = shortcut(original, wsi=wsi, pace=pace, boot_30hz=boot_30hz, alloc_stats=alloc_stats, gpu_queue=gpu_queue, memory_trace=memory_trace,
                         four_images=four_images, blit_timing=blit_timing, profiled=profiled, prefer_sysmem=prefer_sysmem,
                         cache_stats=cache_stats, link_stats=link_stats, fex_collect=fex_collect, profile_stats=profile_stats, private_exec=private_exec,
+                        tso_relaxed=tso_relaxed, oryon_10x=oryon_10x, jsc_baseline=jsc_baseline,
                         scratch_stats=scratch_stats, cmdpool_trim=cmdpool_trim, texture_shadow=texture_shadow)
     if helper_mib is not None:
         instance = helper_profile(instance, helper_mib)
@@ -614,6 +681,31 @@ def launch(*, wsi=False, pace=False, control=False, alloc_stats=False, scratch_s
         archive_cache_stats()
     if steam_tray:
         instance = tray_launcher(instance, clock=tray_clock)
+    if mf_pool:
+        if __package__:
+            from .window_mf_pool import activate
+        else:
+            from window_mf_pool import activate
+        instance = activate(instance)
+    if boot_video_freeze:
+        if __package__:
+            from .window_mf_freeze import activate as activate_freeze
+        else:
+            from window_mf_freeze import activate as activate_freeze
+        instance = activate_freeze(instance)
+    if vfs_cache:
+        if __package__:
+            from . import window_vfs_cache as vfs_mod
+        else:
+            import window_vfs_cache as vfs_mod
+        if not vfs_mod.SO.is_file():
+            raise ValueError(f"Missing {vfs_mod.SO}; run python3 -B scripts/window_vfs_cache.py build first")
+        instance = vfs_mod.activate(instance, remote_library("libstratos_vfs_cache.so", vfs_mod.SO.read_bytes()))
+    if stratos_ahb:
+        ahb_so = ROOT / "build/turnip-ahb/libstratos_turnip_ahb.so"
+        if not ahb_so.is_file():
+            raise ValueError(f"Missing {ahb_so}; run scripts/build-turnip-ahb-enabler.sh first")
+        instance = ahb_activate(instance, remote_library("libstratos_turnip_ahb.so", ahb_so.read_bytes()))
     if sync_normal:
         field = private(f"""test ! -L {HOME}/.container
 grep -oE '"graphicsDriverConfig" *: *"[^"]*"' {HOME}/.container""").strip()
@@ -626,6 +718,8 @@ grep -oE '"graphicsDriverConfig" *: *"[^"]*"' {HOME}/.container""").strip()
         video_options["gpu_color"] = True
     if heap_sample:
         video_options["heap_sample"] = True
+    if boot_video_freeze:
+        video_options["boot_video_freeze"] = True
     entry, name = prepare(instance, conversion_trace=conversion_trace, conversion_meta=conversion_meta,
                           **video_options)
     directory = private(f"""
@@ -700,6 +794,8 @@ if __name__ == "__main__":
     fex_options = parser.add_mutually_exclusive_group()
     fex_options.add_argument("--helper-mib", type=int, choices=(32, 64),
                              help="require the helper FEX build and set the WebHelper JIT size target")
+    fex_options.add_argument("--fex-oryon-10x", dest="oryon_10x", action="store_true",
+                             help="require the oryon-10x FEX build and enable STRATOS_FEX_EXEC_PAGES=1")
     fex_options.add_argument("--fex-private-exec", dest="private_exec", action="store_true",
                              help="test private execution-page invalidation with extended aggregate counters")
     fex_options.add_argument("--fex-profile-causes", dest="profile_causes", action="store_true",
@@ -721,6 +817,18 @@ if __name__ == "__main__":
     timing.add_argument("--control", action="store_true", help="use the same WSI build without queue timing")
     parser.add_argument("--sync-normal", action="store_true",
                         help="launch once with the Winlator Normal frame sync policy")
+    parser.add_argument("--mf-pool", action="store_true",
+                        help="Use the verified private 4K Wine media pool for this launch")
+    parser.add_argument("--tso-relaxed", action="store_true",
+                        help="Disable FEX TSO barriers and enable VolatileMetadata=1 (Oryon Gen3)")
+    parser.add_argument("--jsc-baseline", action="store_true",
+                        help="Enable Coherent GT JSC Baseline JIT (DFG/FTL off); requires --fex-private-exec or --fex-oryon-10x")
+    parser.add_argument("--stratos-ahb", action="store_true",
+                        help="Stage and preload libstratos_turnip_ahb.so (STRATOS_XR_AHB=1) for this launch")
+    parser.add_argument("--vfs-cache", action="store_true",
+                        help="Preload libstratos_vfs_cache.so with STRATOS_VFS_CACHE=1 for read-only MSFS packages")
+    parser.add_argument("--boot-video-freeze", action="store_true",
+                        help="Freeze 4K loading video after frame #1 via stratosmffreeze (conflicts with --mf-pool)")
     parser.add_argument("--gpu-color", action="store_true",
                         help="use the verified Adreno raw color filter in a new private profile")
     parser.add_argument("--steam-tray", action="store_true",
@@ -747,6 +855,13 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.boot_30hz and (sys.argv[1:].count("--boot-30hz") != 1 or args.action != "launch"):
         parser.error("--boot-30hz requires its full option name once with launch")
+    if args.boot_video_freeze and args.mf_pool:
+        parser.error("--boot-video-freeze conflicts with --mf-pool")
+    if args.jsc_baseline and not (args.private_exec or args.oryon_10x):
+        parser.error("--jsc-baseline requires --fex-private-exec or --fex-oryon-10x")
+    if args.mf_pool and (args.action != "launch" or sys.argv[1:].count("--mf-pool") != 1
+                         or not (args.gpu_color and args.conversion_meta and args.steam_tray)):
+        parser.error("--mf-pool requires launch --gpu-color --conversion-meta --steam-tray")
     if args.private_exec and (sys.argv[1:].count("--fex-private-exec") != 1 or args.action not in ("install", "launch")):
         parser.error("--fex-private-exec requires its full option name once with install or launch")
     if args.profile_causes and (sys.argv[1:].count("--fex-profile-causes") != 1 or args.action not in ("install", "launch")):
@@ -817,6 +932,8 @@ if __name__ == "__main__":
         parser.error("--blit-timing requires launch --wsi")
     if args.four_images and args.action != "launch":
         parser.error("--four-images only applies to launch")
+    if args.action != "launch" and any((args.stratos_ahb, args.vfs_cache, args.boot_video_freeze)):
+        parser.error("--stratos-ahb, --vfs-cache and --boot-video-freeze only apply to launch")
     if args.action != "launch" and any((args.sync_normal, args.conversion_trace, args.conversion_meta,
                                         args.memory_trace, args.gpu_color, args.steam_tray)):
         parser.error("sync, conversion, tray and memory options only apply to launch")
@@ -828,13 +945,15 @@ if __name__ == "__main__":
         if args.action == "launch":
             launch(wsi=args.wsi, pace=args.pace, control=args.control, alloc_stats=args.alloc_stats,
                    scratch_stats=args.scratch_stats, gpu_queue=args.gpu_queue,
-                   sync_normal=args.sync_normal, pace_2816=args.pace_2816, pace_tail=args.pace_tail,
+                   sync_normal=args.sync_normal, pace_2816=args.pace_2816, pace_tail=args.pace_tail, mf_pool=args.mf_pool,
                    conversion_trace=args.conversion_trace, conversion_meta=args.conversion_meta, heap_sample=args.heap_sample,
                    memory_trace=args.memory_trace, gpu_color=args.gpu_color, fex_lifetime=args.fex_lifetime,
                    steam_tray=args.steam_tray, boot_30hz=args.boot_30hz, helper_mib=args.helper_mib, four_images=args.four_images,
                    blit_timing=args.blit_timing, profiled=args.turnip_profiled, prefer_sysmem=args.turnip_prefer_sysmem, cache_stats=args.cache_stats,
                    link_stats=args.link_stats, l1_layout=args.l1_layout, tray_clock=args.tray_clock,
                    fex_collect=args.fex_collect, core_lto=args.core_lto, profile_stats=args.profile_stats, profile_causes=args.profile_causes, private_exec=args.private_exec,
+                   oryon_10x=args.oryon_10x, tso_relaxed=args.tso_relaxed, jsc_baseline=args.jsc_baseline,
+                   vfs_cache=args.vfs_cache, boot_video_freeze=args.boot_video_freeze, stratos_ahb=args.stratos_ahb,
                    cmdpool_trim=args.cmdpool_trim, texture_shadow=args.texture_shadow)
         elif args.action == "install":
             install(wsi=args.wsi, pace=args.pace, control=args.control, alloc_stats=args.alloc_stats,
@@ -842,6 +961,7 @@ if __name__ == "__main__":
                     fex_lifetime=args.fex_lifetime, helper_mib=args.helper_mib, cache_stats=args.cache_stats,
                     link_stats=args.link_stats, l1_layout=args.l1_layout, pace_2816=args.pace_2816, pace_tail=args.pace_tail,
                     fex_collect=args.fex_collect, core_lto=args.core_lto, profile_stats=args.profile_stats, profile_causes=args.profile_causes, private_exec=args.private_exec,
+                    oryon_10x=args.oryon_10x,
                     cmdpool_trim=args.cmdpool_trim, texture_shadow=args.texture_shadow)
         else:
             actions[args.action]()

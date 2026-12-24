@@ -1,0 +1,110 @@
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -3025,6 +3025,21 @@
+ }
+ 
+ 
++
++static BOOLEAN is_stratos_ro_package_dir( const char *unix_name )
++{
++    const char *env;
++    static const char *const markers[] = {
++        "/MSFS2024/", "/Packages/", "/Official/", "/StreamedPackages/"
++    };
++    unsigned int i;
++    if (!(env = getenv( "STRATOS_VFS_CACHE" )) || env[0] != '1' || env[1]) return FALSE;
++    if (!unix_name || strstr( unix_name, "/../" )) return FALSE;
++    for (i = 0; i < ARRAY_SIZE( markers ); i++)
++        if (strstr( unix_name, markers[i] )) return TRUE;
++    return FALSE;
++}
++
+ /***********************************************************************
+  *           find_file_in_dir
+  *
+@@ -3033,7 +3048,7 @@
+  * There must be at least MAX_DIR_ENTRY_LEN+2 chars available at pos.
+  */
+ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const WCHAR *name, int length,
+-                                  BOOLEAN check_case )
++                                  BOOLEAN check_case, BOOLEAN *skip_reparse_out )
+ {
+     WCHAR buffer[MAX_DIR_ENTRY_LEN];
+     BOOLEAN is_name_8_dot_3;
+@@ -3122,10 +3137,20 @@
+         return errno_to_status( errno );
+     }
+ 
+-    unix_name[pos - 1] = '/';
+-    while ((de = readdir( dir )))
+-    {
+-        ret = ntdll_umbstowcs( de->d_name, strlen(de->d_name), buffer, MAX_DIR_ENTRY_LEN );
++    {
++        BOOLEAN ro_pkg = skip_reparse_out && is_stratos_ro_package_dir( unix_name );
++        BOOLEAN marker_possible = !ro_pkg;
++        int prev_errno = errno;
++        unix_name[pos - 1] = '/';
++        while ((errno = 0, de = readdir( dir )))
++        {
++            if (ro_pkg && !marker_possible)
++            {
++                const unsigned char *q;
++                for (q = (const unsigned char *)de->d_name; *q; q++)
++                    if (*q >= 128 || *q == '?') { marker_possible = TRUE; break; }
++            }
++            ret = ntdll_umbstowcs( de->d_name, strlen(de->d_name), buffer, MAX_DIR_ENTRY_LEN );
+         if (ret == length && !wcsnicmp( buffer, name, ret ))
+         {
+             strcpy( unix_name + pos, de->d_name );
+@@ -3146,6 +3171,10 @@
+                 return STATUS_SUCCESS;
+             }
+         }
++        }
++        if (errno) marker_possible = TRUE;
++        errno = prev_errno;
++        if (skip_reparse_out && ro_pkg && !marker_possible) *skip_reparse_out = TRUE;
+     }
+     closedir( dir );
+ 
+@@ -3765,10 +3794,14 @@
+             unix_name = *buffer = new_name;
+         }
+ 
+-        status = find_file_in_dir( root_fd, unix_name, pos, name, end - name, is_unix );
+-
+-        /* try to resolve it as a reparse point */
+-        if (status == STATUS_OBJECT_NAME_NOT_FOUND && (reparse_name = malloc( (end - name + 1) * sizeof(WCHAR) )))
++        {
++            BOOLEAN skip_reparse = FALSE;
++            status = find_file_in_dir( root_fd, unix_name, pos, name, end - name, is_unix, &skip_reparse );
++
++            /* In immutable read-only MSFS package dirs with no '?' or non-ASCII entry,
++             * skip the second directory enumeration for the literal '?' reparse marker. */
++            if (status == STATUS_OBJECT_NAME_NOT_FOUND && !skip_reparse &&
++                (reparse_name = malloc( (end - name + 1) * sizeof(WCHAR) )))
+         {
+             int reparse_fd;
+ 
+@@ -3777,11 +3810,11 @@
+ 
+             if (!name_len && open_reparse)
+             {
+-                status = find_file_in_dir( root_fd, unix_name, pos, reparse_name, end - name + 1, is_unix );
++                status = find_file_in_dir( root_fd, unix_name, pos, reparse_name, end - name + 1, is_unix, NULL );
+             }
+             else
+             {
+-                if (!find_file_in_dir( root_fd, unix_name, pos, reparse_name, end - name + 1, is_unix )
++                if (!find_file_in_dir( root_fd, unix_name, pos, reparse_name, end - name + 1, is_unix, NULL )
+                     && (reparse_fd = openat( root_fd, unix_name, O_RDONLY )) >= 0)
+                 {
+                     status = resolve_reparse_point( reparse_fd, root_fd, attr, nt_name, nt_pos, next - name, buffer,
+@@ -3792,6 +3825,7 @@
+                 }
+             }
+             free( reparse_name );
++        }
+         }
+ 
+         /* if this is the last element, not finding it is not necessarily fatal */

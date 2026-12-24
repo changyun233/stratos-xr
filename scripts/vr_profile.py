@@ -28,19 +28,33 @@ fi
 '''
 
 
-def low_profile(raw, *, light_mirror=False):
+def low_profile(raw, *, light_mirror=False, quad_10x=False, target_fps_vr=None):
     """Use version 66's actual low defaults. Leave desktop and package paths intact."""
     if not raw.startswith(b"Version 66\n") and not raw.startswith(b"Version 66\r\n"):
         raise ValueError("Unrecognized UserCfg version")
+    if target_fps_vr is not None and not (18 <= int(target_fps_vr) <= 120):
+        raise ValueError("Invalid TargetFrameRateVR")
     output = []
     stack = []
     low = {}
     changed = set()
-    video = {b"PrimaryScalingVR": b"0.750000", b"TargetFrameRateVR": b"36",
+    seen_sections = set()
+    fps_vr = str(int(target_fps_vr if target_fps_vr is not None else 36)).encode("ascii")
+    video = {b"PrimaryScalingVR": b"0.750000", b"TargetFrameRateVR": fps_vr,
              b"DynamicSettingsVR": b"1"}
-    if light_mirror:
+    if light_mirror or quad_10x:
         # This affects the desktop loading screen before the game enters VR.
-        video.update({b"PrimaryScaling": b"0.700000", b"HDR10": b"0", b"TargetFrameRate": b"24"})
+        video.update({b"PrimaryScaling": b"0.700000",
+                      b"HDR10": b"0",
+                      b"TargetFrameRate": b"24"})
+    if quad_10x:
+        # Enable native Quad-Views eye-tracked foveated rendering + temporal TAA upscaling in VR.
+        video.update({
+            b"FoveatedRendering": b"1",
+            b"FoveatedRenderingScale": b"0.500000",
+            b"AntiAliasingVR": b"TAA",
+            b"PrimaryScalingVR": b"0.670000",
+        })
     for line in raw.splitlines(keepends=True):
         key = line.strip()
         if key.startswith(b"{"):
@@ -58,15 +72,27 @@ def low_profile(raw, *, light_mirror=False):
                 if stack == [b"Video"] and field in video:
                     new = video[field]
                 elif stack[0] == b"Graphics":
-                    low[path] = value
+                    if quad_10x and path == (b"OffscreenTerrainPreCaching", b"Quality"):
+                        new = b"0"
+                        low[path] = new
+                    elif quad_10x and path == (b"VolumetricClouds", b"Quality"):
+                        new = b"0"
+                        low[path] = new
+                    else:
+                        low[path] = value
                 elif stack[0] == b"GraphicsVR":
                     if path == (b"Preset",):
                         new = b"VRLow"
+                    elif quad_10x and path in ((b"OffscreenTerrainPreCaching", b"Quality"),
+                                               (b"VolumetricClouds", b"Quality")):
+                        new = b"0"
                     elif path in low and len(path) > 1:
                         new = low[path]
                 if new is not None:
-                    if path in changed:
+                    full_path = tuple(stack) + (field,)
+                    if full_path in seen_sections:
                         raise ValueError("Duplicate setting in profile")
+                    seen_sections.add(full_path)
                     changed.add(path)
                     line = m[1] + field + m[3] + new + m[5]
         output.append(line)
@@ -83,6 +109,10 @@ def main():
     parser.add_argument("action", choices=["check", "apply", "restore"])
     parser.add_argument("--light-mirror", action="store_true",
                         help="Also reduce 2D startup and mirror cost (70%% TAA, SDR, dynamic target 24)")
+    parser.add_argument("--quad-10x", action="store_true",
+                        help="Enable Quad-Views foveated rendering, VR FSR2, 50%% 2D mirror, and disable offscreen precache/clouds")
+    parser.add_argument("--target-fps-vr", type=int, default=None,
+                        help="Override TargetFrameRateVR (default 36 for 36->72Hz PTW/SpaceWarp, or 72 for uncapped test)")
     args = parser.parse_args()
 
     def device(cmd, data=None):
@@ -100,10 +130,12 @@ cmp "$cfg" "$backup"
         print("Original UserCfg restored. Previous copy kept.")
         return
     raw = device('cat "$cfg"')
-    profile = low_profile(raw, light_mirror=args.light_mirror)
+    profile = low_profile(raw, light_mirror=args.light_mirror,
+                          quad_10x=args.quad_10x, target_fps_vr=args.target_fps_vr)
     for line in raw.splitlines():
         if line.strip().split(maxsplit=1)[:1] in ([b"Preset"], [b"PrimaryScalingVR"], [b"TargetFrameRateVR"],
-                                                  [b"PrimaryScaling"], [b"HDR10"], [b"TargetFrameRate"]):
+                                                  [b"PrimaryScaling"], [b"HDR10"], [b"TargetFrameRate"],
+                                                  [b"FoveatedRendering"], [b"AntiAliasingVR"], [b"FSRModeVR"]):
             print(line.strip().decode("ascii"))
     if raw == profile:
         print("Low-load VR profile already active on disk")

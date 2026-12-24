@@ -53,11 +53,12 @@ public final class StratosSteamActivity extends Activity {
     private final Handler main = new Handler(Looper.getMainLooper());
     private ImageView image;
     private TextView status;
-    private File qr, transfer, shortcut;
+    private File qr, transfer, xboxTransfer, shortcut;
     private int container;
     private Thread worker;
     private volatile boolean cancelled;
     private boolean launched;
+    private boolean xboxResumed;
     private boolean immersive;
 
     @Override protected void onCreate(Bundle state) {
@@ -80,6 +81,7 @@ public final class StratosSteamActivity extends Activity {
         File drive = new File(getFilesDir(), "imagefs/home/xuser-" + container + "/.wine/drive_c");
         shortcut = new File(drive, "users/xuser/Desktop/StratosSteam.desktop");
         transfer = new File(drive, "stratos-xr/steam-session.bin");
+        xboxTransfer = new File(drive, "stratos-xr/xbox-session.bin");
         qr = new File(getCacheDir(), "stratos-qr.png");
         // Only the app-private launch request can authorize a saved session.
         File request = new File(getFilesDir(), "stratos-request-" + container);
@@ -98,6 +100,7 @@ public final class StratosSteamActivity extends Activity {
         sessions = new StratosSessionStore(this, container);
         qr.delete();
         transfer.delete();
+        xboxTransfer.delete();
         if (!"forget".equals(action) && (!shortcut.isFile() ||
                 !new File(drive, "stratos-xr/dockhost.exe").isFile())) {
             show("setup", "Steam launch profile missing.");
@@ -182,6 +185,7 @@ public final class StratosSteamActivity extends Activity {
             stage = "session";
             if ("forget".equals(action)) {
                 sessions.forget();
+                sessions.clearXboxGrant();
                 show("forgotten", "Saved Steam sign-in cleared on this headset.");
                 main.postDelayed(this::finish, 1200);
                 return;
@@ -197,7 +201,8 @@ public final class StratosSteamActivity extends Activity {
                     try {
                         if (cancelled) return;
                         stage = "handoff";
-                        writeOnce(grant);
+                        writeOnce(transfer, grant);
+                        resumeXboxGrant();
                         android.util.Log.i("StratosSteam", "session-resumed");
                         main.post(this::launch);
                         return;
@@ -294,7 +299,8 @@ public final class StratosSteamActivity extends Activity {
             ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
                     .put("MDOCK001".getBytes(StandardCharsets.US_ASCII)).putLong(id).putInt(APP_ID)
                     .putShort((short) account.length).putShort((short) token.length).put(account).put(token);
-            writeOnce(data);
+            writeOnce(transfer, data);
+            resumeXboxGrant();
             if (!cancelled) {
                 try {
                     sessions.save(data, expiry);
@@ -311,27 +317,46 @@ public final class StratosSteamActivity extends Activity {
         }
     }
 
-    private void writeOnce(byte[] data) throws IOException {
+    private void resumeXboxGrant() {
+        byte[] xbox = null;
+        try {
+            xbox = sessions.loadXboxGrant();
+            if (xbox != null && !cancelled) {
+                writeOnce(xboxTransfer, xbox);
+                xboxResumed = true;
+                android.util.Log.i("StratosSteam", "xbox-session-resumed");
+            }
+        } catch (Exception unavailable) {
+            android.util.Log.i("StratosSteam", "xbox-session-unavailable");
+        } finally {
+            if (xbox != null) Arrays.fill(xbox, (byte) 0);
+        }
+    }
+
+    private void writeOnce(File target, byte[] data) throws IOException {
         try (java.io.OutputStream out = java.nio.channels.Channels.newOutputStream(
-                Files.newByteChannel(transfer.toPath(), EnumSet.of(java.nio.file.StandardOpenOption.WRITE,
+                Files.newByteChannel(target.toPath(), EnumSet.of(java.nio.file.StandardOpenOption.WRITE,
                         java.nio.file.StandardOpenOption.CREATE_NEW),
                         java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
                                 java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"))))) {
             out.write(data);
         } catch (IOException e) {
-            transfer.delete();
+            target.delete();
             throw e;
         }
     }
 
     private void launch() {
-        if (cancelled) { transfer.delete(); return; }
-        show("launch", "Steam  ·  Starting Microsoft Flight Simulator 2024…");
+        if (cancelled) { transfer.delete(); xboxTransfer.delete(); return; }
+        show("launch", "Steam  \u00b7  Starting Microsoft Flight Simulator 2024\u2026");
         main.postDelayed(transfer::delete, 60000);
-        startActivity(new Intent(this, immersive ? Pico.class : XServerDisplayActivity.class)
+        main.postDelayed(xboxTransfer::delete, 60000);
+        Intent intent = new Intent(this, immersive ? Pico.class : XServerDisplayActivity.class)
                 .putExtra("container_id", container)
                 .putExtra("shortcut_path", shortcut.getAbsolutePath())
-                .putExtra("shortcut_name", "StratosSteam"));
+                .putExtra("shortcut_name", "StratosSteam");
+        if (xboxResumed) intent.putExtra("stratosXboxResume", true);
+        startActivity(intent);
         launched = true;
         finish();
     }
@@ -341,6 +366,7 @@ public final class StratosSteamActivity extends Activity {
         if (worker != null) worker.interrupt();
         if (action != null && qr != null) qr.delete();
         if (action != null && transfer != null && !launched) transfer.delete();
+        if (action != null && xboxTransfer != null && !launched) xboxTransfer.delete();
         super.onDestroy();
     }
 }

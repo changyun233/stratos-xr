@@ -4,7 +4,7 @@
 #include <tlhelp32.h>
 #include <shlwapi.h>
 
-#if defined(STRATOS_VR_TOGGLE) || defined(STRATOS_FOCUS)
+#if defined(STRATOS_VR_TOGGLE) || defined(STRATOS_FOCUS) || defined(STRATOS_PRESS_START)
 static BOOL handled;
 static BOOL defaultInput;
 static HDESK gameDesktop;
@@ -29,7 +29,7 @@ static void line(const char *s)
     WriteFile(report, s, lstrlenA(s), &bytes, NULL);
 }
 
-#if !defined(STRATOS_VR_TOGGLE) && !defined(STRATOS_FOCUS)
+#if !defined(STRATOS_VR_TOGGLE) && !defined(STRATOS_FOCUS) && !defined(STRATOS_PRESS_START)
 static BOOL saw_ace;
 
 /* Report Wine's current display mode, not the Android panel or X11 MSC. */
@@ -103,7 +103,7 @@ static BOOL CALLBACK inspect(HWND hwnd, LPARAM unused)
                   responded ? "responded" : "no_reply", GetTickCount() - start,
                   error, IsIconic(hwnd));
         line(buf);
-#if defined(STRATOS_VR_TOGGLE) || defined(STRATOS_FOCUS)
+#if defined(STRATOS_VR_TOGGLE) || defined(STRATOS_FOCUS) || defined(STRATOS_PRESS_START)
         if (!handled && responded && IsWindowEnabled(hwnd) && !IsIconic(hwnd)) {
             // Wine may leave keyboard focus on Default after a cold start.
             // Only activate this prefix's named desktop containing AceApp.
@@ -119,11 +119,44 @@ static BOOL CALLBACK inspect(HWND hwnd, LPARAM unused)
                 for (int i = 0; i < 20 && hwnd != GetForegroundWindow(); ++i) Sleep(50);
             }
             if (hwnd == GetForegroundWindow() && IsWindowEnabled(hwnd) && !IsIconic(hwnd)) {
-#ifdef STRATOS_FOCUS
+#if defined(STRATOS_FOCUS)
                 handled = TRUE;
                 line("gameFocused=yes\n");
-#else
-#ifdef STRATOS_VR_CENTER
+#elif defined(STRATOS_PRESS_START)
+                RECT client = {0};
+                if (!GetClientRect(hwnd, &client) || client.right <= 0 || client.bottom <= 0)
+                    return FALSE;
+                POINT pos = {
+                    (client.right * 1150) / 1280,
+                    (client.bottom * 675) / 720,
+                };
+                POINT target = pos;
+                if (!ClientToScreen(hwnd, &pos) || !SetCursorPos(pos.x, pos.y))
+                    return FALSE;
+                Sleep(450);
+                if (GetForegroundWindow() != hwnd || !GetCursorPos(&pos))
+                    return FALSE;
+                ScreenToClient(hwnd, &pos);
+                wsprintfA(buf, "cursor %d %d\n", pos.x, pos.y);
+                line(buf);
+                if (pos.x != target.x || pos.y != target.y)
+                    return FALSE;
+                /* Click 1 wakes/highlights the Start button; click 2 enters Main Menu. */
+                for (int pass = 0; pass < 2; ++pass) {
+                    INPUT btn = {0};
+                    btn.type = INPUT_MOUSE;
+                    btn.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+                    if (!SendInput(1, &btn, sizeof(btn)))
+                        return FALSE;
+                    Sleep(160);
+                    btn.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+                    SendInput(1, &btn, sizeof(btn));
+                    if (pass == 0)
+                        Sleep(600);
+                }
+                handled = TRUE;
+                line("Start sent to game\n");
+#elif defined(STRATOS_VR_CENTER)
                 INPUT key = {0};
                 key.type = INPUT_KEYBOARD;
                 key.ki.wVk = VK_LSHIFT;
@@ -138,23 +171,27 @@ static BOOL CALLBACK inspect(HWND hwnd, LPARAM unused)
 #else
                 INPUT keys[4] = {0};
                 for (int i = 0; i < 4; ++i) keys[i].type = INPUT_KEYBOARD;
-                keys[0].ki.wVk = keys[3].ki.wVk = VK_CONTROL;
+                keys[0].ki.wVk = keys[3].ki.wVk = VK_LCONTROL;
+                keys[0].ki.wScan = keys[3].ki.wScan = MapVirtualKeyW(VK_LCONTROL, MAPVK_VK_TO_VSC);
                 keys[1].ki.wVk = keys[2].ki.wVk = VK_TAB;
+                keys[1].ki.wScan = keys[2].ki.wScan = MapVirtualKeyW(VK_TAB, MAPVK_VK_TO_VSC);
                 keys[2].ki.dwFlags = keys[3].ki.dwFlags = KEYEVENTF_KEYUP;
                 handled = TRUE;
-                // A busy game can poll key state only once per long frame.
-                UINT down = SendInput(2, keys, sizeof(INPUT));
-                if (down) Sleep(180);
-                UINT up = down ? SendInput(2, keys + 2, sizeof(INPUT)) : 0;
-                if (down == 2 && up == 2) {
+                // Hold LCtrl across at least one frame before pressing Tab so RawInput/DirectInput latches modifier.
+                UINT d0 = SendInput(1, &keys[0], sizeof(INPUT));
+                if (d0) Sleep(80);
+                UINT d1 = d0 ? SendInput(1, &keys[1], sizeof(INPUT)) : 0;
+                if (d1) Sleep(180);
+                UINT u1 = d1 ? SendInput(1, &keys[2], sizeof(INPUT)) : 0;
+                if (u1) Sleep(60);
+                UINT u0 = d0 ? SendInput(1, &keys[3], sizeof(INPUT)) : 0;
+                if (d0 == 1 && d1 == 1 && u1 == 1 && u0 == 1) {
                     line("Ctrl+Tab sent to game\n");
                 } else {
                     DWORD err = GetLastError();
-                    if (down && up < 2) SendInput(2, keys + 2, sizeof(INPUT));
-                    wsprintfA(buf, "keyEvents=%u error=%lu\n", down + up, err);
+                    wsprintfA(buf, "keyEvents=%u error=%lu\n", d0 + d1 + u1 + u0, err);
                     line(buf);
                 }
-#endif
 #endif
             }
         }
@@ -165,7 +202,7 @@ static BOOL CALLBACK inspect(HWND hwnd, LPARAM unused)
               rect.right - rect.left, rect.bottom - rect.top, IsWindowEnabled(hwnd),
               hwnd == GetForegroundWindow());
     line(buf);
-#if !defined(STRATOS_VR_TOGGLE) && !defined(STRATOS_FOCUS)
+#if !defined(STRATOS_VR_TOGGLE) && !defined(STRATOS_FOCUS) && !defined(STRATOS_PRESS_START)
     if (!lstrcmpA(cls, "AceApp")) {
         saw_ace = TRUE;
         // Wine thread IDs identify the corresponding FEX statistics slot.
@@ -187,7 +224,7 @@ void mainCRTStartup(void)
                          NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (report == INVALID_HANDLE_VALUE) ExitProcess(1);
     DWORD access = DESKTOP_READOBJECTS | DESKTOP_ENUMERATE | DESKTOP_CREATEWINDOW | DESKTOP_WRITEOBJECTS;
-#if defined(STRATOS_VR_TOGGLE) || defined(STRATOS_FOCUS)
+#if defined(STRATOS_VR_TOGGLE) || defined(STRATOS_FOCUS) || defined(STRATOS_PRESS_START)
     access |= DESKTOP_SWITCHDESKTOP;
 #endif
     HDESK desktop = OpenDesktopW(L"shell", 0, FALSE, access);
@@ -201,7 +238,7 @@ void mainCRTStartup(void)
         else line("inputDesktop=other\n");
     }
     if (input) CloseDesktop(input);
-#if defined(STRATOS_VR_TOGGLE) || defined(STRATOS_FOCUS)
+#if defined(STRATOS_VR_TOGGLE) || defined(STRATOS_FOCUS) || defined(STRATOS_PRESS_START)
     if (!desktop || GetThreadDesktop(GetCurrentThreadId()) != desktop) ExitProcess(3);
     if (lstrcmpiW(inputName, L"shell") && lstrcmpiW(inputName, L"Default")) ExitProcess(4);
     gameDesktop = desktop;
@@ -217,7 +254,7 @@ void mainCRTStartup(void)
         } while (Process32NextW(snapshot, &entry));
     }
     if (snapshot != INVALID_HANDLE_VALUE) CloseHandle(snapshot);
-#if !defined(STRATOS_VR_TOGGLE) && !defined(STRATOS_FOCUS)
+#if !defined(STRATOS_VR_TOGGLE) && !defined(STRATOS_FOCUS) && !defined(STRATOS_PRESS_START)
     if (!saw_ace && desktop && GetThreadDesktop(GetCurrentThreadId()) == desktop) display_mode(NULL);
 #endif
     wsprintfA(buf, "gamePid=%lu visible=%u dialogs=%u\n", game, visible, dialogs);
