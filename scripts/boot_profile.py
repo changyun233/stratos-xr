@@ -80,6 +80,17 @@ WITH target AS (
 ), frequency AS (
   SELECT cpu,count(*) AS points,min(c.ts) AS first_ns,max(c.ts) AS last_ns
   FROM cpu_counter_track t JOIN counter c ON c.track_id=t.id WHERE t.name='cpufreq' GROUP BY cpu
+), freq_points AS (
+  SELECT t.cpu,c.ts,CASE WHEN min(c.value)=max(c.value) THEN min(c.value) END AS khz
+  FROM cpu_counter_track t JOIN counter c ON c.track_id=t.id
+  WHERE t.name='cpufreq' GROUP BY t.cpu,c.ts
+), freq_spans AS (
+  SELECT cpu,ts,khz,lead(ts) OVER (PARTITION BY cpu ORDER BY ts) AS end_ts FROM freq_points
+), main_freq AS (
+  SELECT f.khz,min(s.ts+s.dur,f.end_ts)-max(s.ts,f.ts) AS span_ns
+  FROM sched s JOIN target USING(utid)
+  JOIN freq_spans f ON f.cpu=s.cpu AND f.ts<s.ts+s.dur AND f.end_ts>s.ts
+  WHERE s.dur>0 AND f.khz>0
 )
 SELECT hex(json_object(
   'trace_start_ns',trace_start(),'trace_end_ns',trace_end(),
@@ -94,6 +105,8 @@ SELECT hex(json_object(
   'main_sched',json((SELECT json_object('rows',rows,'first_ns',first_ns,'last_ns',last_ns,'running_ns',running_ns,
       'cpu_ids',json(cpu_ids)) FROM running)),
   'main_runnable_ns',(SELECT sum(dur) FROM thread_state JOIN target USING(utid) WHERE dur>0 AND state IN ('R','R+')),
+  'main_frequency',json((SELECT json_object('covered_ns',coalesce(sum(span_ns),0),
+      'weighted_khz',round(sum(1.0*khz*span_ns)/sum(span_ns))) FROM main_freq)),
   'main_sessions',json((SELECT json_group_array(json_object('session',sid,'samples',samples,'mapped_leaf_samples',mapped,
       'complete_stack_samples',complete,'first_ns',first_ns,'last_ns',last_ns,'max_gap_ns',max_gap_ns,
       'mapped_first_ns',mapped_first_ns,'mapped_last_ns',mapped_last_ns,'sample_cpus',json(cpu_ids),'seconds_seen',seconds_seen)) FROM sessions)),
@@ -233,6 +246,7 @@ def evaluate(data, run, marks, safe_end, *, capture=None):
         "main_sched": data["main_sched"] | {"runnable_ns": data["main_runnable_ns"]},
         "perf_tracks": counter_tracks,
         "cpu_frequency": data["cpu_frequency"],
+        "main_frequency": data["main_frequency"],
         "hardware_timebase_overlaps": data["hardware_timebase_overlaps"] if profile and not issues else [],
         "thread_ipc": None,
     }

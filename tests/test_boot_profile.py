@@ -69,6 +69,19 @@ class BootProfileTest(unittest.TestCase):
         self.assertIn("no nonempty trace time range", result["issues"])
         self.assertIsNone(result["boottime_window"])
 
+    def test_main_frequency_tracks_running_cpu_and_clips_unobserved_edges(self):
+        self.db.executemany("INSERT INTO sched VALUES (?,?,?,?)", [
+            (9, self.start, 2*S, 0), (9, self.start+2*S, 3*S, 1), (12, self.start, 5*S, 1)])
+        self.assertEqual(self.result()["main_frequency"], {"covered_ns": 0, "weighted_khz": None})
+        self.db.executemany("INSERT INTO cpu_counter_track VALUES (?,?,'cpufreq')", [(5, 0), (6, 1)])
+        self.db.executemany("INSERT INTO counter VALUES (?,?,?)", [
+            (5, self.start+S, 1000000), (5, self.end, 3000000),
+            (6, self.start, 2500000), (6, self.start+4*S, 2500000)])
+        self.assertEqual(self.result()["main_frequency"], {"covered_ns": 3*S, "weighted_khz": 2000000})
+        # Conflicting simultaneous events on CPU 1 leave that interval unknown.
+        self.db.execute("INSERT INTO counter VALUES (6,?,1500000)", (self.start,))
+        self.assertEqual(self.result()["main_frequency"], {"covered_ns": S, "weighted_khz": 1000000})
+
     def test_leaf_identity_does_not_imply_complete_stack(self):
         self.counter(0, "cpu-clock")
         self.sample(0, 1, error="test partial")
