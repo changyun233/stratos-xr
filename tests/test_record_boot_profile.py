@@ -114,3 +114,20 @@ class ProfileTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "substantial"):
                 capture.record(["adb"], self.run, self.out, False)
             self.assertFalse(self.out.exists())
+
+    def test_jit_snapshot_order_and_guard(self):
+        events = []
+        def snapshot(adb, record, pid, path, mode):
+            self.assertEqual((pid, mode), (436, "oryon-jit"))
+            events.append(path.stem)
+        with patch.object(capture.fex_profile_device, "capture", side_effect=snapshot), \
+             patch.object(capture.pico_boot, "read_identity", return_value=self.id), \
+             patch.object(capture.pico_boot, "read_clock", side_effect=[self.now, self.after]), \
+             patch.object(capture.pico_boot, "shell", return_value=b"1"), \
+             patch.object(capture.subprocess, "run") as run:
+            run.return_value.stdout = b"x" * 8192
+            with self.assertRaises(ValueError):
+                capture.record(["adb"], self.run, self.out, False, jit_wine_pid=436)
+            capture.record(["adb"], self.run, self.out, True, jit_wine_pid=436)
+            self.assertEqual(events, [self.out.stem + "-pre", self.out.stem + "-post"])
+            run.assert_called_once()

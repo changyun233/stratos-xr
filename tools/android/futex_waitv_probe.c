@@ -10,7 +10,16 @@
 #include <time.h>
 #include <unistd.h>
 
-int main(void) {
+#ifdef STRATOS_APP_PROBE
+#include <android/log.h>
+#include <android/native_activity.h>
+#include <sys/prctl.h>
+#define REPORT(...) __android_log_print(ANDROID_LOG_INFO, "StratosWaitv", __VA_ARGS__)
+#else
+#define REPORT(...) printf(__VA_ARGS__)
+#endif
+
+static int probe(void) {
     uint32_t *words = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
                            MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (words == MAP_FAILED) return 1;
@@ -26,8 +35,8 @@ int main(void) {
     if (!child) {
         long index = syscall(__NR_futex_waitv, vec, 2, 0, &until, CLOCK_MONOTONIC);
         int error = index < 0 ? errno : 0;
-        dprintf(STDOUT_FILENO, "wait_index=%ld errno=%d\n", index, error);
-        _exit(index == 1 ? 0 : 1);
+        // No stdio or allocation after fork in the app process.
+        _exit(index == 1 ? 0 : (error > 0 && error < 255 ? error : 255));
     }
     long woke = 0;
     for (int i = 0; i < 1000 && !woke; ++i) {
@@ -36,6 +45,20 @@ int main(void) {
     }
     int status;
     if (waitpid(child, &status, 0) != child) return 1;
-    printf("wake_count=%ld child_signal=%d\n", woke, WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+    REPORT("wait_index=%d wake_count=%ld child_signal=%d child_status=%d\n",
+           WIFEXITED(status) && !WEXITSTATUS(status) ? 1 : -1, woke,
+           WIFSIGNALED(status) ? WTERMSIG(status) : 0, WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    munmap(words, 4096);
     return !(woke == 1 && WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
+
+#ifdef STRATOS_APP_PROBE
+void ANativeActivity_onCreate(ANativeActivity *activity, void *saved, size_t size) {
+    int filter = prctl(PR_GET_SECCOMP, 0, 0, 0, 0);
+    int result = probe();
+    REPORT("seccomp=%d result=%d", filter, result);
+    ANativeActivity_finish(activity);
+}
+#else
+int main(void) { return probe(); }
+#endif

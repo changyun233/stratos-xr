@@ -27,7 +27,9 @@
 
 ## futex_waitv 内核试验
 
-[独立 AArch64 测试](../tools/android/futex_waitv_probe.c) 在 PICO 的 6.12.58 内核通过。父子进程使用共享匿名映射，子进程同时等两个 32 位字，父进程在第二个字上执行 FUTEX_WAKE。实测 wait_index=1、errno=0、wake_count=1、child_signal=0。仅作为内核能力证据。ADB 的 run-as 环境 Seccomp=0，游戏进程 Seccomp=2，不能相互替代。下一步可在独立的测试 APK 子进程中验证同等过滤条件，避免直接在运行中的游戏或宿主线程试未知系统调用。
+[独立 AArch64 测试](../tools/android/futex_waitv_probe.c) 在 PICO 的 6.12.58 内核通过。父子进程使用共享匿名映射，子进程同时等两个 32 位字，父进程在第二个字上执行 FUTEX_WAKE。实测 wait_index=1、errno=0、wake_count=1、child_signal=0。仅作为内核能力证据。ADB 的 run-as 环境 Seccomp=0，游戏进程 Seccomp=2，不能相互替代。
+
+2026-12-24 使用 `bash scripts/build-waitv-apk.sh` 构建独立、无权限的调试 APK（min 26、target 28）。确认包名空闲后安装 `build/waitv-app/waitv.apk`，启动 `org.stratosxr.waitvprobe/android.app.NativeActivity`。在该应用 fork 的子进程运行同一等待测试，记录到 `seccomp=2 result=1 wait_index=-1 wake_count=0 child_signal=31 child_status=-1`。子进程遭遇 SIGSYS，测试后已卸载。未在游戏中执行该探测。相同 Seccomp 模式不能保证过滤规则完全相同，但已有证据不足以支持启用 fsync。继续使用 esync，保留现有系统策略。
 
 ```bash
 ndk=build/android-sdk/ndk/27.0.12077973

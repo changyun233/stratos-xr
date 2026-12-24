@@ -1,4 +1,4 @@
-/* Host-only differential fixture for the Wine virtual.c protection update. */
+/* Differential fixture for the Wine virtual.c protection update. */
 #define _GNU_SOURCE
 #include <assert.h>
 #include <errno.h>
@@ -245,6 +245,47 @@ static void fixtures(void)
            example.use_kernel ? " (real Linux syscall)" : " (recorded)");
 }
 
+#ifdef TIME_VPROT
+#include <time.h>
+#include "timed_original.inc"
+#include "timed_candidate.inc"
+
+static uint64_t cpu_ns(void)
+{
+    struct timespec t;
+    assert(!clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t));
+    return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+/* Real mprotect, no observation hooks or synthetic failure injection. */
+static void benchmark(void)
+{
+    const unsigned int iterations = 10000;
+    struct file_view view = {0};
+    if (sysconf(_SC_PAGESIZE) != PAGE) return;
+    host_page_size = PAGE;
+    host_page_mask = PAGE - 1;
+    use_kernel_writewatch = enable_write_exceptions = force_exec_prot = 0;
+    for (unsigned int pages = 1; pages <= 64; pages *= 8)
+    {
+        for (unsigned int round = 0; round < 10; round++)
+        {
+            bool fast = (round % 4 == 1 || round % 4 == 2);
+            NTSTATUS (*update)(struct file_view *, void *, SIZE_T, ULONG) =
+                fast ? timed_candidate_set_protection : timed_original_set_protection;
+            uint64_t start = cpu_ns();
+            for (unsigned int i = 0; i < iterations; i++)
+                assert(update(&view, arena + PAGE, pages * PAGE,
+                              i % 2 ? PAGE_READONLY : PAGE_READWRITE) == STATUS_SUCCESS);
+            uint64_t elapsed = cpu_ns() - start;
+            if (round >= 2)
+                printf("pages=%u fast=%d ns_per_call=%llu\n", pages, fast,
+                       (unsigned long long)(elapsed / iterations));
+        }
+    }
+}
+#endif
+
 int main(void)
 {
     const size_t length = ARENA_SIZE + HOST_16K;
@@ -263,6 +304,9 @@ int main(void)
         assert(pages_vprot[index]);
     }
     fixtures();
+#ifdef TIME_VPROT
+    benchmark();
+#endif
     printf("%u original/candidate comparisons; %zu page-table directories exercised\n",
            comparisons, pages_vprot_size - first);
     for (size_t index = first; index < pages_vprot_size; ++index) free(pages_vprot[index]);

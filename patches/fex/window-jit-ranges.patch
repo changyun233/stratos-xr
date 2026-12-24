@@ -1,0 +1,64 @@
+--- a/FEXCore/include/FEXCore/Utils/WindowProfileCauses.h
++++ b/FEXCore/include/FEXCore/Utils/WindowProfileCauses.h
+@@ -71,9 +71,38 @@
+   }
+ }
+
++// Append-only allocation IDs. Never store a pointer in the private file.
++// A zero slot is unpublished. Retire before unmap, even on address reuse.
++struct BufferLog {
++  std::atomic<uint64_t> Ready {};
++  std::atomic<uint64_t> Count {};
++  std::array<std::atomic<uint64_t>, 382> Tags {};
++};
++static_assert(1024 + sizeof(BufferLog) == 4096);
++inline constinit std::atomic<BufferLog*> Buffers {};
++inline std::atomic<uint64_t>* RegisterBuffer(uintptr_t Address, uint64_t Bytes) {
++  auto* Log = Buffers.load(std::memory_order_acquire);
++  if (!Log || !Address) return nullptr;
++  auto Index = Log->Count.fetch_add(1, std::memory_order_relaxed);
++  if (Index >= Log->Tags.size()) return nullptr;
++  uint64_t Tag = 14695981039346656037ULL;
++  for (uint64_t Value : {uint64_t(Address), Bytes}) {
++    for (unsigned Shift = 0; Shift < 64; Shift += 8) {
++      Tag ^= uint8_t(Value >> Shift);
++      Tag *= 1099511628211ULL;
++    }
++  }
++  auto* Slot = &Log->Tags[Index];
++  Slot->store((Tag & ~(1ULL << 63)) | 1, std::memory_order_release);
++  return Slot;
++}
++
+ // Called once from the owned profile mapping, which remains mapped until
+ // the process exits. Do not attach the counters to an ordinary SHMStats view.
+ inline void Attach(void* View) {
++  auto* Log = ::new (static_cast<std::byte*>(View) + 1024) BufferLog {};
++  Log->Ready.store(0x3154494a58465453ULL, std::memory_order_release); // STFXJIT1
++  Buffers.store(Log, std::memory_order_release);
+   auto* Stats = ::new (static_cast<std::byte*>(View) + Offset) Layout {};
+   Stats->Ready.store(Magic, std::memory_order_release);
+   Destination.store(Stats, std::memory_order_release);
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+@@ -30,6 +30,7 @@
+   CodeBuffer& operator=(CodeBuffer&&) = delete;
+
+   ~CodeBuffer();
++  std::atomic<uint64_t>* ProfileTag {};
+
+   // Atomically allocate a fixed size buffer out of the current allocated codebuffer.
+   // Lockless because it's just a linear allocator.
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -40,8 +40,10 @@
+
+   CodeBufferEnd = Ptr + UsableSize();
+   CodeBufferOffset = Ptr;
++  ProfileTag = WindowProfileCauses::RegisterBuffer(reinterpret_cast<uintptr_t>(Ptr), UsableSize());
+ }
+
+ CodeBuffer::~CodeBuffer() {
++  if (ProfileTag) ProfileTag->fetch_or(1ULL << 63, std::memory_order_release);
+   FEXCore::Allocator::VirtualFree(Ptr, AllocatedSize);
+ }
