@@ -10,10 +10,10 @@ import subprocess
 import time
 
 if __package__:
-    from . import pico_boot, phase1, steam, vr, window_fex, fex_profile_device, window_hwvideo, window_mf_freeze
+    from . import direct_cores, pico_boot, phase1, steam, vr, window_fex, fex_profile_device, window_hwvideo, window_mf_freeze
     from .window_codec_evidence import collect_codec_evidence
 else:
-    import pico_boot, phase1, steam, vr, window_fex, fex_profile_device, window_hwvideo, window_mf_freeze
+    import direct_cores, pico_boot, phase1, steam, vr, window_fex, fex_profile_device, window_hwvideo, window_mf_freeze
     from window_codec_evidence import collect_codec_evidence
 
 TSO_MODES = ("strict", "no-vec-tso", "relaxed")
@@ -103,9 +103,10 @@ owned "$proton/lib/wine/aarch64-unix/stratos_xr.so" unix-proton "$vr/aarch64-uni
 ''' + vr.TRACK2_BUILTINS)
 
 
-def start(p, name, desktop):
+def start(p, name, desktop=None):
     entry = f"{p.desktop}/{name}.desktop"
-    p.put(entry, desktop)
+    if desktop is not None:
+        p.put(entry, desktop)
     print(p.shell(shlex.join(["am", "start", "-W", "-n", phase1.IMMERSIVE,
                               "--ei", "container_id", str(p.id), "--es", "shortcut_path",
                               p.private("pwd") + "/" + entry, "--es", "shortcut_name", name])), flush=True)
@@ -438,7 +439,8 @@ def game(p, *, webview=False, vfs_cache=False, fex_mode=None, sr_mode="sgsr1",
          interp_mode="ptw-depth", spirv_cache=False, tso_mode="strict",
          jsc_baseline=False, uma_clamp=None, boot_video_freeze=False,
          arm64ec_middleware=False, quiet_logs=False, sleep_mirror=False,
-         triple_ring=False, dxgi_fps_limit=None, boot_prime=False, fex_max_inst=None, evshim_fast_read=False):
+         triple_ring=False, dxgi_fps_limit=None, boot_prime=False, fex_max_inst=None, evshim_fast_read=False,
+         adb_cores=None):
     if fex_max_inst is not None and (not fex_mode or fex_max_inst not in (128, 500)):
         raise ValueError("Use a profiled FEX run and a supported block limit")
     if jsc_baseline and not fex_mode:
@@ -562,9 +564,14 @@ if test -s "$vr/../steam.txt"; then mv "$vr/../steam.txt" "$vr/direct/steam.$(da
 : > "$vr/../steam.txt"
 if test -f "$vr/stratos_xr.log"; then mv "$vr/stratos_xr.log" "$vr/direct/sample.$(date +%s).log"; fi
 ''')
-    p.put(entry, desktop.encode())
+    child = None
     try:
-        steam.request_session(p, "resume")
+        if adb_cores:
+            child = direct_cores.launch(p, entry, desktop, lambda: steam.request_session(p, "resume"),
+                                        apply_desktop_env)
+        else:
+            p.put(entry, desktop.encode())
+            steam.request_session(p, "resume")
         if webview:
             activate_webview()
         expected_dxgi = overrides.get("DXVK_CONFIG", "dxgi.maxDeviceMemory=4096;dxgi.maxSharedMemory=5120")
@@ -596,8 +603,12 @@ tr '\000' '\n' < "/proc/$pid/environ" | grep -Fxq 'STRATOS_VFS_CACHE=1'
 """)
         print("Package cache mapped in MSFS.")
     wait_swapchain(quiet_logs=quiet_logs)
+    if adb_cores == "prime":
+        direct_cores.pin_main(p, pico_boot.read_identity)
     if fex_mode:
         verify_fex_profile(fex_mode)
+    if child:
+        direct_cores.finish(p, child)
 
 
 def probe_boot_prime():
@@ -795,6 +806,8 @@ def parse_args(argv=None):
                         help="Enable persistent serialized SPIR-V disk cache (disable shader_module_identifier)")
     parser.add_argument("--tso-mode", choices=TSO_MODES, default="strict",
                         help="FEX memory ordering mode. Non-strict modes are experimental.")
+    parser.add_argument("--adb-cores", choices=("all", "prime"),
+                        help="B3110 debug Wine via run-as. Keep ADB connected. prime pins MSFS main after swapchain.")
     parser.add_argument("--boot-prime", action="store_true",
                         help="Probe XR application-main classification at game creation (requires --quad-xr --boot-prime-probe APK)")
     parser.add_argument("--dxgi-fps-limit", type=int, choices=DXGI_LIMITS,
@@ -817,6 +830,9 @@ def parse_args(argv=None):
                         help="Enable 2D mirror sleep in VR and triple-ring AHB buffering. "
                              "Leaves startup experiments and UMA limits unchanged.")
     args = parser.parse_args(argv)
+    if args.adb_cores and (args.boot_prime or args.game or args.network_probe or args.html_probe
+                           or args.verify_video is not None or (args.adb_cores == "prime" and not args.game_webview)):
+        parser.error("Use --adb-cores all for the sample, all or prime with --game-webview, without --boot-prime")
     if args.preset_10x:
         if not (args.game or args.game_webview):
             parser.error("--10x requires --game or --game-webview")
@@ -861,7 +877,7 @@ def main():
             tso_mode=args.tso_mode, jsc_baseline=args.jsc_baseline, uma_clamp=args.uma_clamp,
             boot_video_freeze=args.boot_video_freeze, arm64ec_middleware=args.arm64ec_middleware,
             quiet_logs=args.quiet_logs, sleep_mirror=args.sleep_2d_mirror,
-            triple_ring=args.triple_ring, dxgi_fps_limit=args.dxgi_fps_limit, boot_prime=args.boot_prime,
+            triple_ring=args.triple_ring, dxgi_fps_limit=args.dxgi_fps_limit, boot_prime=args.boot_prime, adb_cores=args.adb_cores,
             fex_max_inst=args.fex_max_inst, evshim_fast_read=args.evshim_fast_read,
         )
         return
@@ -876,7 +892,12 @@ def main():
     entry = entry.replace(b"Name=vr\\direct\\hello_xr", b"Name=StratosDirect").replace(
         b"StartupWMClass=vr\\direct\\hello_xr.exe", b"StartupWMClass=hello_xr.exe").replace(
         b"[Extra Data]", b"[Extra Data]\nexecArgs=-g D3D12")
-    start(p, "StratosDirect", entry)
+    child = None
+    if args.adb_cores:
+        child = direct_cores.launch(p, p.desktop + "/StratosDirect.desktop", entry.decode(),
+                                    lambda: start(p, "StratosDirect"), apply_desktop_env, sample=True)
+    else:
+        start(p, "StratosDirect", entry)
     for _ in range(30):
         if vr.device('test ! -s "$vr/hello.txt" || echo launched').strip():
             break
@@ -897,6 +918,8 @@ def main():
                 if not args.stereo:
                     vr.device('touch "$vr/.verified-stratos"')
                 print(report[-700:], log)
+                if child:
+                    direct_cores.finish(p, child)
                 return
     raise SystemExit("No verified direct session. Inspect hello.txt and logcat.")
 
