@@ -351,3 +351,65 @@ class DirectTest(unittest.TestCase):
             read.side_effect = [game, other]
             with self.assertRaises(SystemExit):
                 xr.probe_boot_prime()
+
+    @patch.object(xr.window_fex, "private")
+    @patch.object(xr.window_fex, "stage")
+    def test_game_fast_boot_config_is_scoped(self, stage, priv):
+        entry = (
+            "envVars=FEX_TSOENABLED=1 FEX_VECTORTSOENABLED=1 FEX_MEMCPYSETTSOENABLED=1 "
+            "FEX_HALFBARRIERTSOENABLED=0 FEX_DISKCACHE=0 FEX_MAXINST=500 FEX_MULTIBLOCK=1 DXVK_LOG_LEVEL=none\n"
+        )
+        args = xr.parse_args([
+            "--game-webview", "--fex-mode", "oryon-vol", "--fex-fast-boot",
+            "--fex-volatile-meta", "--jsc-baseline", "--jsc-regexp", "--mf-pool",
+        ])
+        self.assertTrue(args.fex_fast_boot)
+        self.assertEqual(args.fex_game_tso, "strict")
+        self.assertFalse(args.fex_disk_cache)
+        self.assertTrue(args.fex_volatile_meta)
+        self.assertTrue(args.jsc_regexp)
+        self.assertTrue(args.mf_pool)
+        out, fname = xr.game_fast_boot_config(
+            entry,
+            game_tso=args.fex_game_tso,
+            disk_cache=args.fex_disk_cache,
+            volatile_meta=xr.DEFAULT_VOLATILE_META,
+        )
+        self.assertIn(f"FEX_APP_CONFIG=C:/stratos-xr/{fname}", out)
+        self.assertIn("FEX_DISKCACHE=0", out)
+        for stripped in ("FEX_TSOENABLED=", "FEX_MAXINST=", "FEX_MULTIBLOCK="):
+            self.assertNotIn(stripped, out)
+        self.assertIn("DXVK_LOG_LEVEL=none", out)
+        cfg = xr.json.loads(stage.call_args.args[1])
+        self.assertEqual(cfg["Config"]["TSOEnabled"], "1")
+        self.assertEqual(cfg["Config"]["DiskCache"], "0")
+        game_cfg = cfg["AppOverrides"]["FlightSimulator2024.exe"]
+        self.assertEqual(game_cfg["TSOEnabled"], "1")
+        self.assertEqual(game_cfg["VectorTSOEnabled"], "1")
+        self.assertEqual(game_cfg["DisableL2Cache"], "0")
+        self.assertEqual(game_cfg["DynamicL1Cache"], "0")
+        self.assertEqual(game_cfg["DiskCache"], "0")
+        self.assertEqual(game_cfg["ExtendedVolatileMetadata"], xr.DEFAULT_VOLATILE_META)
+
+        # Explicit --fex-game-tso half / off and --fex-disk-cache remain opt-in
+        half_args = xr.parse_args([
+            "--game-webview", "--fex-mode", "oryon-10x", "--fex-fast-boot",
+            "--fex-game-tso", "half", "--fex-disk-cache",
+        ])
+        self.assertEqual(half_args.fex_game_tso, "half")
+        self.assertTrue(half_args.fex_disk_cache)
+        out_half, _ = xr.game_fast_boot_config(entry, game_tso="half", disk_cache=True)
+        self.assertNotIn("FEX_DISKCACHE=", out_half)
+        half_cfg = xr.json.loads(stage.call_args.args[1])["AppOverrides"]["FlightSimulator2024.exe"]
+        self.assertEqual(half_cfg["TSOEnabled"], "1")
+        self.assertEqual(half_cfg["VectorTSOEnabled"], "0")
+        self.assertEqual(half_cfg["HalfBarrierTSOEnabled"], "1")
+        self.assertEqual(half_cfg["DiskCache"], "1")
+        self.assertEqual(half_cfg["DiskCacheFileMapping"], "1")
+
+        with patch("sys.stderr"), self.assertRaises(SystemExit):
+            xr.parse_args(["--game-webview", "--fex-mode", "oryon-10x", "--fex-fast-boot", "--fex-volatile-meta"])
+        with patch("sys.stderr"), self.assertRaises(SystemExit):
+            xr.parse_args(["--game-webview", "--fex-mode", "oryon-10x", "--boot-video-freeze", "--mf-pool"])
+        with patch("sys.stderr"), self.assertRaises(SystemExit):
+            xr.parse_args(["--game-webview", "--fex-mode", "oryon-10x", "--jsc-regexp"])

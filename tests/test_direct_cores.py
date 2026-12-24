@@ -18,9 +18,21 @@ class DebugCoresTest(unittest.TestCase):
         self.assertIsNone(xr.parse_args(["--game-webview"]).adb_cores)
         self.assertEqual(xr.parse_args(["--adb-cores", "all"]).adb_cores, "all")
         self.assertEqual(xr.parse_args(["--game-webview", "--adb-cores", "prime"]).adb_cores, "prime")
-        for args in ([], ["--game"], ["--game-webview", "--boot-prime"]):
-            with self.assertRaises(SystemExit):
-                xr.parse_args([*args, "--adb-cores", "prime"])
+        self.assertEqual(xr.parse_args(["--game-webview", "--adb-cores", "turbo"]).adb_cores, "turbo")
+        for mode in ("prime", "turbo"):
+            for args in ([], ["--game"], ["--game-webview", "--boot-prime"]):
+                with self.assertRaises(SystemExit):
+                    xr.parse_args([*args, "--adb-cores", mode])
+
+    @patch("scripts.direct_cores.subprocess.Popen")
+    def test_turbo_mode_partitions_threads(self, popen):
+        self.p.as_app.side_effect = lambda cmd: cmd
+        cores.launch(self.p, self.entry, self.data, lambda: None, xr.apply_desktop_env, mode="turbo")
+        cmd = popen.call_args.args[0][-1]
+        self.assertIn("taskset -p 3f $$", cmd)
+        self.assertIn("main_busy=3f; work_mask=3f", cmd)
+        with self.assertRaises(ValueError):
+            cores.launch(self.p, self.entry, self.data, lambda: None, xr.apply_desktop_env, sample=True, mode="turbo")
 
     @patch("scripts.direct_cores.subprocess.Popen")
     def test_temporary_override(self, popen):

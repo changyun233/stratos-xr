@@ -69,6 +69,7 @@ class SnapshotTest(unittest.TestCase):
         raw = bytearray(page())
         R.CAUSES_HEADER.pack_into(raw, R.CAUSES_OFFSET, R.CAUSES_MAGIC, 1, R.CAUSES_HEADER.size, *range(16))
         for mode, digest in (("oryon-10x", device.fex.ORYON_10X_SHA256),
+                             ("oryon-vol", device.fex.ORYON_VOL_SHA256),
                              ("oryon-recycle", device.fex.ORYON_RECYCLE_SHA256),
                              ("oryon-ir", device.fex.ORYON_IR_SHA256),
                              ("oryon-jit", device.fex.ORYON_JIT_SHA256)):

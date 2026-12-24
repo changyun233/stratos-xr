@@ -46,6 +46,8 @@ ORYON_RECYCLE_BUILD = "oryon-recycle-current"
 ORYON_RECYCLE_SHA256 = "9e708ff42e2e6965345867cd15d87e11d6e63241827517eb193730bb3d7da543"
 ORYON_10X_BUILD = "oryon-10x-current"
 ORYON_10X_SHA256 = "60e880f7f93fb388da3067faf92cbab4e4272f64363d4360d1c66160a5e2ef87"
+ORYON_VOL_BUILD = "oryon-vol-current"
+ORYON_VOL_SHA256 = "2f571892421728d7f5aa0b90ce5be16e42dfab3e79515d74dda2567ce0eb5579"
 ORYON_10X_FOC_BINARY = Path("fexbuild/Bin/FEXOfflineCompiler64.exe")
 ORYON_10X_FOC_SHA256 = "40f9ab48b0515fd691ee65f2513ed2922ba4125ac95fc78e6b15b6bb9bdc7a3a"
 CAUSES_BUILD = "profile-causes-current"
@@ -95,14 +97,15 @@ def lifetime_binary(mode):
         "oryon-jit": (ORYON_JIT_BUILD, ORYON_JIT_SHA256),
         "oryon-recycle": (ORYON_RECYCLE_BUILD, ORYON_RECYCLE_SHA256),
         "oryon-10x": (ORYON_10X_BUILD, ORYON_10X_SHA256),
+        "oryon-vol": (ORYON_VOL_BUILD, ORYON_VOL_SHA256),
     }[mode]
     data = (ROOT / "build" / name / BINARY).read_bytes()
     if (sha(data) != expected or not data.startswith(b"MZ")
             or data[64:81] != b"Wine builtin DLL\0" or b"SetSnapshotMapper" not in data
             or (mode in ("cache-stats", "link-stats") and CACHE_STATS_MARKER not in data)
             or (mode == "link-stats" and LINK_STATS_MARKER not in data)
-            or (mode in ("profile-stats", "profile-causes", "private-exec", "oryon-10x", "oryon-recycle", "oryon-jit", "oryon-ir") and PROFILE_ENV + b"\0" not in data)
-            or (mode in ("private-exec", "oryon-10x", "oryon-recycle", "oryon-jit", "oryon-ir") and EXEC_ENV + b"\0" not in data)
+            or (mode in ("profile-stats", "profile-causes", "private-exec", "oryon-10x", "oryon-vol", "oryon-recycle", "oryon-jit", "oryon-ir") and PROFILE_ENV + b"\0" not in data)
+            or (mode in ("private-exec", "oryon-10x", "oryon-vol", "oryon-recycle", "oryon-jit", "oryon-ir") and EXEC_ENV + b"\0" not in data)
             or (mode == "collect" and FEX_COLLECT_MARKER not in data)):
         raise ValueError(f"Unexpected {mode} emulator for the lifetime comparison")
     return data
@@ -113,14 +116,14 @@ def switch_lifetime(guard, mode):
     # remains possible using the pinned digest if the candidate file disappears.
     view = lifetime_binary("view")
     new = lifetime_binary(mode) if mode != "view" else view
-    if mode in ("helper", "cache-stats", "link-stats", "l1-layout", "collect", "core-lto", "profile-stats", "profile-causes", "private-exec", "oryon-10x", "oryon-recycle", "oryon-jit", "oryon-ir"):
+    if mode in ("helper", "cache-stats", "link-stats", "l1-layout", "collect", "core-lto", "profile-stats", "profile-causes", "private-exec", "oryon-10x", "oryon-vol", "oryon-recycle", "oryon-jit", "oryon-ir"):
         lifetime_binary("lifetime")
-    if mode in ("core-lto", "profile-stats", "profile-causes", "private-exec", "oryon-10x", "oryon-recycle", "oryon-jit", "oryon-ir"):
+    if mode in ("core-lto", "profile-stats", "profile-causes", "private-exec", "oryon-10x", "oryon-vol", "oryon-recycle", "oryon-jit", "oryon-ir"):
         accepted = "|".join((LIFETIME_SHA256, sha(new)))
     else:
         accepted = "|".join((VIEW_SHA256, LIFETIME_SHA256, HELPER_SHA256, CACHE_STATS_SHA256, LINK_STATS_SHA256,
                              L1_LAYOUT_SHA256, FEX_COLLECT_SHA256, CORE_LTO_SHA256, PROFILE_SHA256, CAUSES_SHA256, EXEC_SHA256,
-                             ORYON_10X_SHA256, ORYON_RECYCLE_SHA256, ORYON_JIT_SHA256, ORYON_IR_SHA256))
+                             ORYON_10X_SHA256, ORYON_VOL_SHA256, ORYON_RECYCLE_SHA256, ORYON_JIT_SHA256, ORYON_IR_SHA256))
     original = sha((ROOT / "build/fibers/current" / BINARY).read_bytes())
     expected = sha(new)
     private(f"""
@@ -178,7 +181,7 @@ mv -f "$tmp" "$t"
                "install-cache-stats": "cache-stats", "install-link-stats": "link-stats",
                "install-l1-layout": "l1-layout", "install-collect": "collect", "install-core-lto": "core-lto",
                "install-profile-stats": "profile-stats", "install-profile-causes": "profile-causes",
-               "install-private-exec": "private-exec", "install-oryon-10x": "oryon-10x",
+               "install-private-exec": "private-exec", "install-oryon-10x": "oryon-10x", "install-oryon-vol": "oryon-vol",
                "install-oryon-recycle": "oryon-recycle", "install-oryon-jit": "oryon-jit", "install-oryon-ir": "oryon-ir"}
     if action in compare:
         switch_lifetime(guard, compare[action])
@@ -266,11 +269,11 @@ def helper_profile(instance, mib):
 
 
 def check_build(mode):
-    if mode in ("lifetime", "helper", "cache-stats", "link-stats", "l1-layout", "collect", "core-lto", "profile-stats", "profile-causes", "private-exec", "oryon-10x", "oryon-recycle", "oryon-jit", "oryon-ir"):
+    if mode in ("lifetime", "helper", "cache-stats", "link-stats", "l1-layout", "collect", "core-lto", "profile-stats", "profile-causes", "private-exec", "oryon-10x", "oryon-vol", "oryon-recycle", "oryon-jit", "oryon-ir"):
         digest = sha(lifetime_binary(mode))
     else:
         digest = sha((ROOT / "build/fibers" / BUILDS[mode] / BINARY).read_bytes())
-    guard = f"test -f {TARGET} && test ! -L {TARGET} || exit 1\n" if mode in ("collect", "core-lto", "profile-stats", "profile-causes", "private-exec", "oryon-10x", "oryon-recycle", "oryon-jit", "oryon-ir") else ""
+    guard = f"test -f {TARGET} && test ! -L {TARGET} || exit 1\n" if mode in ("collect", "core-lto", "profile-stats", "profile-causes", "private-exec", "oryon-10x", "oryon-vol", "oryon-recycle", "oryon-jit", "oryon-ir") else ""
     private(guard + f"""test "$(sha256sum {TARGET} | cut -d' ' -f1)" = {digest}""")
 
 
@@ -398,7 +401,7 @@ if __name__ == "__main__":
     parser.add_argument("action", choices=["install", "install-view", "install-tuned", "install-lifetime",
                                           "install-helper", "install-cache-stats", "install-link-stats",
                                           "install-l1-layout", "install-collect", "install-core-lto", "install-profile-stats", "install-profile-causes",
-                                          "install-private-exec", "install-oryon-10x", "install-oryon-recycle", "install-oryon-jit", "install-oryon-ir",
+                                          "install-private-exec", "install-oryon-10x", "install-oryon-vol", "install-oryon-recycle", "install-oryon-jit", "install-oryon-ir",
                                           "restore-view", "restore", *BUILDS,
                                           "probe-on", "probe-off", "probe-view", "probe-limit"])
     args = parser.parse_args()

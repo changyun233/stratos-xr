@@ -1,0 +1,82 @@
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -511,6 +511,7 @@
+     void* Data;
+   };
+   fextl::unordered_map<uint64_t, CustomIRHandlerEntry> CustomIRHandlers;
++  std::shared_mutex ForceTSOMutex;
+   IntervalList<uint64_t> ForceTSOValidRanges; // The ranges for which ForceTSOInstructions has populated data
+   fextl::set<uint64_t> ForceTSOInstructions;
+ 
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -692,12 +692,13 @@
+       }
+ #endif
+ 
++      std::shared_lock ForceTSOLock(ForceTSOMutex);
+       bool BlockInForceTSOValidRange = false;
+       auto InstForceTSOIt = ForceTSOInstructions.end();
+       if (ForceTSOValidRanges.Contains({Block.Entry, Block.Entry + Block.Size})) {
++        BlockInForceTSOValidRange = true;
+         if (auto It = ForceTSOInstructions.lower_bound(Block.Entry); It != ForceTSOInstructions.end() && *It < Block.Entry + Block.Size) {
+           InstForceTSOIt = It;
+-          BlockInForceTSOValidRange = true;
+         }
+       }
+ 
+@@ -806,14 +807,14 @@
+           Thread->OpDispatcher->ResetHandledLock();
+           Thread->OpDispatcher->ResetDecodeFailure();
+           IR::ForceTSOMode ForceTSO = IR::ForceTSOMode::NoOverride;
+-          if (BlockInForceTSOValidRange) {
++          if (DecodedInfo->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) {
++            ForceTSO = IR::ForceTSOMode::ForceEnabled;
++          } else if (BlockInForceTSOValidRange) {
+             if (InstForceTSOIt != ForceTSOInstructions.end() && *InstForceTSOIt == InstAddress) {
+               ForceTSO = IR::ForceTSOMode::ForceEnabled;
+             } else {
+               ForceTSO = IR::ForceTSOMode::ForceDisabled;
+             }
+-          } else if (DecodedInfo->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) {
+-            ForceTSO = IR::ForceTSOMode::ForceEnabled;
+           }
+ 
+           Thread->OpDispatcher->SetForceTSO(ForceTSO);
+@@ -881,6 +882,7 @@
+           break;
+         }
+       }
++      Thread->OpDispatcher->SetForceTSO(IR::ForceTSOMode::NoOverride);
+     }
+ 
+ #ifdef ZYDIS_DISASSEMBLER
+@@ -1301,12 +1303,14 @@
+ 
+ void ContextImpl::AddForceTSOInformation(const IntervalList<uint64_t>& ValidRanges, fextl::set<uint64_t>&& Instructions) {
+   LogMan::Throw::AFmt(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
++  std::unique_lock ForceTSOLock(ForceTSOMutex);
+   ForceTSOValidRanges.Insert(ValidRanges);
+   ForceTSOInstructions.merge(std::move(Instructions));
+ }
+ 
+ void ContextImpl::RemoveForceTSOInformation(uint64_t Address, uint64_t Size) {
+   LogMan::Throw::AFmt(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
++  std::unique_lock ForceTSOLock(ForceTSOMutex);
+ 
+   ForceTSOValidRanges.Remove({Address, Address + Size});
+   ForceTSOInstructions.erase(ForceTSOInstructions.lower_bound(Address), ForceTSOInstructions.upper_bound(Address + Size));
+--- a/Source/Windows/Common/ImageTracker.cpp
++++ b/Source/Windows/Common/ImageTracker.cpp
+@@ -191,6 +191,11 @@
+   }
+   if (auto It = ExtendedMetaData.find(fextl::string {ModuleName}); It != ExtendedMetaData.end()) {
+     FEX::VolatileMetadata::ApplyFEXExtendedVolatileMetadata(It->second, VolatileInstructions, VolatileValidRanges, Address, EndAddress);
++  }
++  if (const auto LowerName = ToLower(ModuleName); LowerName != ModuleName) {
++    if (auto It = ExtendedMetaData.find(LowerName); It != ExtendedMetaData.end()) {
++      FEX::VolatileMetadata::ApplyFEXExtendedVolatileMetadata(It->second, VolatileInstructions, VolatileValidRanges, Address, EndAddress);
++    }
+   }
+ 
+   if (!VolatileInstructions.empty() || !VolatileValidRanges.Empty()) {

@@ -4,7 +4,7 @@
 #include <tlhelp32.h>
 #include <shlwapi.h>
 
-#if defined(STRATOS_VR_TOGGLE) || defined(STRATOS_FOCUS) || defined(STRATOS_PRESS_START)
+#if defined(STRATOS_VR_TOGGLE) || defined(STRATOS_FOCUS) || defined(STRATOS_PRESS_START) || defined(STRATOS_PRESS_CONTINUE)
 static BOOL handled;
 static BOOL defaultInput;
 static HDESK gameDesktop;
@@ -29,7 +29,7 @@ static void line(const char *s)
     WriteFile(report, s, lstrlenA(s), &bytes, NULL);
 }
 
-#if !defined(STRATOS_VR_TOGGLE) && !defined(STRATOS_FOCUS) && !defined(STRATOS_PRESS_START)
+#if !defined(STRATOS_VR_TOGGLE) && !defined(STRATOS_FOCUS) && !defined(STRATOS_PRESS_START) && !defined(STRATOS_PRESS_CONTINUE)
 static BOOL saw_ace;
 
 /* Report Wine's current display mode, not the Android panel or X11 MSC. */
@@ -103,7 +103,7 @@ static BOOL CALLBACK inspect(HWND hwnd, LPARAM unused)
                   responded ? "responded" : "no_reply", GetTickCount() - start,
                   error, IsIconic(hwnd));
         line(buf);
-#if defined(STRATOS_VR_TOGGLE) || defined(STRATOS_FOCUS) || defined(STRATOS_PRESS_START)
+#if defined(STRATOS_VR_TOGGLE) || defined(STRATOS_FOCUS) || defined(STRATOS_PRESS_START) || defined(STRATOS_PRESS_CONTINUE)
         if (!handled && responded && IsWindowEnabled(hwnd) && !IsIconic(hwnd)) {
             // Wine may leave keyboard focus on Default after a cold start.
             // Only activate this prefix's named desktop containing AceApp.
@@ -122,18 +122,23 @@ static BOOL CALLBACK inspect(HWND hwnd, LPARAM unused)
 #if defined(STRATOS_FOCUS)
                 handled = TRUE;
                 line("gameFocused=yes\n");
-#elif defined(STRATOS_PRESS_START)
+#elif defined(STRATOS_PRESS_START) || defined(STRATOS_PRESS_CONTINUE)
                 RECT client = {0};
                 if (!GetClientRect(hwnd, &client) || client.right <= 0 || client.bottom <= 0)
                     return FALSE;
                 POINT pos = {
+#if defined(STRATOS_PRESS_CONTINUE)
+                    (client.right * 560) / 1280,
+                    (client.bottom * 425) / 720,
+#else
                     (client.right * 1150) / 1280,
                     (client.bottom * 675) / 720,
+#endif
                 };
                 POINT target = pos;
                 if (!ClientToScreen(hwnd, &pos) || !SetCursorPos(pos.x, pos.y))
                     return FALSE;
-                Sleep(450);
+                Sleep(350);
                 if (GetForegroundWindow() != hwnd || !GetCursorPos(&pos))
                     return FALSE;
                 ScreenToClient(hwnd, &pos);
@@ -141,21 +146,25 @@ static BOOL CALLBACK inspect(HWND hwnd, LPARAM unused)
                 line(buf);
                 if (pos.x != target.x || pos.y != target.y)
                     return FALSE;
-                /* Click 1 wakes/highlights the Start button; click 2 enters Main Menu. */
+                /* Click 1 wakes/highlights the button; click 2 activates it. */
                 for (int pass = 0; pass < 2; ++pass) {
                     INPUT btn = {0};
                     btn.type = INPUT_MOUSE;
                     btn.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
                     if (!SendInput(1, &btn, sizeof(btn)))
                         return FALSE;
-                    Sleep(160);
+                    Sleep(140);
                     btn.mi.dwFlags = MOUSEEVENTF_LEFTUP;
                     SendInput(1, &btn, sizeof(btn));
                     if (pass == 0)
-                        Sleep(600);
+                        Sleep(450);
                 }
                 handled = TRUE;
+#if defined(STRATOS_PRESS_CONTINUE)
+                line("Continue sent to game\n");
+#else
                 line("Start sent to game\n");
+#endif
 #elif defined(STRATOS_VR_CENTER)
                 INPUT key = {0};
                 key.type = INPUT_KEYBOARD;
@@ -202,7 +211,7 @@ static BOOL CALLBACK inspect(HWND hwnd, LPARAM unused)
               rect.right - rect.left, rect.bottom - rect.top, IsWindowEnabled(hwnd),
               hwnd == GetForegroundWindow());
     line(buf);
-#if !defined(STRATOS_VR_TOGGLE) && !defined(STRATOS_FOCUS) && !defined(STRATOS_PRESS_START)
+#if !defined(STRATOS_VR_TOGGLE) && !defined(STRATOS_FOCUS) && !defined(STRATOS_PRESS_START) && !defined(STRATOS_PRESS_CONTINUE)
     if (!lstrcmpA(cls, "AceApp")) {
         saw_ace = TRUE;
         // Wine thread IDs identify the corresponding FEX statistics slot.
@@ -224,7 +233,7 @@ void mainCRTStartup(void)
                          NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (report == INVALID_HANDLE_VALUE) ExitProcess(1);
     DWORD access = DESKTOP_READOBJECTS | DESKTOP_ENUMERATE | DESKTOP_CREATEWINDOW | DESKTOP_WRITEOBJECTS;
-#if defined(STRATOS_VR_TOGGLE) || defined(STRATOS_FOCUS) || defined(STRATOS_PRESS_START)
+#if defined(STRATOS_VR_TOGGLE) || defined(STRATOS_FOCUS) || defined(STRATOS_PRESS_START) || defined(STRATOS_PRESS_CONTINUE)
     access |= DESKTOP_SWITCHDESKTOP;
 #endif
     HDESK desktop = OpenDesktopW(L"shell", 0, FALSE, access);
@@ -238,7 +247,7 @@ void mainCRTStartup(void)
         else line("inputDesktop=other\n");
     }
     if (input) CloseDesktop(input);
-#if defined(STRATOS_VR_TOGGLE) || defined(STRATOS_FOCUS) || defined(STRATOS_PRESS_START)
+#if defined(STRATOS_VR_TOGGLE) || defined(STRATOS_FOCUS) || defined(STRATOS_PRESS_START) || defined(STRATOS_PRESS_CONTINUE)
     if (!desktop || GetThreadDesktop(GetCurrentThreadId()) != desktop) ExitProcess(3);
     if (lstrcmpiW(inputName, L"shell") && lstrcmpiW(inputName, L"Default")) ExitProcess(4);
     gameDesktop = desktop;
@@ -254,7 +263,7 @@ void mainCRTStartup(void)
         } while (Process32NextW(snapshot, &entry));
     }
     if (snapshot != INVALID_HANDLE_VALUE) CloseHandle(snapshot);
-#if !defined(STRATOS_VR_TOGGLE) && !defined(STRATOS_FOCUS) && !defined(STRATOS_PRESS_START)
+#if !defined(STRATOS_VR_TOGGLE) && !defined(STRATOS_FOCUS) && !defined(STRATOS_PRESS_START) && !defined(STRATOS_PRESS_CONTINUE)
     if (!saw_ace && desktop && GetThreadDesktop(GetCurrentThreadId()) == desktop) display_mode(NULL);
 #endif
     wsprintfA(buf, "gamePid=%lu visible=%u dialogs=%u\n", game, visible, dialogs);

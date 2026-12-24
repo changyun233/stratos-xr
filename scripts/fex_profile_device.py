@@ -29,7 +29,7 @@ test "$(stat -c %u "$f")" = "$(id -u)" || exit 1
 """
 # Protect slot membership with an epoch on the device. Individual counters
 # from the same live thread can still advance between reads.
-EXEC_MODES = ("private-exec", "oryon-10x", "oryon-recycle", "oryon-jit", "oryon-ir")
+EXEC_MODES = ("private-exec", "oryon-10x", "oryon-vol", "oryon-recycle", "oryon-jit", "oryon-ir")
 MODES = ("profile-stats", "profile-causes", *EXEC_MODES)
 
 
@@ -38,6 +38,7 @@ def snapshot_command(mode):
         raise ValueError("Expected a private counter build")
     expected = {"profile-stats": fex.PROFILE_SHA256, "profile-causes": fex.CAUSES_SHA256,
                 "private-exec": fex.EXEC_SHA256, "oryon-10x": fex.ORYON_10X_SHA256,
+                "oryon-vol": fex.ORYON_VOL_SHA256,
                 "oryon-recycle": fex.ORYON_RECYCLE_SHA256, "oryon-jit": fex.ORYON_JIT_SHA256,
                 "oryon-ir": fex.ORYON_IR_SHA256}[mode]
     return fex.CHECK + f"""

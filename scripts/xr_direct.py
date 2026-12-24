@@ -10,18 +10,19 @@ import subprocess
 import time
 
 if __package__:
-    from . import direct_cores, pico_boot, phase1, steam, vr, window_fex, fex_profile_device, window_hwvideo, window_mf_freeze
+    from . import direct_cores, pico_boot, phase1, steam, vr, window_fex, fex_profile_device, window_hwvideo, window_mf_freeze, window_mf_pool
     from .window_codec_evidence import collect_codec_evidence
 else:
-    import direct_cores, pico_boot, phase1, steam, vr, window_fex, fex_profile_device, window_hwvideo, window_mf_freeze
+    import direct_cores, pico_boot, phase1, steam, vr, window_fex, fex_profile_device, window_hwvideo, window_mf_freeze, window_mf_pool
     from window_codec_evidence import collect_codec_evidence
 
 TSO_MODES = ("strict", "no-vec-tso", "relaxed")
+GAME_TSO_MODES = ("off", "half", "strict")
 DXGI_LIMITS = (12, 15, 24, 30)
 
 
 def environment(p, *, sr_mode="sgsr1", interp_mode="ptw-depth", spirv_cache=False,
-                tso_mode="strict", jsc_baseline=False, uma_clamp=None, quiet_logs=False,
+                tso_mode="strict", jsc_baseline=False, jsc_regexp=False, uma_clamp=None, quiet_logs=False,
                 sleep_mirror=False, triple_ring=False, dxgi_fps_limit=None):
     if tso_mode not in TSO_MODES:
         raise ValueError(f"Unsupported TSO mode: {tso_mode}")
@@ -57,7 +58,7 @@ def environment(p, *, sr_mode="sgsr1", interp_mode="ptw-depth", spirv_cache=Fals
     if jsc_baseline:
         env.update(JSC_useLLInt="true", JSC_useJIT="true",
                    JSC_useDFGJIT="false", JSC_useFTLJIT="false",
-                   JSC_useRegExpJIT="false",
+                   JSC_useRegExpJIT="true" if jsc_regexp else "false",
                    JSC_useConcurrentJIT="false", JSC_useConcurrentGC="false")
     if quiet_logs:
         env.update(VKD3D_DEBUG="err", DXVK_LOG_LEVEL="none", WINEDEBUG="-all")
@@ -215,6 +216,119 @@ def game_block_limit(desktop, limit):
     window_fex.stage(f"{window_fex.BASE}/{filename}", json.dumps(config).encode())
     tokens[tokens.index("FEX_MAXINST=500")] = f"FEX_APP_CONFIG=C:/stratos-xr/{filename}"
     return desktop.replace(env, "envVars=" + " ".join(tokens), 1)
+
+
+FEX_DIRECT_CACHE_DIR = "fex-direct-oryon"
+DEFAULT_VOLATILE_META = (
+    "FlightSimulator2024.exe;d184000-e543a00:"
+    "libcrypto-3-x64.dll:lib_json.dll:WwiseLibPCx64P.dll:Simplygon.dll:zstd.dll"
+)
+
+
+def game_fast_boot_config(desktop, *, game_tso="strict", disk_cache=False, l2_cache=True,
+                          block_limit=500, volatile_meta=None):
+    """Scope TSO relaxation, L1/L2 lookup cache, and FOZ disk cache strictly to FlightSimulator2024.exe."""
+    if game_tso not in GAME_TSO_MODES or block_limit not in (128, 500):
+        raise ValueError("Unsupported game fast-boot FEX setting")
+    env, = [line for line in desktop.splitlines() if line.startswith("envVars=")]
+    tokens = env[8:].split()
+    if any(t.startswith("FEX_APP_CONFIG=") for t in tokens):
+        raise ValueError("Conflicting FEX_APP_CONFIG in Direct shortcut")
+    base_cfg = {
+        "Multiblock": "1",
+        "MaxInst": "500",
+        "TSOEnabled": "1",
+        "VectorTSOEnabled": "1",
+        "MemcpySetTSOEnabled": "1",
+        "HalfBarrierTSOEnabled": "0",
+        "DiskCache": "0",
+    }
+    game_cfg = {
+        "Multiblock": "1",
+        "MaxInst": str(block_limit),
+        "VolatileMetadata": "1",
+        "DiskCache": "1" if disk_cache else "0",
+    }
+    if game_tso == "off":
+        game_cfg.update(TSOEnabled="0", VectorTSOEnabled="0", MemcpySetTSOEnabled="0", HalfBarrierTSOEnabled="0")
+    elif game_tso == "half":
+        game_cfg.update(TSOEnabled="1", VectorTSOEnabled="0", MemcpySetTSOEnabled="0", HalfBarrierTSOEnabled="1")
+    else:
+        game_cfg.update(TSOEnabled="1", VectorTSOEnabled="1", MemcpySetTSOEnabled="1", HalfBarrierTSOEnabled="0")
+    if l2_cache:
+        game_cfg.update(DisableL2Cache="0", DynamicL1Cache="0")
+    if volatile_meta:
+        game_cfg["ExtendedVolatileMetadata"] = volatile_meta
+    if disk_cache:
+        window_fex.private(f"test ! -L {window_fex.BASE}/{FEX_DIRECT_CACHE_DIR} && mkdir -p {window_fex.BASE}/{FEX_DIRECT_CACHE_DIR}")
+        game_cfg.update(
+            DiskCacheFileMapping="1",
+            DiskCachePath=f"C:/stratos-xr/{FEX_DIRECT_CACHE_DIR}/",
+            DiskCachePruneStaleEntries="0",
+            DiskCacheMaxFileSize="1073741824",
+        )
+    vol_tag = "-vol" if volatile_meta else ""
+    filename = f"direct-fast-boot-{game_tso}-{int(bool(disk_cache))}-{int(bool(l2_cache))}-{block_limit}{vol_tag}.json"
+    payload = json.dumps({"Config": base_cfg, "AppOverrides": {"FlightSimulator2024.exe": game_cfg}}, sort_keys=True).encode()
+    window_fex.stage(f"{window_fex.BASE}/{filename}", payload)
+    stripped_prefixes = [
+        "FEX_TSOENABLED=", "FEX_VECTORTSOENABLED=", "FEX_MEMCPYSETTSOENABLED=",
+        "FEX_HALFBARRIERTSOENABLED=", "FEX_VOLATILEMETADATA=",
+        "FEX_MAXINST=", "FEX_MULTIBLOCK=",
+    ]
+    if disk_cache:
+        stripped_prefixes.append("FEX_DISKCACHE=")
+    stripped_tuple = tuple(stripped_prefixes)
+    filtered = [t for t in tokens if not t.startswith(stripped_tuple)]
+    if not disk_cache and not any(t.startswith("FEX_DISKCACHE=") for t in filtered):
+        filtered.append("FEX_DISKCACHE=0")
+    filtered.append(f"FEX_APP_CONFIG=C:/stratos-xr/{filename}")
+    return desktop.replace(env, "envVars=" + " ".join(filtered), 1), filename
+
+
+def stage_mf_pool(p, overrides):
+    """Stage 4K IMFMediaBuffer recycling (stratosmfpool.dll) while keeping continuous hardware AVC + GPU color."""
+    mf_data = window_mf_pool.artifact()
+    mf_sha = hashlib.sha256(mf_data).hexdigest()
+    mf_rel = f"{p.base}/vr/direct/mf-pool"
+    vr.device(f"""
+test -f "$vr/.stratos-test"
+mkdir -p "$vr/direct/mf-pool/aarch64-windows" "$vr/direct/mf-pool/aarch64-unix"
+wg=.wine/drive_c/windows/system32/winegstreamer.dll
+stock_bak=.window-1080/winegstreamer.stock.{window_mf_pool.STOCK}
+test -f "$wg" && test ! -L "$wg"
+if ! test -f "$vr/direct/winegstreamer.before"; then
+    cur_sha=$(sha256sum "$wg" | cut -c1-64)
+    if test "$cur_sha" = {window_mf_pool.STOCK}; then
+        cp -p "$wg" "$vr/direct/winegstreamer.before.tmp"
+    elif test -f "$stock_bak" && test ! -L "$stock_bak" && test "$(sha256sum "$stock_bak" | cut -c1-64)" = {window_mf_pool.STOCK}; then
+        cp -p "$stock_bak" "$vr/direct/winegstreamer.before.tmp"
+    else
+        echo "Unrecognized winegstreamer.dll without stock backup" >&2; exit 1
+    fi
+    mv -f "$vr/direct/winegstreamer.before.tmp" "$vr/direct/winegstreamer.before"
+fi
+test "$(sha256sum "$vr/direct/winegstreamer.before" | cut -c1-64)" = {window_mf_pool.STOCK}
+u="$vr/direct/mf-pool/aarch64-unix/{window_mf_pool.MODULE}.so"
+test ! -L "$u"
+if ! test -e "$u"; then
+    cp -p "$proton/lib/wine/aarch64-unix/winegstreamer.so" "$u.tmp" && mv -f "$u.tmp" "$u"
+fi
+test "$(sha256sum "$u" | cut -c1-64)" = {window_mf_pool.UNIX}
+""")
+    pe_dest = f"{mf_rel}/aarch64-windows/{window_mf_pool.MODULE}.dll"
+    p.put(pe_dest, mf_data)
+    if p.private("sha256sum " + pe_dest).split()[0] != mf_sha:
+        raise ValueError("stratosmfpool staging failed")
+    vr.device(f"""
+wg=.wine/drive_c/windows/system32/winegstreamer.dll
+cp "$vr/direct/mf-pool/aarch64-windows/{window_mf_pool.MODULE}.dll" "$wg.next"
+test "$(sha256sum "$wg.next" | cut -c1-64)" = {mf_sha}
+mv -f "$wg.next" "$wg"
+""")
+    priv_root = p.private("pwd").strip()
+    append_dll_path(overrides, f"{priv_root}/{mf_rel}")
+    overrides["STRATOS_MF_POOL"] = "1"
 
 
 def restore_experiment(p, entry, experiment, baseline):
@@ -437,12 +551,22 @@ def verify_fex_profile(mode):
 
 def game(p, *, webview=False, vfs_cache=False, fex_mode=None, sr_mode="sgsr1",
          interp_mode="ptw-depth", spirv_cache=False, tso_mode="strict",
-         jsc_baseline=False, uma_clamp=None, boot_video_freeze=False,
+         jsc_baseline=False, jsc_regexp=False, uma_clamp=None, boot_video_freeze=False,
+         mf_pool=False, fex_fast_boot=False, fex_game_tso="strict", fex_disk_cache=False, fex_l2_cache=True,
+         fex_volatile_meta=False,
          arm64ec_middleware=False, quiet_logs=False, sleep_mirror=False,
          triple_ring=False, dxgi_fps_limit=None, boot_prime=False, fex_max_inst=None, evshim_fast_read=False,
          adb_cores=None):
     if fex_max_inst is not None and (not fex_mode or fex_max_inst not in (128, 500)):
         raise ValueError("Use a profiled FEX run and a supported block limit")
+    if fex_fast_boot and (not fex_mode or tso_mode != "strict"):
+        raise ValueError("--fex-fast-boot requires --fex-mode and replaces global --tso-mode")
+    if fex_volatile_meta and (not fex_fast_boot or fex_mode != "oryon-vol"):
+        raise ValueError("--fex-volatile-meta requires --fex-fast-boot and --fex-mode oryon-vol")
+    if boot_video_freeze and mf_pool:
+        raise ValueError("Choose at most one winegstreamer media buffer mode")
+    if jsc_regexp and not jsc_baseline:
+        raise ValueError("--jsc-regexp requires --jsc-baseline")
     if jsc_baseline and not fex_mode:
         raise ValueError("--jsc-baseline requires --fex-mode (e.g. oryon-10x)")
     if fex_mode:
@@ -485,7 +609,7 @@ cp -p "$vr/direct/steam.before" "$desktop.clean" && mv -f "$desktop.clean" "$des
     desktop = p.private("cat " + entry)
     overrides = environment(
         p, sr_mode=sr_mode, interp_mode=interp_mode, spirv_cache=spirv_cache,
-        tso_mode=tso_mode, jsc_baseline=jsc_baseline, uma_clamp=uma_clamp,
+        tso_mode=tso_mode, jsc_baseline=jsc_baseline, jsc_regexp=jsc_regexp, uma_clamp=uma_clamp,
         quiet_logs=quiet_logs, sleep_mirror=sleep_mirror, triple_ring=triple_ring,
         dxgi_fps_limit=dxgi_fps_limit,
     )
@@ -532,7 +656,11 @@ cp -p "$vr/direct/steam.before" "$desktop.clean" && mv -f "$desktop.clean" "$des
             "GST_PLUGIN_PATH", "GST_PLUGIN_PATH_1_0", "GST_REGISTRY", "GST_REGISTRY_1_0",
         ])
     else:
-        vr.device(r'''
+        if mf_pool:
+            stage_mf_pool(p, overrides)
+            keys.append("STRATOS_MF_POOL")
+        else:
+            vr.device(r'''
 if test -f "$vr/direct/winegstreamer.before"; then
     cp -p "$vr/direct/winegstreamer.before" .wine/drive_c/windows/system32/winegstreamer.dll.restore
     mv -f .wine/drive_c/windows/system32/winegstreamer.dll.restore .wine/drive_c/windows/system32/winegstreamer.dll
@@ -552,11 +680,18 @@ fi
     if triple_ring:
         keys.append("STRATOS_XR_TRIPLE_RING")
     baseline = apply_desktop_env(desktop, overrides, keys)
-    if fex_max_inst is not None:
-        desktop = game_block_limit(desktop, fex_max_inst)
     if evshim_fast_read:
         stage_fast_read(p, overrides)
     desktop = apply_desktop_env(desktop, overrides, keys)
+    fast_boot_cfg = None
+    if fex_fast_boot:
+        desktop, fast_boot_cfg = game_fast_boot_config(
+            desktop, game_tso=fex_game_tso, disk_cache=fex_disk_cache,
+            l2_cache=fex_l2_cache, block_limit=fex_max_inst or 500,
+            volatile_meta=DEFAULT_VOLATILE_META if fex_volatile_meta else None,
+        )
+    elif fex_max_inst is not None:
+        desktop = game_block_limit(desktop, fex_max_inst)
     vr.device('''
 lib=.wine/drive_c/windows/system32/d3d12core.dll
 cp "$vr/direct/d3d12core.dll" "$lib.next" && mv -f "$lib.next" "$lib"
@@ -568,7 +703,7 @@ if test -f "$vr/stratos_xr.log"; then mv "$vr/stratos_xr.log" "$vr/direct/sample
     try:
         if adb_cores:
             child = direct_cores.launch(p, entry, desktop, lambda: steam.request_session(p, "resume"),
-                                        apply_desktop_env)
+                                        apply_desktop_env, mode=adb_cores)
         else:
             p.put(entry, desktop.encode())
             steam.request_session(p, "resume")
@@ -577,7 +712,7 @@ if test -f "$vr/stratos_xr.log"; then mv "$vr/stratos_xr.log" "$vr/direct/sample
         expected_dxgi = overrides.get("DXVK_CONFIG", "dxgi.maxDeviceMemory=4096;dxgi.maxSharedMemory=5120")
         wait_game(expected_dxgi=expected_dxgi, expected_fps=dxgi_fps_limit)
     finally:
-        if evshim_fast_read or fex_max_inst is not None:
+        if evshim_fast_read or fex_max_inst is not None or fex_fast_boot:
             restore_experiment(p, entry, desktop, baseline)
     if evshim_fast_read:
         vr.device(r"""
@@ -586,7 +721,14 @@ grep -Fq '/vr/direct/libstratos_evread.so' "/proc/$pid/maps"
 if grep -Fq '/libevshim.so' "/proc/$pid/maps"; then exit 1; fi
 """)
         print("Verified fast evshim read path in MSFS.")
-    if fex_max_inst is not None:
+    if fast_boot_cfg is not None:
+        vr.device(rf"""
+pid=$(ps -A -o PID,NAME | awk '/MSFS2024.*FlightSimulator2024[.]exe$/ {{print $1}}')
+tr '\000' '\n' < "/proc/$pid/environ" | grep -Fxq 'FEX_APP_CONFIG=C:/stratos-xr/{fast_boot_cfg}'
+if tr '\000' '\n' < "/proc/$pid/environ" | grep -Eq '^FEX_(TSOENABLED|VECTORTSOENABLED|MEMCPYSETTSOENABLED|MAXINST)='; then exit 1; fi
+""")
+        print(f"Game environment verified fast-boot FEX profile {fast_boot_cfg}.")
+    elif fex_max_inst is not None:
         vr.device(rf"""
 pid=$(ps -A -o PID,NAME | awk '/MSFS2024.*FlightSimulator2024[.]exe$/ {{print $1}}')
 tr '\000' '\n' < "/proc/$pid/environ" | grep -Fxq 'FEX_APP_CONFIG=C:/stratos-xr/direct-block-{fex_max_inst}.json'
@@ -806,18 +948,34 @@ def parse_args(argv=None):
                         help="Enable persistent serialized SPIR-V disk cache (disable shader_module_identifier)")
     parser.add_argument("--tso-mode", choices=TSO_MODES, default="strict",
                         help="FEX memory ordering mode. Non-strict modes are experimental.")
-    parser.add_argument("--adb-cores", choices=("all", "prime"),
-                        help="B3110 debug Wine via run-as. Keep ADB connected. prime pins MSFS main after swapchain.")
+    parser.add_argument("--fex-fast-boot", action="store_true",
+                        help="Scope FEX TSO policy, static L1/L2 lookup cache, and volatile metadata to MSFS 2024")
+    parser.add_argument("--fex-game-tso", choices=GAME_TSO_MODES, default="strict",
+                        help="Game-only TSO policy used with --fex-fast-boot (default: strict)")
+    parser.add_argument("--fex-disk-cache", dest="fex_disk_cache", action="store_true", default=False,
+                        help="Enable experimental FOZ disk cache inside --fex-fast-boot")
+    parser.add_argument("--no-fex-disk-cache", dest="fex_disk_cache", action="store_false",
+                        help="Keep FOZ disk cache disabled inside --fex-fast-boot (default)")
+    parser.add_argument("--no-fex-l2-cache", dest="fex_l2_cache", action="store_false",
+                        help="Keep default L1/L2 cache sizing inside --fex-fast-boot")
+    parser.add_argument("--fex-volatile-meta", action="store_true",
+                        help="Disable scalar TSO on Arxan unpacker RVA range and pure-compute middleware DLLs via ExtendedVolatileMetadata")
+    parser.add_argument("--adb-cores", choices=("all", "prime", "turbo"),
+                        help="B3110 debug Wine via run-as. Keep ADB connected. turbo partitions fast vs background cores.")
     parser.add_argument("--boot-prime", action="store_true",
                         help="Probe XR application-main classification at game creation (requires --quad-xr --boot-prime-probe APK)")
     parser.add_argument("--dxgi-fps-limit", type=int, choices=DXGI_LIMITS,
                         help="Limit vkd3d DXGI presentation for the entire game process, including after loading")
     parser.add_argument("--jsc-baseline", action="store_true",
                         help="Enable bounded CoherentGT JSC Baseline JIT (requires --fex-mode)")
+    parser.add_argument("--jsc-regexp", action="store_true",
+                        help="Enable CoherentGT JSC Yarr RegExp JIT alongside --jsc-baseline")
     parser.add_argument("--uma-clamp", nargs=2, type=int, metavar=("DEVICE_MIB", "SHARED_MIB"), default=None,
                         help="Override DXGI dedicated/shared VRAM budget (e.g. 2560 2560 to stop ZRAM thrashing)")
     parser.add_argument("--boot-video-freeze", action="store_true",
                         help="Enable 4K boot video first-frame freeze (GStreamer + stratosmffreeze.dll)")
+    parser.add_argument("--mf-pool", action="store_true",
+                        help="Recycle 4K IMFMediaBuffer frames (stratosmfpool.dll) while keeping continuous hardware AVC")
     parser.add_argument("--arm64ec-middleware", action="store_true",
                         help="Enable native ARM64EC zlib + Aftermath/Tobii stubs via private WINEDLLPATH")
     parser.add_argument("--quiet-logs", action="store_true",
@@ -831,8 +989,8 @@ def parse_args(argv=None):
                              "Leaves startup experiments and UMA limits unchanged.")
     args = parser.parse_args(argv)
     if args.adb_cores and (args.boot_prime or args.game or args.network_probe or args.html_probe
-                           or args.verify_video is not None or (args.adb_cores == "prime" and not args.game_webview)):
-        parser.error("Use --adb-cores all for the sample, all or prime with --game-webview, without --boot-prime")
+                           or args.verify_video is not None or (args.adb_cores in ("prime", "turbo") and not args.game_webview)):
+        parser.error("Use --adb-cores all for the sample, all/prime/turbo with --game-webview, without --boot-prime")
     if args.preset_10x:
         if not (args.game or args.game_webview):
             parser.error("--10x requires --game or --game-webview")
@@ -840,12 +998,21 @@ def parse_args(argv=None):
         args.triple_ring = True
     if args.fex_max_inst is not None and not args.fex_mode:
         parser.error("--fex-max-inst requires --fex-mode")
+    if args.fex_fast_boot and (not args.fex_mode or args.tso_mode != "strict"):
+        parser.error("--fex-fast-boot requires --fex-mode and default --tso-mode strict")
+    if args.fex_volatile_meta and (not args.fex_fast_boot or args.fex_mode != "oryon-vol"):
+        parser.error("--fex-volatile-meta requires --fex-fast-boot and --fex-mode oryon-vol")
+    if args.boot_video_freeze and args.mf_pool:
+        parser.error("--boot-video-freeze and --mf-pool are mutually exclusive")
+    if args.jsc_regexp and not args.jsc_baseline:
+        parser.error("--jsc-regexp requires --jsc-baseline")
     if args.fex_mode and not args.game_webview:
         parser.error("--fex-mode requires --game-webview")
     if args.jsc_baseline and not args.fex_mode:
         parser.error("--jsc-baseline requires --fex-mode")
     game_only = (args.evshim_fast_read or args.vfs_cache or args.spirv_cache or args.tso_mode != "strict" or
-                 args.jsc_baseline or args.uma_clamp is not None or args.boot_video_freeze or
+                 args.jsc_baseline or args.jsc_regexp or args.uma_clamp is not None or args.boot_video_freeze or
+                 args.mf_pool or args.fex_fast_boot or
                  args.arm64ec_middleware or args.quiet_logs or args.sleep_2d_mirror or
                  args.dxgi_fps_limit is not None or args.boot_prime)
     if game_only and not (args.game or args.game_webview):
@@ -874,8 +1041,12 @@ def main():
         game(
             p, webview=args.game_webview, vfs_cache=args.vfs_cache, fex_mode=args.fex_mode,
             sr_mode=args.sr_mode, interp_mode=args.interp_mode, spirv_cache=args.spirv_cache,
-            tso_mode=args.tso_mode, jsc_baseline=args.jsc_baseline, uma_clamp=args.uma_clamp,
-            boot_video_freeze=args.boot_video_freeze, arm64ec_middleware=args.arm64ec_middleware,
+            tso_mode=args.tso_mode, jsc_baseline=args.jsc_baseline, jsc_regexp=args.jsc_regexp,
+            uma_clamp=args.uma_clamp, boot_video_freeze=args.boot_video_freeze,
+            mf_pool=args.mf_pool, fex_fast_boot=args.fex_fast_boot, fex_game_tso=args.fex_game_tso,
+            fex_disk_cache=args.fex_disk_cache, fex_l2_cache=args.fex_l2_cache,
+            fex_volatile_meta=args.fex_volatile_meta,
+            arm64ec_middleware=args.arm64ec_middleware,
             quiet_logs=args.quiet_logs, sleep_mirror=args.sleep_2d_mirror,
             triple_ring=args.triple_ring, dxgi_fps_limit=args.dxgi_fps_limit, boot_prime=args.boot_prime, adb_cores=args.adb_cores,
             fex_max_inst=args.fex_max_inst, evshim_fast_read=args.evshim_fast_read,

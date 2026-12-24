@@ -48,9 +48,13 @@ case ${1:-reuse} in
         link=
         flags=(-DCMAKE_SHARED_LINKER_FLAGS=-Wl,--no-insert-timestamp)
         ;;
-    oryon-ir|oryon-jit|oryon-recycle|oryon-10x)
+    oryon-ir|oryon-jit|oryon-recycle|oryon-vol|oryon-10x)
         patches=(arm64ec-foz-view.patch block-links-lifetime.patch window-profile-stats.patch window-profile-causes.patch window-private-exec-pages.patch oryon-sve128-nogather.patch aot-bionic-fixes.patch)
         prefix=../oryon-10x
+        if [[ $1 == oryon-vol ]]; then
+            patches+=(extended-volatile-metadata-fix.patch)
+            prefix=../oryon-vol
+        fi
         if [[ $1 == oryon-ir ]]; then
             patches+=(window-jit-ranges.patch window-ir.patch)
             prefix=../oryon-ir
@@ -67,7 +71,7 @@ case ${1:-reuse} in
         # Schedule the emulator for Oryon Gen3 without changing the target ISA, and emit deterministic timestamps.
         flags=(-DCMAKE_C_FLAGS=-mtune=oryon-1 -DCMAKE_CXX_FLAGS=-mtune=oryon-1 -DCMAKE_SHARED_LINKER_FLAGS=-Wl,--no-insert-timestamp -DCMAKE_EXE_LINKER_FLAGS=-Wl,--no-insert-timestamp)
         ;;
-    *) echo 'Usage: scripts/build-window-fex.sh [reuse|view|view-tuned|lifetime|helper64|cache-stats|link-stats|l1-layout|collect|oryon-10x|oryon-recycle|oryon-jit|oryon-ir|core-lto]' >&2; exit 2 ;;
+    *) echo 'Usage: scripts/build-window-fex.sh [reuse|view|view-tuned|lifetime|helper64|cache-stats|link-stats|l1-layout|collect|oryon-10x|oryon-vol|oryon-recycle|oryon-jit|oryon-ir|core-lto]' >&2; exit 2 ;;
 esac
 patch_dir=$PWD/../../patches/fex
 if [[ ! -f "$src/Source/Windows/ARM64EC/Module.cpp" ]] ||

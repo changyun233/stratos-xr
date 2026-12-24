@@ -52,8 +52,14 @@ class Oryon10xFexTest(unittest.TestCase):
         self.assertFalse(any("PAGE_EXECUTE_READ" in line for line in image_tracker_added))
         self.assertIn("replace_filename(NewExecName)", aot_patch)
 
+        vol_patch = (REPO_ROOT / "patches/fex/extended-volatile-metadata-fix.patch").read_text()
+        self.assertIn("std::shared_mutex ForceTSOMutex;", vol_patch)
+        self.assertIn("BlockInForceTSOValidRange = true;", vol_patch)
+        self.assertIn("DecodedInfo->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO", vol_patch)
+
         script = (REPO_ROOT / "scripts/build-window-fex.sh").read_text()
         self.assertIn("oryon-10x)", script)
+        self.assertIn("extended-volatile-metadata-fix.patch", script)
         for p in ("arm64ec-foz-view.patch", "block-links-lifetime.patch", "window-profile-stats.patch",
                   "window-profile-causes.patch", "window-private-exec-pages.patch",
                   "oryon-sve128-nogather.patch", "aot-bionic-fixes.patch"):
@@ -93,6 +99,13 @@ class Oryon10xFexTest(unittest.TestCase):
 
         # Verify window_fex.lifetime_binary validates the real built DLL cleanly
         self.assertEqual(fex.lifetime_binary("oryon-10x"), dll)
+
+        vol_dir = REPO_ROOT / "build" / fex.ORYON_VOL_BUILD
+        if vol_dir.is_dir():
+            vol_dll = (vol_dir / fex.BINARY).read_bytes()
+            self.assertEqual(vol_dll[64:81], b"Wine builtin DLL\0")
+            self.assertEqual(hashlib.sha256(vol_dll).hexdigest(), fex.ORYON_VOL_SHA256)
+            self.assertEqual(fex.lifetime_binary("oryon-vol"), vol_dll)
 
     def test_window_fex_oryon_10x_install_and_rollback(self):
         with tempfile.TemporaryDirectory() as tmp:

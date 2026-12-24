@@ -8,6 +8,7 @@ case "${1:-window}" in
     center-vr) exe=StratosCenterVR.exe; report=window.txt ;;
     toggle-vr) exe=StratosToggleVR.exe; report=window.txt ;;
     press-start) exe=StratosPressStart.exe; report=window.txt ;;
+    press-continue) exe=StratosPressContinue.exe; report=window.txt ;;
     mirror-small) exe=StratosMirror.exe; report=mirror.txt ;;
     mirror-restore) exe=StratosRestore.exe; report=mirror.txt ;;
     sm67) exe=StratosSM67.exe; report=sm67.txt ;;
@@ -26,7 +27,7 @@ if [[ ${1:-window} == foreground ]]; then
     "${device[@]}" shell -T sh -es "$pid" < tools/android/window-focus.sh
     exit
 fi
-if [[ $exe == StratosCenterVR.exe || $exe == StratosToggleVR.exe || $exe == StratosPressStart.exe || $exe == StratosMirror.exe || $exe == StratosRestore.exe ]]; then
+if [[ $exe == StratosCenterVR.exe || $exe == StratosToggleVR.exe || $exe == StratosPressStart.exe || $exe == StratosPressContinue.exe || $exe == StratosMirror.exe || $exe == StratosRestore.exe ]]; then
     "${device[@]}" "${app[@]}" sh -es <<'GUARD'
 cd files/imagefs/home
 test "$(readlink xuser)" = ./xuser-4

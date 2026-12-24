@@ -147,3 +147,26 @@ python3 -B scripts/xr_direct.py --game-webview --10x --fex-mode oryon-10x --adb-
 - 第四组挂载 115.0553 秒，其中主执行 98.2333、系统更新 2.5318、广播 14.2900。约第 300 秒主线程累计可运行等待 14.17 秒，前一轮 [evshim 实验](BOOT_FEX_EVSHIM.md) 同期约 33.66 秒，第四组仍需 115.2518 秒。
 - 高通 AVC 严格审计通过，观测到 12,259 帧。约 317–319 秒确认 Start，330.85–333.67 秒确认完整交互菜单，含人工等待。消息泵 123 ms。未达到 100 秒。先按 all 和 prime 交叉复测，分开评估开放全部核心和固定主线程的效果。
 - 调试样例实测四视图 2100 帧、释放计数 2098、宿主绘制与 xrDestroyInstance 成功，外层 Wine 启动器仍返回 1。仅当样例已通过验证且 Wine 已空闲时单独打印该警告。游戏路径仍报告非零退出。原型游戏退出后确认 shutdown-complete=1，手动结束残留 WinHandler 后归档并恢复 UserCfg。新增的按会话标记清理已在样例复验，完整游戏尚未用封装后的命令复测。
+
+## RVA 局部 TSO 放宽（`oryon-vol`）、4K 媒体缓冲池与线程分区实验
+
+2026-12-24，沿用独立 `xuser-4`、完整内容、4096/5120 MiB DXGI 限额、`libmap_merge_shim.so`、`libstratos_turnip_ahb.so` 与持续高通 `c2.qti.avc.decoder` 硬解 + Adreno GPU 转色，针对启动期翻译内存序、4K 循环视频缓冲与核心竞争新增三项可选开关（默认 `--10x` 与 `oryon-10x` 路径保持不变）：
+
+1. **按 RVA/模块放宽标量 TSO（`oryon-vol` + `--fex-volatile-meta`）**：
+   - 全局关闭 `FlightSimulator2024.exe` 标量 TSO（`--fex-game-tso off`）会在主代码段 `.text[0]`（`RVA 0x00001000..0x07de5a00`）的无锁纤程/工作窃取调度器处触发 `0xC0000005` 访问违例（`+0x04466E6C`）；热 FOZ `DiskCache=1` 亦会与自修改解压段冲突导致交换链创建前退出，故 `--fex-fast-boot` 默认保持 `strict` TSO 与 `DiskCache=0`。
+   - [extended-volatile-metadata-fix.patch](../patches/fex/extended-volatile-metadata-fix.patch) 修复了上游 FEX 2610 `ExtendedVolatileMetadata` 的三处缺陷：无指令例外列表时 `BlockInForceTSOValidRange` 未置位导致整段失效、`FLAG_FORCE_TSO`（`XCHG`/隐式 `LOCK`）被区间覆盖以及并发加载 DLL 时 `ForceTSOValidRanges` 缺少读写锁保护（`ForceTSOMutex`），并补充小写模块名匹配。
+   - 构建并校验 `oryon-vol`（先通过四视图 `hello_xr` 2,100 帧与 2,098 次释放）后，可通过 `--fex-mode oryon-vol --fex-fast-boot --fex-volatile-meta` 仅对单线程自解压段 `.text[12]`（`d184000-e543a00`）及纯计算中间件 DLL 放宽标量 TSO，保留主引擎严格 TSO。
+2. **4K 媒体帧缓冲复用（`--mf-pool`）**：
+   - 在保持高通硬件 AVC 持续解码和 `--verify-video` 严格校验通过的前提下，复用 `stratosmfpool.dll` 的 4K `IMFMediaBuffer`，实测第 1–4 组 VFS 挂载全程 `SwapPss` 保持 `0 KiB`、`MemAvailable` 维持在 `2.0–3.2 GiB`，消除启动中段 ZRAM 换页抖动并降低 `wine_threadpool` 复制负载。
+3. **8 核工作/后台线程分区（`--adb-cores turbo`）与恢复弹窗探针**：
+   - [direct_cores.py](../scripts/direct_cores.py) 新增 `turbo` 模式，将 2D 阶段渲染、媒体、音频及辅助进程放到后台核掩码 `0xc0`，同时确保包含 `wine_threadpool` 在内的全部工作线程保留在快核 `0x3f`，并在会话结束时退出后台轮询子进程；[live-probe.sh](../scripts/live-probe.sh) 新增 `press-continue` 用于处理异常退出后的恢复确认框。
+
+```bash
+bash scripts/build-window-fex.sh oryon-vol
+python3 -B scripts/window_fex.py install-lifetime
+python3 -B scripts/window_fex.py install-oryon-vol
+python3 -B scripts/xr_direct.py
+# 等待 Wine 空闲后运行可选组合；测试结束并归档计数后切回 install-lifetime && install-oryon-10x
+python3 -B scripts/xr_direct.py --game-webview --10x --fex-mode oryon-vol \
+  --fex-fast-boot --fex-volatile-meta --mf-pool --arm64ec-middleware --evshim-fast-read
+```
