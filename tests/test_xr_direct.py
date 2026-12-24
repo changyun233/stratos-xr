@@ -11,6 +11,40 @@ v3 xrEndFrame success: submitted=2100 drawn=2081 frame=2143 projections=2"""
 
 
 class DirectTest(unittest.TestCase):
+    @patch.object(xr.window_hwvideo, "stage_registry")
+    def test_direct_video_uses_live_hardware_registry(self, stage):
+        directory = "/data/user/0/com.winlator.cmod/files/imagefs/home/xuser-4/hwavc.abc123"
+        stage.return_value = directory, xr.window_hwvideo.RANKS, "digest"
+        desktop = "screenSize=1280x720\nenvVars=STRATOS_XR_AHB=1\n"
+        media = xr.stage_hardware_video(desktop)
+        stage.assert_called_once_with(gpu_color=True)
+        entry = xr.apply_desktop_env(desktop, media, list(media))
+        self.assertIn("STRATOS_XR_AHB=1", entry)
+        self.assertIn("STRATOS_CODEC_BINDER=1", entry)
+        self.assertNotIn("STRATOS_BOOT_VIDEO_FREEZE", entry)
+        self.assertIn("GST_PLUGIN_FEATURE_RANK=stratosh264dec:512,", entry)
+        for suffix in ("", "_1_0"):
+            self.assertIn(f"GST_PLUGIN_SYSTEM_PATH{suffix}={directory}/empty", entry.split())
+            self.assertIn(f"GST_PLUGIN_PATH{suffix}={directory}/plugins", entry.split())
+            self.assertIn(f"GST_REGISTRY{suffix}={directory}/registry.bin", entry.split())
+        for key in ("GST_PLUGIN_PATH", "STRATOS_CODEC_BINDER", "STRATOS_BOOT_VIDEO_FREEZE"):
+            with self.assertRaises(ValueError):
+                xr.stage_hardware_video(desktop.rstrip() + f" {key}=1")
+        stage.assert_called_once()
+
+    @patch("builtins.print")
+    @patch.object(xr, "collect_codec_evidence")
+    def test_verify_video_requires_runtime_evidence(self, collect, _print):
+        args = xr.parse_args(["--verify-video", "1234"])
+        collect.return_value = {"verified": False}
+        with self.assertRaises(SystemExit) as failure:
+            xr.verify_video(args.verify_video)
+        self.assertEqual(failure.exception.code, 1)
+        self.assertEqual(collect.call_args.args[0], 1234)
+        self.assertEqual(collect.call_args.kwargs["expected_color_sha256"], xr.window_hwvideo.COLOR_SHA256)
+        collect.return_value = {"verified": True}
+        xr.verify_video(args.verify_video)
+
     def test_quad(self):
         self.assertTrue(xr.verified(REPORT, LOG, HOST, 4))
         self.assertFalse(xr.verified(REPORT, LOG, HOST, 2))

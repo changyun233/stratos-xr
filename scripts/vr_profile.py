@@ -110,7 +110,7 @@ def main():
     parser.add_argument("--light-mirror", action="store_true",
                         help="Also reduce 2D startup and mirror cost (70%% TAA, SDR, dynamic target 24)")
     parser.add_argument("--quad-10x", action="store_true",
-                        help="Enable Quad-Views foveated rendering, VR FSR2, 50%% 2D mirror, and disable offscreen precache/clouds")
+                        help="Request foveated rendering, 67%% VR TAA scaling and 70%% desktop scaling")
     parser.add_argument("--target-fps-vr", type=int, default=None,
                         help="Override TargetFrameRateVR (default 36 for 36->72Hz PTW/SpaceWarp, or 72 for uncapped test)")
     args = parser.parse_args()
@@ -153,7 +153,8 @@ cat > "$cfg.stratos"
 test "$(sha256sum "$cfg" | cut -d' ' -f1)" = ''' + digest + '\nmv "$cfg.stratos" "$cfg"', profile)
         if device('cat "$cfg"') != profile:
             raise ValueError("Settings changed during verification")
-        print("Applied VRLow, 75% TAA scaling, dynamic target 36. Original backed up.")
+        print(f"Applied VRLow, {67 if args.quad_10x else 75}% VR scaling, "
+              f"dynamic target {args.target_fps_vr or 36}. Original backed up.")
     else:
         print("Profile compatible. No writes.")
 

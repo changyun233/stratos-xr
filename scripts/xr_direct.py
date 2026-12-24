@@ -2,6 +2,7 @@
 """Validate the direct D3D12 sample before a lightweight Steam run in xuser-4."""
 import argparse
 import hashlib
+import json
 import re
 import shlex
 from pathlib import Path
@@ -10,8 +11,10 @@ import time
 
 if __package__:
     from . import phase1, steam, vr, window_fex, fex_profile_device, window_hwvideo, window_mf_freeze
+    from .window_codec_evidence import collect_codec_evidence
 else:
     import phase1, steam, vr, window_fex, fex_profile_device, window_hwvideo, window_mf_freeze
+    from window_codec_evidence import collect_codec_evidence
 
 TSO_MODES = ("strict", "no-vec-tso", "relaxed")
 
@@ -170,6 +173,27 @@ def apply_desktop_env(desktop: str, overrides: dict, keys) -> str:
             replaced.add(k)
     lines[idx] = "envVars=" + " ".join(out_tokens)
     return "\n".join(lines) + "\n"
+
+
+def stage_hardware_video(desktop):
+    """Use the audited MediaCodec registry for normal, continuously decoded video."""
+    env, = [line[8:] for line in desktop.splitlines() if line.startswith("envVars=")]
+    if any(token.startswith(("GST_", "STRATOS_CODEC_", "MEDIACONV_", "STRATOS_BOOT_VIDEO_FREEZE="))
+           for token in env.split()):
+        raise ValueError("Conflicting Direct media configuration")
+    directory, ranks, _ = window_hwvideo.stage_registry(gpu_color=True)
+    return window_hwvideo.codec_settings(directory, ranks, gpu_color=True)
+
+
+def verify_video(pid):
+    def device(command):
+        return subprocess.check_output(["adb", "shell", "-T", shlex.join(
+            ["run-as", "com.winlator.cmod", "sh", "-ec", command])], timeout=20)
+
+    evidence = collect_codec_evidence(pid, device, expected_color_sha256=window_hwvideo.COLOR_SHA256)
+    print(json.dumps(evidence, indent=2))
+    if not evidence["verified"]:
+        raise SystemExit(1)
 
 
 def stage_boot_video_freeze(p, overrides, *, quiet_logs=False):
@@ -457,6 +481,9 @@ if test -f "$vr/direct/winegstreamer.before"; then
     mv -f .wine/drive_c/windows/system32/winegstreamer.dll.restore .wine/drive_c/windows/system32/winegstreamer.dll
 fi
 ''')
+        media = stage_hardware_video(desktop)
+        overrides.update(media)
+        keys.extend(media)
     if arm64ec_middleware:
         stage_middleware_arm64ec(p, overrides)
     if "WINEDLLPATH" in overrides:
@@ -641,6 +668,8 @@ def parse_args(argv=None):
     mode.add_argument("--stereo", action="store_true")
     mode.add_argument("--html-probe", action="store_true")
     mode.add_argument("--network-probe", action="store_true")
+    mode.add_argument("--verify-video", type=int, metavar="ANDROID_PID",
+                      help="Verify live Qualcomm AVC output and Adreno color conversion in Direct MSFS")
     parser.add_argument("--vfs-cache", action="store_true",
                         help="Use the verified package directory cache during an MSFS run")
     parser.add_argument("--fex-mode", choices=fex_profile_device.EXEC_MODES,
@@ -668,8 +697,8 @@ def parse_args(argv=None):
     parser.add_argument("--triple-ring", action="store_true",
                         help="Use 3-ring AHB swapchain buffering to decouple guest submit from host 72Hz phase")
     parser.add_argument("--10x", dest="preset_10x", action="store_true",
-                        help="Enable full verified 10x VR optimization bundle (SPIR-V cache, UMA 2560/2560, "
-                             "boot-video-freeze, no-vec-tso, JSC baseline, ARM64EC middleware, mirror sleep, 3-ring)")
+                        help="Enable 2D mirror sleep in VR and triple-ring AHB buffering. "
+                             "Leaves startup experiments and UMA limits unchanged.")
     args = parser.parse_args(argv)
     if args.preset_10x:
         if not (args.game or args.game_webview):
@@ -693,6 +722,8 @@ def main():
     serial = subprocess.check_output(["adb", "get-serialno"], text=True).strip()
     if args.serial and args.serial != serial:
         raise ValueError("Set ANDROID_SERIAL to the target PICO device")
+    if args.verify_video is not None:
+        return verify_video(args.verify_video)
     p = phase1.Pico(serial, vr_test=True)
     if args.network_probe or args.html_probe:
         wait_swapchain(attempts=1)

@@ -1,4 +1,4 @@
-"""Private GStreamer registry for the xuser-4 1080p game process."""
+"""Private GStreamer registry for xuser-4 window and Direct sessions."""
 import re
 
 if __package__:
@@ -31,16 +31,11 @@ def color_filter():
     return binary
 
 
-def render(base, directory, ranks, *, gpu_color=False, heap_sample=False):
+def codec_settings(directory, ranks, *, gpu_color=False, heap_sample=False):
     if not re.fullmatch(r"/data/(?:user/0|data)/com\.winlator\.cmod/files/imagefs/home/xuser-4/hwavc\.[a-zA-Z0-9]{6}", directory):
         raise ValueError("Unexpected hardware video profile path")
     if ranks != RANKS:
         raise ValueError("Invalid automatic decoder selection")
-    env, = [v for v in base.splitlines() if v.startswith(b"envVars=")]
-    if (b"VKD3D_WINDOW_PRESENT=1" not in env[8:].split() or
-            b"screenSize=1920x1080" not in base.splitlines() or
-            any(key.startswith((b"GST_", b"STRATOS_CODEC_", b"STRATOS_HEAP_")) for key in env[8:].split())):
-        raise ValueError("Expected the stock isolated 1080p measurement profile")
     settings = {
         "STRATOS_CODEC_BINDER": "1",
         "GST_REGISTRY_FORK": "no",
@@ -55,6 +50,16 @@ def render(base, directory, ranks, *, gpu_color=False, heap_sample=False):
         settings["GST_PLUGIN_SYSTEM_PATH" + suffix] = directory + "/empty"
         settings["GST_PLUGIN_PATH" + suffix] = directory + "/plugins"
         settings["GST_REGISTRY" + suffix] = directory + "/registry.bin"
+    return settings
+
+
+def render(base, directory, ranks, *, gpu_color=False, heap_sample=False):
+    env, = [v for v in base.splitlines() if v.startswith(b"envVars=")]
+    if (b"VKD3D_WINDOW_PRESENT=1" not in env[8:].split() or
+            b"screenSize=1920x1080" not in base.splitlines() or
+            any(key.startswith((b"GST_", b"STRATOS_CODEC_", b"STRATOS_HEAP_")) for key in env[8:].split())):
+        raise ValueError("Expected the stock isolated 1080p measurement profile")
+    settings = codec_settings(directory, ranks, gpu_color=gpu_color, heap_sample=heap_sample)
     return base.replace(env, env + b" " + " ".join(k+"="+v for k, v in settings.items()).encode(), 1)
 
 
@@ -86,8 +91,8 @@ def hardware_plugin(conversion_trace=False, *, conversion_meta=False, heap_sampl
     return plugin
 
 
-def prepare(base, *, conversion_trace=False, conversion_meta=False, gpu_color=False, heap_sample=False,
-            boot_video_freeze=False):
+def stage_registry(*, conversion_trace=False, conversion_meta=False, gpu_color=False, heap_sample=False,
+                   boot_video_freeze=False):
     color = color_filter() if gpu_color else None
     plugin = hardware_plugin(conversion_trace, conversion_meta=conversion_meta, heap_sample=heap_sample,
                              boot_video_freeze=boot_video_freeze)
@@ -136,9 +141,18 @@ pwd
 echo "$GST_PLUGIN_FEATURE_RANK"
 """).decode("ascii").splitlines()
     directory, ranks = result
+    return directory, ranks, sha(plugin)
+
+
+def prepare(base, *, conversion_trace=False, conversion_meta=False, gpu_color=False, heap_sample=False,
+            boot_video_freeze=False):
+    directory, ranks, digest = stage_registry(
+        conversion_trace=conversion_trace, conversion_meta=conversion_meta, gpu_color=gpu_color,
+        heap_sample=heap_sample, boot_video_freeze=boot_video_freeze)
     entry = render(base, directory, ranks, gpu_color=gpu_color, heap_sample=heap_sample)
+    parent = directory.rsplit("/", 1)[-1]
     name = "StratosHW" + parent.split(".")[1]
     path = DESKTOP + name + ".desktop"
     stage(path, entry)
-    print("Private hardware video profile", parent, "plugin", sha(plugin), flush=True)
+    print("Private hardware video profile", parent, "plugin", digest, flush=True)
     return path, name

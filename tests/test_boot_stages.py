@@ -81,6 +81,37 @@ class BootStagesTest(unittest.TestCase):
         self.assertEqual(result["stages"][3]["duration"], {"min_ns": 9 * S, "max_ns": 10 * S})
         self.assertIsNone(result["pico"]["manual_wait"])
 
+    def test_budget_pinpoints_first_confirmed_overrun_without_menu(self):
+        watch = "age_s vfs_done vfs_last_s\n20 2 0.1\n26 3 4.5\n100 3 4.5\n106 4 80\n"
+        data = record(ready_s=None) | {"process_created": bounds(ORIGIN, ORIGIN + S)}
+        late_marks = marks(120)
+        late_marks["milestones"]["start_confirmed"] = bounds(ORIGIN + 110 * S, ORIGIN + 111 * S)
+        result = stages.analyze(data, watch=watch, marks=late_marks)
+        self.assertEqual(result["absolute_100s"]["verdict"], "unverified")
+        budget = result["budget_diagnostics"]
+        self.assertEqual(budget["limit_ns"], 100 * S)
+        self.assertEqual(budget["first_definitely_over_budget"], "start_confirmed")
+        cumulative = budget["cumulative_from_process_created"]
+        self.assertEqual(cumulative["vfs3_completed"]["remaining_ns"], {"min_ns": 71 * S, "max_ns": 83 * S})
+        self.assertEqual(cumulative["vfs4_completed"], {
+            "elapsed_ns": {"min_ns": 97 * S, "max_ns": 109 * S},
+            "remaining_ns": {"min_ns": 0, "max_ns": 3 * S},
+            "over_budget_ns": {"min_ns": 0, "max_ns": 9 * S},
+        })
+        self.assertEqual(cumulative["start_confirmed"]["over_budget_ns"], {"min_ns": 9 * S, "max_ns": 11 * S})
+        self.assertIsNone(cumulative["menu_ready"])
+
+    def test_budget_requires_origin_and_accepts_exact_limit(self):
+        budget = stages.analyze(record(ready_s=100))["budget_diagnostics"]
+        self.assertIsNone(budget["first_definitely_over_budget"])
+        cumulative = budget["cumulative_from_process_created"]
+        self.assertEqual(cumulative["menu_ready"]["over_budget_ns"], {"min_ns": 0, "max_ns": 0})
+        self.assertEqual(cumulative["menu_ready"]["remaining_ns"], {"min_ns": 0, "max_ns": 0})
+        data = record() | {"process_created": None}
+        budget = stages.analyze(data, watch=WATCH)["budget_diagnostics"]
+        self.assertIsNone(budget["first_definitely_over_budget"])
+        self.assertTrue(all(item is None for item in budget["cumulative_from_process_created"].values()))
+
     def test_skipped_stage_and_partial_tail_do_not_fill_missing_marks(self):
         result = stages.analyze(record(), watch="age_s vfs_done vfs_last_s\n20 2 0.1\n62 4 35.25\n71 5")
         self.assertIsNone(result["milestones"]["vfs3_completed"])

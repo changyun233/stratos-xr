@@ -12,6 +12,10 @@
 
 ## 预先固定的分段
 
+复测时可先用 `python3 -B scripts/boot_stages.py "$run/boot.json" --watch "$run/watch"` 查看进行中的记录。这里的 `$run` 是同轮本地采样目录，两个输入分别由 `pico_boot.py --record` 和 `live-probe.sh watch` 生成。输出的 `budget_diagnostics.cumulative_from_process_created` 列出每个里程碑的累计耗时、剩余预算和超时范围，单位均为纳秒。若区间跨过 100 秒，剩余和超时的下界都为零。
+
+`first_definitely_over_budget` 是累计耗时下界严格超过 100 秒的首个已观测里程碑。它只说明在这个观测点已经超时，不能据此确定具体跨线时刻或归因。缺少里程碑时对应条目为 `null`。缺少完整菜单时，整轮判定仍为 `unverified`，退出码为 2。
+
 | 起止点 | 数据来源 | hw38 用时区间（秒） |
 |---|---|---:|
 | 进程创建至第三组挂载完成 | 创建记录、轮询首次读到 3 | 104.99–115.01 |

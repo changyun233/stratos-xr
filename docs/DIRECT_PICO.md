@@ -41,6 +41,10 @@ bash scripts/build-stratos-xr-bridge.sh
 bash scripts/build-turnip-ahb-enabler.sh
 bash scripts/build-hello-xr.sh
 bash scripts/build-html-probe.sh
+# MSFS 正常播放启动视频所需的私有硬解、音频和颜色转换模块
+bash scripts/build-gst-stratos.sh
+bash scripts/build-gst-audio-only.sh
+bash tools/media/color-filter/build.sh
 python3 scripts/xr_direct.py
 ```
 
@@ -150,3 +154,18 @@ bash scripts/live-probe.sh toggle-vr
      python3 -B scripts/vr_profile.py apply --quad-10x
      python3 -B scripts/xr_direct.py --game-webview --10x
      ```
+
+## Direct 启动视频硬解
+
+普通 `--game` 和 `--game-webview` 启动默认使用独立的 GStreamer 注册表。它只暴露高通 AVC 解码器、纯音频模块和指定的辅助插件。每轮在 xuser-4 下创建独立的 `hwavc.*` 目录，启动前校验插件和注册表。需要[硬解插件](../tools/media/gst-stratos.md)、[音频插件](../tools/media/audio-only/README.md)和[颜色转换模块](../tools/media/color-filter/README.md)。构建颜色转换模块时需提供脚本校验的 gst-plugins-base 1.26.1 源码归档。缺失依赖时启动前报错。正常播放不需要 `--boot-video-freeze`，后者仍是单独的冻结实验。
+
+在启动视频播放期间，另开终端执行下列只读检查。使用 Android 进程号，首次输出前检查可能失败。
+
+```sh
+pid=$(adb shell -T ps -A -o PID,NAME | awk '/MSFS2024.*FlightSimulator2024[.]exe$/ {print $1}')
+python3 -B scripts/xr_direct.py --verify-video "$pid"
+```
+
+退出码 0 要求同一进程的配置、插件映射、注册表审核、实际高通解码输出和 Adreno 颜色转换记录均通过。复测时检查同一进程的 `hardware_frames_reported` 是否持续增长。该计数来自视频解码器，与 OpenXR 绘制帧数分开记录。4K NV12 转 BGRA 的 GPU 路径仍有帧复制开销。
+
+[Direct 启动视频的真机对照与 Perfetto 查询](DIRECT_VIDEO_PROFILE.md)

@@ -114,6 +114,31 @@ def stage_table(milestones):
     return result
 
 
+def budget_diagnostics(milestones, created):
+    cumulative = dict.fromkeys(MILESTONES[1:])
+    first_over_budget = None
+    if created is not None:
+        for name in cumulative:
+            item = milestones[name]
+            if item is None:
+                continue
+            elapsed = boot.Bounds(**item["bounds"]).since(created)
+            lower, upper = elapsed.earliest_ns, elapsed.latest_ns
+            cumulative[name] = {
+                "elapsed_ns": boot.report_duration(elapsed),
+                "remaining_ns": {"min_ns": max(0, TARGET_NS - upper), "max_ns": max(0, TARGET_NS - lower)},
+                "over_budget_ns": {"min_ns": max(0, lower - TARGET_NS), "max_ns": max(0, upper - TARGET_NS)},
+            }
+            # Only flag observations whose entire elapsed interval exceeds the limit.
+            if first_over_budget is None and lower > TARGET_NS:
+                first_over_budget = name
+    return {
+        "limit_ns": TARGET_NS,
+        "cumulative_from_process_created": cumulative,
+        "first_definitely_over_budget": first_over_budget,
+    }
+
+
 def absolute(run):
     elapsed = run.elapsed
     issues = []
@@ -183,6 +208,7 @@ def analyze(pico_data, *, host_data=None, host_issue=None, watch=None, marks=Non
         "clock": CLOCK,
         "milestones": milestones,
         "stages": stage_table(milestones),
+        "budget_diagnostics": budget_diagnostics(milestones, pico.process_created),
         "diagnostics": diagnostics,
     }
 
