@@ -1,3 +1,7 @@
+import hashlib
+from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -258,6 +262,57 @@ class DirectTest(unittest.TestCase):
         self.assertIn("JSC_useJIT=true", tokens)
         self.assertIn(r"VKD3D_SHADER_CACHE_PATH=C:\stratos-xr\vkd3d-spirv", tokens)
 
+    def test_parse_args_arm64ec_zlib_only(self):
+        args = xr.parse_args(["--game-webview", "--arm64ec-zlib-only"])
+        self.assertTrue(args.arm64ec_zlib_only)
+        self.assertFalse(args.arm64ec_middleware)
+        for argv in (["--arm64ec-zlib-only"],
+                     ["--game-webview", "--arm64ec-zlib-only", "--arm64ec-middleware"]):
+            with self.subTest(argv=argv), patch("sys.stderr"), self.assertRaises(SystemExit):
+                xr.parse_args(argv)
+        with self.assertRaisesRegex(ValueError, "at most one ARM64EC middleware"):
+            xr.game(Mock(), arm64ec_middleware=True, arm64ec_zlib_only=True)
+
+    def test_stage_arm64ec_zlib_only_isolates_residue(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            mw = root / "build/middleware-arm64ec"
+            mw.mkdir(parents=True)
+            blob = bytes(64) + b"Wine builtin DLL\0"
+            digest = hashlib.sha256(blob).hexdigest()
+            (mw / "zlib.dll").write_bytes(blob)
+            (mw / "sha256.txt").write_text(f"{digest}  zlib.dll\n")
+            p = Mock(id=4, home="files/imagefs/home/xuser-4")
+            home = root / p.home
+            home.mkdir(parents=True)
+            (home / ".stratos-ui-test").touch()
+            old = home / ".wine/drive_c/stratos-xr/vr/direct/middleware/aarch64-windows"
+            old.mkdir(parents=True)
+            stub = old / "GFSDK_Aftermath_Lib.x64.dll"
+            stub.touch()
+            p.private.side_effect = lambda cmd: subprocess.check_output(
+                ["sh", "-ec", cmd], cwd=work, text=True,
+            ).strip()
+            p.put.side_effect = lambda path, data: (root / path).write_bytes(data)
+            overrides = {"WINEDLLOVERRIDES": "stratos_xr=b", "WINEDLLPATH": "/other/private"}
+            directory = home / "direct-zlib-only"
+            arch = directory / "aarch64-windows"
+            with patch.object(xr.vr, "ROOT", root):
+                xr.stage_arm64ec_zlib_only(p, overrides)
+                p.put.assert_called_once_with(f"{p.home}/direct-zlib-only/aarch64-windows/zlib.dll", blob)
+                self.assertEqual(list(arch.iterdir()), [arch / "zlib.dll"])
+                self.assertEqual(overrides["WINEDLLPATH"], f"/other/private:{directory}")
+                self.assertEqual(overrides["WINEDLLOVERRIDES"], "stratos_xr=b;zlib=b,n")
+                self.assertTrue(stub.is_file())
+
+                (arch / ".leftover").touch()
+                p.put.reset_mock()
+                untouched = {"WINEDLLOVERRIDES": "stratos_xr=b"}
+                with self.assertRaises(subprocess.CalledProcessError):
+                    xr.stage_arm64ec_zlib_only(p, untouched)
+                p.put.assert_not_called()
+                self.assertEqual(untouched, {"WINEDLLOVERRIDES": "stratos_xr=b"})
+
     def test_parse_args_10x_preset(self):
         args = xr.parse_args(["--game-webview", "--10x"])
         self.assertIsNone(args.dxgi_fps_limit)
@@ -265,6 +320,7 @@ class DirectTest(unittest.TestCase):
         self.assertFalse(args.vfs_cache)
         self.assertFalse(args.boot_video_freeze)
         self.assertFalse(args.arm64ec_middleware)
+        self.assertFalse(args.arm64ec_zlib_only)
         self.assertTrue(args.sleep_2d_mirror)
         self.assertTrue(args.triple_ring)
         self.assertIsNone(args.uma_clamp)

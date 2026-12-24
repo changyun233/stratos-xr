@@ -48,9 +48,21 @@ case ${1:-reuse} in
         link=
         flags=(-DCMAKE_SHARED_LINKER_FLAGS=-Wl,--no-insert-timestamp)
         ;;
-    oryon-ir|oryon-jit|oryon-recycle|oryon-vol|oryon-10x)
+    aot-foc|jit-scope|jit-origin|oryon-ir|oryon-jit|oryon-recycle|oryon-vol|oryon-10x)
         patches=(arm64ec-foz-view.patch block-links-lifetime.patch window-profile-stats.patch window-profile-causes.patch window-private-exec-pages.patch oryon-sve128-nogather.patch aot-bionic-fixes.patch)
         prefix=../oryon-10x
+        if [[ $1 == jit-origin || $1 == jit-scope ]]; then
+            patches+=(window-jit-origin.patch)
+            prefix=../jit-origin
+            if [[ $1 == jit-scope ]]; then
+                patches+=(window-jit-scope.patch)
+                prefix=../jit-scope
+            fi
+        fi
+        if [[ $1 == aot-foc ]]; then
+            patches+=(aot-foc-config.patch aot-foc-main-only.patch aot-foc-relocations.patch aot-foc-integrity.patch aot-foc-replay.patch)
+            prefix=../aot-foc
+        fi
         if [[ $1 == oryon-vol ]]; then
             patches+=(extended-volatile-metadata-fix.patch)
             prefix=../oryon-vol
@@ -71,7 +83,7 @@ case ${1:-reuse} in
         # Schedule the emulator for Oryon Gen3 without changing the target ISA, and emit deterministic timestamps.
         flags=(-DCMAKE_C_FLAGS=-mtune=oryon-1 -DCMAKE_CXX_FLAGS=-mtune=oryon-1 -DCMAKE_SHARED_LINKER_FLAGS=-Wl,--no-insert-timestamp -DCMAKE_EXE_LINKER_FLAGS=-Wl,--no-insert-timestamp)
         ;;
-    *) echo 'Usage: scripts/build-window-fex.sh [reuse|view|view-tuned|lifetime|helper64|cache-stats|link-stats|l1-layout|collect|oryon-10x|oryon-vol|oryon-recycle|oryon-jit|oryon-ir|core-lto]' >&2; exit 2 ;;
+    *) echo 'Usage: scripts/build-window-fex.sh [reuse|view|view-tuned|lifetime|helper64|cache-stats|link-stats|l1-layout|collect|oryon-10x|oryon-vol|oryon-recycle|oryon-jit|oryon-ir|aot-foc|jit-origin|jit-scope|core-lto]' >&2; exit 2 ;;
 esac
 patch_dir=$PWD/../../patches/fex
 if [[ ! -f "$src/Source/Windows/ARM64EC/Module.cpp" ]] ||
@@ -86,11 +98,25 @@ cp -a "$src" "$out/fex-src"
 for patch in "${patches[@]}"; do
     git -C "$out/fex-src" apply "$patch_dir/$patch"
 done
+if [[ $prefix == ../aot-foc ]]; then
+    # Keep this pair's cache format identity tied to the prepared, patched sources.
+    # The prepared Highball tree carries both tracked edits and one untracked header.
+    source_hash=$(
+        cd "$out/fex-src"
+        {
+            git rev-parse HEAD
+            git diff --no-ext-diff --binary HEAD
+            git ls-files --others --exclude-standard -z | sort -z | xargs -0 -r sha256sum --
+            arm64ec-w64-mingw32-clang --version
+        } | sha256sum | cut -c1-40
+    )
+    flags+=("-DOVERRIDE_HASH=$source_hash")
+fi
 cd "$out"
 cmake -G Ninja -S fex-src -B fexbuild -DCMAKE_TOOLCHAIN_FILE="$out/fex-src/Data/CMake/toolchain_mingw.cmake" \
     -DMINGW_TRIPLE=arm64ec-w64-mingw32 -DCMAKE_BUILD_TYPE=Release -DENABLE_LTO=False -DBUILD_TESTING=OFF \
     -DENABLE_ASSERTIONS=OFF -DBUILD_FEXCONFIG=OFF -DTUNE_CPU=generic -DTUNE_ARCH=generic "${flags[@]}"
-if [[ $prefix == ../oryon-10x || $prefix == ../oryon-recycle ]]; then
+if [[ $prefix == ../oryon-10x || $prefix == ../oryon-recycle || $prefix == ../aot-foc ]]; then
     ninja -j"${JOBS:-8}" -C fexbuild arm64ecfex FEXOfflineCompiler
     grep -q -- '-mtune=oryon-1' fexbuild/build.ninja
     printf 'Wine builtin DLL\0' | cmp -n 17 -i 0:64 - fexbuild/Bin/FEXOfflineCompiler64.exe
@@ -108,6 +134,26 @@ if [[ $prefix == ../fex-collect ]]; then
     fi
 fi
 printf 'Wine builtin DLL\0' | cmp -n 17 -i 0:64 - fexbuild/Bin/libarm64ecfex.dll
+if [[ $prefix == ../aot-foc ]]; then
+    for artifact in fexbuild/Bin/{libarm64ecfex.dll,FEXOfflineCompiler64.exe}; do
+        headers=$(llvm-readobj --file-headers --coff-imports "$artifact")
+        grep -q 'Machine: IMAGE_FILE_MACHINE_ARM64EC (0xA641)' <<<"$headers"
+        grep -q 'TimeDateStamp: .* (0x0)' <<<"$headers"
+        if grep -qiE 'Name: (libc\+\+|libunwind|libwinpthread-1|libgcc_s[^ ]*)\.dll' <<<"$headers"; then
+            echo "Unexpected separate toolchain runtime dependency in $artifact." >&2
+            exit 1
+        fi
+    done
+    realpath fexbuild/Bin/libarm64ecfex.dll fexbuild/Bin/FEXOfflineCompiler64.exe
+    exit 0
+fi
+if [[ $prefix == ../jit-origin || $prefix == ../jit-scope ]]; then
+    headers=$(llvm-readobj --file-headers fexbuild/Bin/libarm64ecfex.dll)
+    grep -q 'Machine: IMAGE_FILE_MACHINE_ARM64EC (0xA641)' <<<"$headers"
+    grep -q 'TimeDateStamp: .* (0x0)' <<<"$headers"
+    realpath fexbuild/Bin/libarm64ecfex.dll
+    exit 0
+fi
 if [[ -z $link ]]; then
     # A fresh build may have a different PE timestamp. Never displace the
     # validated rollback candidate with a build the launcher would reject.

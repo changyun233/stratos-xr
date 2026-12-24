@@ -1,0 +1,44 @@
+--- a/app/src/main/java/com/winlator/xr/XrActivity.java
++++ b/app/src/main/java/com/winlator/xr/XrActivity.java
+@@ -48,6 +48,7 @@
+ import com.winlator.xr.utils.XrEnvironment;
+
+ public class XrActivity extends XServerDisplayActivity {
++    private final DirectGameLoading directGameLoading = new DirectGameLoading();
+     private static XrActivity instance;
+     private static XrInput xrInput;
+     private static volatile boolean xrShutDown = false;
+@@ -239,7 +240,17 @@
+     }
+
+     @Override
++    public void onResume() {
++        super.onResume();
++        String path = getIntent().getStringExtra("shortcut_path");
++        if (getIntent().getIntExtra("container_id", 0) == 4
++                && path != null && path.endsWith("/StratosSteam.desktop"))
++            directGameLoading.onResume(this);
++    }
++
++    @Override
+     public void onPause() {
++        directGameLoading.onLeave("pause");
+         // Pausing stops the render thread, and the OpenXR session has to be ended on it
+         if (isFinishing()) shutdownXr();
+         super.onPause();
+@@ -249,13 +260,15 @@
+
+     @Override
+     public synchronized void onDestroy() {
++        directGameLoading.onLeave("destroy");
+         if (blankWebView != null) blankWebView.close();
+         super.onDestroy();
+         closeSession();
+     }
+
+     @Override
+     public void exitApp() {
++        directGameLoading.onLeave("exit");
+         shutdownXr();
+         super.exitApp();
+     }

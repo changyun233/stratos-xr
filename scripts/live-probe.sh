@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Query the same prefix and desktop as the running title. Only toggle-vr and center-vr send input.
+# Query the same prefix and desktop as the running title.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 case "${1:-window}" in
@@ -9,12 +9,18 @@ case "${1:-window}" in
     toggle-vr) exe=StratosToggleVR.exe; report=window.txt ;;
     press-start) exe=StratosPressStart.exe; report=window.txt ;;
     press-continue) exe=StratosPressContinue.exe; report=window.txt ;;
+    normal-close) exe=StratosCloseProof.exe; report=close-proof.txt ;;
     mirror-small) exe=StratosMirror.exe; report=mirror.txt ;;
     mirror-restore) exe=StratosRestore.exe; report=mirror.txt ;;
     sm67) exe=StratosSM67.exe; report=sm67.txt ;;
     progress|watch|foreground) exe= ;;
-    *) echo 'Usage: scripts/live-probe.sh [window|focus|foreground|sm67|progress|watch|center-vr|toggle-vr|mirror-small|mirror-restore] [SERIAL]' >&2; exit 2 ;;
+    *) echo 'Usage: scripts/live-probe.sh ACTION [SERIAL] [WINE_PID for normal-close]' >&2; exit 2 ;;
 esac
+close_pid=
+if [[ $exe == StratosCloseProof.exe ]]; then
+    close_pid=${3:-}
+    [[ $close_pid =~ ^[1-9][0-9]{0,9}$ ]] || { echo 'normal-close requires the verified Wine game PID' >&2; exit 2; }
+fi
 serial=${2:-$(adb get-serialno)}
 device=(adb -s "$serial")
 pid=$("${device[@]}" shell -T ps -A -o PID,NAME | awk '/MSFS2024.*FlightSimulator2024[.]exe$/ { print $1 }')
@@ -27,7 +33,7 @@ if [[ ${1:-window} == foreground ]]; then
     "${device[@]}" shell -T sh -es "$pid" < tools/android/window-focus.sh
     exit
 fi
-if [[ $exe == StratosCenterVR.exe || $exe == StratosToggleVR.exe || $exe == StratosPressStart.exe || $exe == StratosPressContinue.exe || $exe == StratosMirror.exe || $exe == StratosRestore.exe ]]; then
+if [[ $exe == StratosCenterVR.exe || $exe == StratosToggleVR.exe || $exe == StratosPressStart.exe || $exe == StratosPressContinue.exe || $exe == StratosMirror.exe || $exe == StratosRestore.exe || $exe == StratosCloseProof.exe ]]; then
     "${device[@]}" "${app[@]}" sh -es <<'GUARD'
 cd files/imagefs/home
 test "$(readlink xuser)" = ./xuser-4
@@ -116,7 +122,9 @@ PROGRESS
 fi
 [[ -s build/$exe ]] || { echo "Build $exe with scripts/build-probe.sh first" >&2; exit 1; }
 "${device[@]}" "${app[@]}" sh -ec "'umask 077; cat > $base/$exe.tmp && mv -f $base/$exe.tmp $base/$exe'" <"build/$exe"
-"${device[@]}" "${app[@]}" sh -es "$pid" "$exe" "$report" <<'DEVICE'
+extra=()
+if [[ -n $close_pid ]]; then extra=("$close_pid"); fi
+"${device[@]}" "${app[@]}" sh -es "$pid" "$exe" "$report" "${extra[@]}" <<'DEVICE'
 dir="$PWD/files/imagefs"
 proton="$PWD/files/contents/Proton/11.0-2-arm64ec-7"
 shim=$(grep -m1 libmap_merge_shim.so /proc/"$1"/maps | sed -E 's/.* (\/data\/app\/.*libmap_merge_shim.so)$/\1/')
@@ -155,7 +163,7 @@ env LD_LIBRARY_PATH="$dir/usr/lib:/system/lib64" \
     VKD3D_CONFIG=no_upload_hvv VKD3D_SHADER_CACHE_PATH="C:\\stratos-xr\\$cache_dir" VKD3D_FEATURE_LEVEL=12_1 \
     VKD3D_DISABLE_EXTENSIONS="$disabled" \
     VKD3D_SHADER_MODEL=6_7 VKD3D_DEBUG=info TU_DEBUG=noconform \
-    "$proton/bin/wine" "C:\\stratos-xr\\$2" >"$base/$3.log" 2>&1 || result=$?
+    "$proton/bin/wine" "C:\\stratos-xr\\$2" ${4:+"$4"} >"$base/$3.log" 2>&1 || result=$?
 cat "$base/$3"
 if test "$2" = StratosFocus.exe; then grep -qx gameFocused=yes "$base/$3" || exit 1; fi
 if test "$2" = StratosCenterVR.exe; then grep -q '^Shift sent' "$base/$3" || exit 1; fi

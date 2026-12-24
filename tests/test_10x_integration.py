@@ -294,7 +294,9 @@ class TestAndroidAndPatchArtifacts(unittest.TestCase):
         self.assertIn("stratos_find_wine_msfs_pid", src)
 
         build_pico = (ROOT / "scripts/build-pico.sh").read_text()
-        quad_block = build_pico.split("elif [[ $work == build/wxr-quad-xr ]]; then", 1)[1].split("elif ", 1)[0]
+        _, branch, rest = build_pico.partition("elif [[ $work == build/wxr-quad-xr ]]")
+        self.assertTrue(branch, "quad build branch missing")
+        quad_block = rest.split("\nelif ", 1)[0]
         self.assertIn("STRATOS_EXCLUSIVE_PRIME=1", quad_block)
 
         quad_patch = (ROOT / "patches/winlatorxr/pico-quad-sr-depth.patch").read_text()
@@ -305,6 +307,20 @@ class TestAndroidAndPatchArtifacts(unittest.TestCase):
             "prime_pin(v3 try=",
         ):
             self.assertIn(needle, quad_patch)
+
+    def test_loading_overlay_requires_quad_apk(self):
+        for flags in ([], ["--quad-xr", "--native-only"], ["--window-observe"]):
+            result = subprocess.run(["bash", ROOT / "scripts/build-pico.sh", "--game-loading", *flags],
+                                    capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("--game-loading requires a --quad-xr APK build", result.stderr)
+
+    def test_loading_overlay_uses_game_shortcut(self):
+        overlay = (ROOT / "patches/winlatorxr/direct-game-loading.patch").read_text()
+        steam_activity = (ROOT / "tools/android/StratosSteamActivity.java").read_text()
+        self.assertIn('"/StratosSteam.desktop"', overlay)
+        self.assertIn('/StratosSteam.desktop"', steam_activity)
+        self.assertNotIn('"/StratosDirect.desktop"', overlay)
 
     def test_xr_prime_pin_matches_winmain_z_asan(self):
         openxr_inc = ROOT / "external/WinlatorXR/app/src/main/cpp/OpenXR-SDK/include"

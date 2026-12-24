@@ -1,0 +1,267 @@
+--- /dev/null
++++ b/FEXCore/include/FEXCore/Utils/JitOrigin.h
+@@ -0,0 +1,100 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <new>
++
++namespace FEXCore::JitOrigin {
++inline constexpr uint64_t Magic = 0x3147524f58465453ULL; // STFXORG1
++inline constexpr uint64_t Closed = uint64_t {1} << 63;
++inline constexpr size_t SectionBytes = 4096;
++
++enum class Image : size_t { Main, OtherImage, Unknown, Count };
++enum class Guard { None, Execution, Watch, SingleStep, Other };
++
++struct Row {
++  std::atomic<uint64_t> Units {};
++  std::atomic<uint64_t> GuestBytes {};
++  std::atomic<uint64_t> HostBytes {};
++  std::atomic<uint64_t> Ticks {};
++  std::atomic<uint64_t> Execution {};
++  std::atomic<uint64_t> Watch {};
++  std::atomic<uint64_t> SingleStep {};
++  std::atomic<uint64_t> Other {};
++  std::atomic<uint64_t> UnguardedHostBytes {};
++  std::atomic<uint64_t> UnguardedTicks {};
++};
++
++struct Layout {
++  std::atomic<uint64_t> Ready {};
++  uint32_t Version {1};
++  uint32_t Bytes {288};
++  uint64_t WinePID {};
++  uint64_t Frequency {};
++  std::atomic<uint64_t> Finalized {};
++  std::atomic<uint64_t> Gate {};
++  std::array<Row, static_cast<size_t>(Image::Count)> Rows {};
++};
++
++static_assert(std::atomic<uint64_t>::is_always_lock_free && std::atomic<Layout*>::is_always_lock_free);
++static_assert(sizeof(Row) == 80 && sizeof(Layout) == 288 && offsetof(Layout, Rows) == 48);
++
++inline constinit std::atomic<Layout*> Destination {};
++// The loader publishes this process-local value before Destination. It
++// never appears in the output file.
++inline constinit uint64_t MainImageBase {};
++
++inline void Attach(void* View, uint64_t PID, uint64_t Frequency, uint64_t MainBase) {
++  auto* Stats = ::new (View) Layout {};
++  Stats->WinePID = PID;
++  Stats->Frequency = Frequency;
++  MainImageBase = MainBase;
++  Stats->Ready.store(Magic, std::memory_order_release);
++  Destination.store(Stats, std::memory_order_release);
++}
++
++inline Layout* Current() {
++  return Destination.load(std::memory_order_acquire);
++}
++
++inline void Finish() {
++  if (auto* Stats = Current()) {
++    if (Stats->Gate.fetch_or(Closed, std::memory_order_acq_rel) == 0) {
++      Stats->Finalized.store(1, std::memory_order_release);
++    }
++  }
++}
++
++inline void Record(Layout& Stats, uint64_t ImageBase, uint64_t GuestBytes, uint64_t HostBytes, uint64_t Ticks, Guard Reason) {
++  auto State = Stats.Gate.load(std::memory_order_relaxed);
++  do {
++    if (State & Closed) {
++      return;
++    }
++  } while (!Stats.Gate.compare_exchange_weak(State, State + 1, std::memory_order_acquire, std::memory_order_relaxed));
++
++  const auto Kind = ImageBase == 0 ? Image::Unknown : ImageBase == MainImageBase ? Image::Main : Image::OtherImage;
++  auto& Bucket = Stats.Rows[static_cast<size_t>(Kind)];
++  Bucket.Units.fetch_add(1, std::memory_order_relaxed);
++  Bucket.GuestBytes.fetch_add(GuestBytes, std::memory_order_relaxed);
++  Bucket.HostBytes.fetch_add(HostBytes, std::memory_order_relaxed);
++  Bucket.Ticks.fetch_add(Ticks, std::memory_order_relaxed);
++  switch (Reason) {
++  case Guard::None:
++    Bucket.UnguardedHostBytes.fetch_add(HostBytes, std::memory_order_relaxed);
++    Bucket.UnguardedTicks.fetch_add(Ticks, std::memory_order_relaxed);
++    break;
++  case Guard::Execution: Bucket.Execution.fetch_add(1, std::memory_order_relaxed); break;
++  case Guard::Watch: Bucket.Watch.fetch_add(1, std::memory_order_relaxed); break;
++  case Guard::SingleStep: Bucket.SingleStep.fetch_add(1, std::memory_order_relaxed); break;
++  case Guard::Other: Bucket.Other.fetch_add(1, std::memory_order_relaxed); break;
++  }
++
++  if (Stats.Gate.fetch_sub(1, std::memory_order_acq_rel) == Closed + 1) {
++    Stats.Finalized.store(1, std::memory_order_release);
++  }
++}
++} // namespace FEXCore::JitOrigin
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -52,6 +52,7 @@
+ #include <FEXCore/Utils/Profiler.h>
+ #include <FEXCore/Utils/SHMStats.h>
+ #include <FEXCore/Utils/WindowProfileCauses.h>
++#include <FEXCore/Utils/JitOrigin.h>
+ #include <FEXCore/fextl/fmt.h>
+ #include <FEXCore/fextl/memory.h>
+ #include <FEXCore/fextl/set.h>
+@@ -1112,7 +1113,10 @@
+   // Accumulate a JIT count now, as even if another thread raced us, it should count as a compile.
+   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITCount, 1);
+
++  auto* OriginStats = JitOrigin::Current();
++  const auto OriginStart = OriginStats ? Utils::SpinWaitLock::GetCycleCounter() : 0;
+   auto [CompiledCode, DebugData, StartAddr, Length, NeedsAddGuestCodeRanges] = CompileCode(Thread, GuestRIP, MaxInst);
++  const auto OriginTicks = OriginStats ? Utils::SpinWaitLock::GetCycleCounter() - OriginStart : 0;
+   auto CodePtr = CompiledCode.EntryPoints[GuestRIP];
+   if (CodePtr == nullptr) {
+     return 0;
+@@ -1219,6 +1223,20 @@
+     Thread->LookupCache->AddBlockMapping(Thread, GuestAddr, CodePages, HostAddr);
+   }
+
++  if (OriginStats) {
++    auto Reason = JitOrigin::Guard::None;
++    if (Thread->DebugBreakpoints.NumWatch) {
++      Reason = JitOrigin::Guard::Watch;
++    } else if (Thread->DebugBreakpoints.Active()) {
++      Reason = JitOrigin::Guard::Execution;
++    } else if (Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC]) {
++      Reason = JitOrigin::Guard::SingleStep;
++    } else if (SMCRecompiled || !NeedsAddGuestCodeRanges || !Region || !Region->FileInfo.FileId) {
++      Reason = JitOrigin::Guard::Other;
++    }
++    JitOrigin::Record(*OriginStats, Region ? Region->FileStartVA : 0, Length, CompiledCode.Size, OriginTicks, Reason);
++  }
++
+   // Clear any relocations that might have been generated
+   if (!CodeCache.IsGeneratingCache) {
+     Thread->CPUBackend->ClearRelocations();
+@@ -1240,10 +1258,19 @@
+   auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
+
+   Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, 1);
++  auto* OriginStats = JitOrigin::Current();
++  const auto OriginStart = OriginStats ? Utils::SpinWaitLock::GetCycleCounter() : 0;
+   auto [CompiledCode, DebugData, StartAddr, Length, _] = CompileCode(Thread, GuestRIP, 1);
++  const auto OriginTicks = OriginStats ? Utils::SpinWaitLock::GetCycleCounter() - OriginStart : 0;
+   auto CodePtr = CompiledCode.EntryPoints[GuestRIP];
+   if (CodePtr == nullptr) {
+     return 0;
++  }
++
++  if (OriginStats && DebugData) {
++    const auto Region = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
++    JitOrigin::Record(*OriginStats, Region ? Region->FileStartVA : 0, Length, CompiledCode.Size, OriginTicks,
++                      JitOrigin::Guard::SingleStep);
+   }
+
+   // Clear any relocations that might have been generated
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -29,6 +29,7 @@
+ #include <FEXCore/Utils/TypeDefines.h>
+ #include <FEXCore/Utils/SignalScopeGuards.h>
+ #include <FEXCore/Utils/SpinWaitLock.h>
++#include <FEXCore/Utils/JitOrigin.h>
+
+ #include "Windows/Common/Allocator.h"
+ #include "Windows/Common/EnvironmentVariablesHandling.h"
+@@ -771,6 +772,68 @@
+     Context->EFlags = (Context->EFlags & ECValidEFlagsMask) | (StateEFlags & ~ECValidEFlagsMask);
+   }
+   Exception::LoadStateFromECContext(Thread, *Context);
++}
++
++static void OpenJitOrigin(uint64_t MainBase) {
++  const char* Flag = std::getenv("STRATOS_FEX_JIT_ORIGIN");
++  if (!Flag || std::string_view {Flag} != "1" || !MainBase) {
++    return;
++  }
++
++  const auto Matches = [](std::string_view Name) {
++    return std::ranges::equal(AppConfigName, Name, [](char Actual, char Expected) {
++      return (Actual >= 'A' && Actual <= 'Z' ? Actual + ('a' - 'A') : Actual) == Expected;
++    });
++  };
++  if (!Matches("flightsimulator2024.exe") && !Matches("focprobe.exe") && !Matches("stratosfexprofileprobe.exe")) {
++    return;
++  }
++
++  using namespace FEXCore::Config;
++  if (!Get_TSOENABLED() || !Get_VECTORTSOENABLED() || !Get_MEMCPYSETTSOENABLED() || Get_HALFBARRIERTSOENABLED() ||
++      Get_ENABLECODECACHINGWIP() || Get_DISKCACHE()) {
++    return;
++  }
++
++  const uint64_t Frequency = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency;
++  const uint64_t PID = GetCurrentProcessId();
++  if (!Frequency || !PID) {
++    return;
++  }
++
++  UNICODE_STRING Path;
++  RtlInitUnicodeString(&Path, L"\\??\\C:\\stratos-xr\\window-jit-origin-v1.bin");
++  OBJECT_ATTRIBUTES Attributes;
++  InitializeObjectAttributes(&Attributes, &Path, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
++  IO_STATUS_BLOCK IO {};
++  HANDLE File {};
++  if (!NT_SUCCESS(NtCreateFile(&File, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE | DELETE, &Attributes, &IO, nullptr,
++                               FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_CREATE,
++                               FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT, nullptr, 0))) {
++    return;
++  }
++
++  LARGE_INTEGER Length {};
++  Length.QuadPart = FEXCore::JitOrigin::SectionBytes;
++  HANDLE Section {};
++  if (NT_SUCCESS(NtCreateSection(&Section, SECTION_MAP_READ | SECTION_MAP_WRITE, nullptr, &Length, PAGE_READWRITE, SEC_COMMIT, File))) {
++    void* View {};
++    SIZE_T Bytes = FEXCore::JitOrigin::SectionBytes;
++    const auto Status = NtMapViewOfSection(Section, NtCurrentProcess(), &View, 0, 0, nullptr, &Bytes, ViewUnmap, 0, PAGE_READWRITE);
++    NtClose(Section);
++    if (NT_SUCCESS(Status) && View) {
++      if (Bytes >= FEXCore::JitOrigin::SectionBytes) {
++        FEXCore::JitOrigin::Attach(View, PID, Frequency, MainBase);
++        NtClose(File);
++        return;
++      }
++      NtUnmapViewOfSection(NtCurrentProcess(), View);
++    }
++  }
++
++  FILE_DISPOSITION_INFORMATION Disposition {TRUE};
++  NtSetInformationFile(File, &IO, &Disposition, sizeof(Disposition), FileDispositionInformation);
++  NtClose(File);
+ }
+
+ static void OpenPrivateProfileStats() {
+@@ -898,6 +961,9 @@
+
+   HandleImageMap(NtDllBase);
+
++  if (IsWine) {
++    OpenJitOrigin(reinterpret_cast<uint64_t>(MainModule));
++  }
+   CPUFeatures.emplace(*CTX);
+
+   X64ReturnInstr = ::VirtualAlloc(nullptr, FEXCore::Utils::FEX_PAGE_SIZE, MEM_COMMIT | MEM_TOP_DOWN, PAGE_EXECUTE_READWRITE);
+@@ -930,7 +996,11 @@
+   return STATUS_SUCCESS;
+ }
+
+-void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {}
++void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {
++  if (!After) {
++    FEXCore::JitOrigin::Finish();
++  }
++}
+
+ // Returns true if exception dispatch should be halted and the execution context restored to NativeContext
+ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* Exception, CONTEXT* GuestContext, ARM64_NT_CONTEXT* NativeContext) {

@@ -10,10 +10,10 @@ import subprocess
 import time
 
 if __package__:
-    from . import direct_cores, pico_boot, phase1, steam, vr, window_fex, fex_profile_device, window_hwvideo, window_mf_freeze, window_mf_pool
+    from . import direct_cores, direct_mf_pool, jit_origin_trial, jit_scope_trial, pico_boot, phase1, steam, vr, window_fex, fex_profile_device, window_hwvideo, window_mf_freeze, window_mf_pool
     from .window_codec_evidence import collect_codec_evidence
 else:
-    import direct_cores, pico_boot, phase1, steam, vr, window_fex, fex_profile_device, window_hwvideo, window_mf_freeze, window_mf_pool
+    import direct_cores, direct_mf_pool, jit_origin_trial, jit_scope_trial, pico_boot, phase1, steam, vr, window_fex, fex_profile_device, window_hwvideo, window_mf_freeze, window_mf_pool
     from window_codec_evidence import collect_codec_evidence
 
 TSO_MODES = ("strict", "no-vec-tso", "relaxed")
@@ -289,43 +289,10 @@ def game_fast_boot_config(desktop, *, game_tso="strict", disk_cache=False, l2_ca
 def stage_mf_pool(p, overrides):
     """Stage 4K IMFMediaBuffer recycling (stratosmfpool.dll) while keeping continuous hardware AVC + GPU color."""
     mf_data = window_mf_pool.artifact()
-    mf_sha = hashlib.sha256(mf_data).hexdigest()
+    direct_mf_pool.switch("prepare")
+    direct_mf_pool.switch("stage", mf_data)
+    print(direct_mf_pool.switch("install"))
     mf_rel = f"{p.base}/vr/direct/mf-pool"
-    vr.device(f"""
-test -f "$vr/.stratos-test"
-mkdir -p "$vr/direct/mf-pool/aarch64-windows" "$vr/direct/mf-pool/aarch64-unix"
-wg=.wine/drive_c/windows/system32/winegstreamer.dll
-stock_bak=.window-1080/winegstreamer.stock.{window_mf_pool.STOCK}
-test -f "$wg" && test ! -L "$wg"
-if ! test -f "$vr/direct/winegstreamer.before"; then
-    cur_sha=$(sha256sum "$wg" | cut -c1-64)
-    if test "$cur_sha" = {window_mf_pool.STOCK}; then
-        cp -p "$wg" "$vr/direct/winegstreamer.before.tmp"
-    elif test -f "$stock_bak" && test ! -L "$stock_bak" && test "$(sha256sum "$stock_bak" | cut -c1-64)" = {window_mf_pool.STOCK}; then
-        cp -p "$stock_bak" "$vr/direct/winegstreamer.before.tmp"
-    else
-        echo "Unrecognized winegstreamer.dll without stock backup" >&2; exit 1
-    fi
-    mv -f "$vr/direct/winegstreamer.before.tmp" "$vr/direct/winegstreamer.before"
-fi
-test "$(sha256sum "$vr/direct/winegstreamer.before" | cut -c1-64)" = {window_mf_pool.STOCK}
-u="$vr/direct/mf-pool/aarch64-unix/{window_mf_pool.MODULE}.so"
-test ! -L "$u"
-if ! test -e "$u"; then
-    cp -p "$proton/lib/wine/aarch64-unix/winegstreamer.so" "$u.tmp" && mv -f "$u.tmp" "$u"
-fi
-test "$(sha256sum "$u" | cut -c1-64)" = {window_mf_pool.UNIX}
-""")
-    pe_dest = f"{mf_rel}/aarch64-windows/{window_mf_pool.MODULE}.dll"
-    p.put(pe_dest, mf_data)
-    if p.private("sha256sum " + pe_dest).split()[0] != mf_sha:
-        raise ValueError("stratosmfpool staging failed")
-    vr.device(f"""
-wg=.wine/drive_c/windows/system32/winegstreamer.dll
-cp "$vr/direct/mf-pool/aarch64-windows/{window_mf_pool.MODULE}.dll" "$wg.next"
-test "$(sha256sum "$wg.next" | cut -c1-64)" = {mf_sha}
-mv -f "$wg.next" "$wg"
-""")
     priv_root = p.private("pwd").strip()
     append_dll_path(overrides, f"{priv_root}/{mf_rel}")
     overrides["STRATOS_MF_POOL"] = "1"
@@ -465,8 +432,7 @@ pwd
 MIDDLEWARE_DLLS = ("zlib.dll", "GFSDK_Aftermath_Lib.x64.dll", "tobii_gameintegration_x64.dll")
 
 
-def stage_middleware_arm64ec(p, overrides):
-    """Stage native ARM64EC middleware builtins into a private DLL path (leaves game tree untouched)."""
+def middleware_artifacts(names):
     mw_dir = vr.ROOT / "build/middleware-arm64ec"
     sha_lines = (mw_dir / "sha256.txt").read_text().splitlines()
     expected = {}
@@ -474,21 +440,56 @@ def stage_middleware_arm64ec(p, overrides):
         parts = line.split()
         if len(parts) >= 2:
             expected[Path(parts[1]).name] = parts[0]
-    vr.device('test -f "$vr/.stratos-test" && test ! -L "$vr/direct/middleware" && '
-              'mkdir -p "$vr/direct/middleware/aarch64-windows"')
-    dest_base = f"{p.base}/vr/direct/middleware"
-    for name in MIDDLEWARE_DLLS:
+    for name in names:
         if name not in expected:
             raise ValueError(f"Missing expected SHA-256 for {name}")
         blob = (mw_dir / name).read_bytes()
         if hashlib.sha256(blob).hexdigest() != expected[name] or blob[64:81] != b"Wine builtin DLL\0":
             raise ValueError(f"Invalid ARM64EC middleware artifact: {name}")
+        yield name, blob, expected[name]
+
+
+def stage_middleware_arm64ec(p, overrides):
+    """Stage native ARM64EC middleware builtins into a private DLL path (leaves game tree untouched)."""
+    vr.device('test -f "$vr/.stratos-test" && test ! -L "$vr/direct/middleware" && '
+              'mkdir -p "$vr/direct/middleware/aarch64-windows"')
+    dest_base = f"{p.base}/vr/direct/middleware"
+    for name, blob, digest in middleware_artifacts(MIDDLEWARE_DLLS):
         dest = f"{dest_base}/aarch64-windows/{name}"
         p.put(dest, blob)
-        if p.private("sha256sum " + dest).split()[0] != expected[name]:
+        if p.private("sha256sum " + dest).split()[0] != digest:
             raise ValueError(f"Staging failed for {name}")
     append_dll_path(overrides, p.private("pwd").strip() + "/" + dest_base)
     overrides["WINEDLLOVERRIDES"] += ";zlib,GFSDK_Aftermath_Lib.x64,tobii_gameintegration_x64=b,n"
+
+
+def stage_arm64ec_zlib_only(p, overrides):
+    """Expose only the verified zlib builtin from a dedicated xuser-4 directory."""
+    if p.id != 4 or p.home != "files/imagefs/home/xuser-4":
+        raise ValueError("Expected the isolated xuser-4 Direct profile")
+    (name, blob, digest), = middleware_artifacts(("zlib.dll",))
+    directory = f"{p.home}/direct-zlib-only"
+    arch = f"{directory}/aarch64-windows"
+    dest = f"{arch}/{name}"
+    validate = f"""
+test -f {p.home}/.stratos-ui-test
+test "$(realpath {p.home})" = "$(pwd -P)/{p.home}"
+test ! -L {directory}
+test ! -L {arch}
+mkdir -p {arch}
+extra=$(find {directory} -mindepth 1 -maxdepth 1 ! -name aarch64-windows)
+test -z "$extra"
+extra=$(find {arch} -mindepth 1 -maxdepth 1 ! -name zlib.dll)
+test -z "$extra"
+test ! -L {dest}
+if test -e {dest}; then test -f {dest}; fi
+"""
+    p.private(validate)
+    p.put(dest, blob)
+    if p.private(validate + f"sha256sum {dest}").split()[:1] != [digest]:
+        raise ValueError("Staging failed for ARM64EC zlib")
+    append_dll_path(overrides, p.private("pwd").strip() + "/" + directory)
+    overrides["WINEDLLOVERRIDES"] += ";zlib=b,n"
 
 
 def webview_environment(p, overrides):
@@ -554,9 +555,11 @@ def game(p, *, webview=False, vfs_cache=False, fex_mode=None, sr_mode="sgsr1",
          jsc_baseline=False, jsc_regexp=False, uma_clamp=None, boot_video_freeze=False,
          mf_pool=False, fex_fast_boot=False, fex_game_tso="strict", fex_disk_cache=False, fex_l2_cache=True,
          fex_volatile_meta=False,
-         arm64ec_middleware=False, quiet_logs=False, sleep_mirror=False,
+         arm64ec_middleware=False, arm64ec_zlib_only=False, quiet_logs=False, sleep_mirror=False,
          triple_ring=False, dxgi_fps_limit=None, boot_prime=False, fex_max_inst=None, evshim_fast_read=False,
-         adb_cores=None):
+         adb_cores=None, jit_origin=False, jit_scope=False):
+    if arm64ec_middleware and arm64ec_zlib_only:
+        raise ValueError("Choose at most one ARM64EC middleware option")
     if fex_max_inst is not None and (not fex_mode or fex_max_inst not in (128, 500)):
         raise ValueError("Use a profiled FEX run and a supported block limit")
     if fex_fast_boot and (not fex_mode or tso_mode != "strict"):
@@ -576,6 +579,14 @@ def game(p, *, webview=False, vfs_cache=False, fex_mode=None, sr_mode="sgsr1",
         window_fex.require_new_profile()
         if fex_mode == "oryon-ir":
             window_fex.private(f"test ! -e {window_fex.IR_FILE} && test ! -L {window_fex.IR_FILE} || exit 1")
+    if jit_origin and jit_scope:
+        raise ValueError("Choose one JIT diagnostic")
+    diagnostic = jit_scope_trial if jit_scope else jit_origin_trial if jit_origin else None
+    if diagnostic:
+        diagnostic.require_staged()
+    reset_shortcut = "" if diagnostic else (
+        'cp -p "$vr/direct/steam.before" "$desktop.clean" && mv -f "$desktop.clean" "$desktop"\n'
+    )
     digests = vr.verify_track2_artifacts()
     vr.device(r'''
 test -f "$vr/.verified-stratos" && test -s "$vr/direct/previous" || exit 1
@@ -588,8 +599,7 @@ if ! test -f "$vr/direct/d3d12core.before"; then cp -p "$lib" "$vr/direct/d3d12c
 cmp "$lib" "$vr/direct/d3d12core.before" || cmp "$lib" "$vr/direct/d3d12core.dll"
 desktop=.wine/drive_c/users/xuser/Desktop/StratosSteam.desktop
 if ! test -f "$vr/direct/steam.before"; then cp -p "$desktop" "$vr/direct/steam.before"; fi
-cp -p "$vr/direct/steam.before" "$desktop.clean" && mv -f "$desktop.clean" "$desktop"
-''')
+''' + reset_shortcut)
     for name, dest in (("stratos_xr.dll", "windows/system32/stratos_xr.dll"),
                        ("libstratos_turnip_ahb.so", "stratos-xr/vr/libstratos_turnip_ahb.so"),
                        ("stratos_xr.json", "stratos-xr/vr/stratos_xr.json"),
@@ -602,11 +612,14 @@ cp -p "$vr/direct/steam.before" "$desktop.clean" && mv -f "$desktop.clean" "$des
     apps = Path.home() / ".steam/steam/steamapps"
     steam.install(p)
     steam.prepare_redist(p, apps)
-    steam.prepare_game(p, apps)
+    if diagnostic:
+        prepared = steam.prepare_game(p, apps, write_shortcut=False)
+    else:
+        steam.prepare_game(p, apps)
     if spirv_cache:
         vr.device('test ! -L "$vr/../vkd3d-spirv" && mkdir -p "$vr/../vkd3d-spirv"')
     entry = p.desktop + "/StratosSteam.desktop"
-    desktop = p.private("cat " + entry)
+    desktop = prepared.decode() if diagnostic else p.private("cat " + entry)
     overrides = environment(
         p, sr_mode=sr_mode, interp_mode=interp_mode, spirv_cache=spirv_cache,
         tso_mode=tso_mode, jsc_baseline=jsc_baseline, jsc_regexp=jsc_regexp, uma_clamp=uma_clamp,
@@ -615,6 +628,9 @@ cp -p "$vr/direct/steam.before" "$desktop.clean" && mv -f "$desktop.clean" "$des
     )
     keys = ["WINEDLLOVERRIDES", "LD_PRELOAD", "XR_RUNTIME_JSON", "STRATOS_XR_AHB",
             "STRATOS_XR_SR_MODE", "STRATOS_XR_INTERP_MODE"]
+    if diagnostic:
+        overrides.update(diagnostic.ENV)
+        keys.extend(diagnostic.ENV)
     if interp_mode == "qcom-appsw":
         keys.append("STRATOS_XR_SPACEWARP")
     if spirv_cache:
@@ -680,6 +696,10 @@ fi
     if triple_ring:
         keys.append("STRATOS_XR_TRIPLE_RING")
     baseline = apply_desktop_env(desktop, overrides, keys)
+    if arm64ec_zlib_only:
+        stage_arm64ec_zlib_only(p, overrides)
+        if "WINEDLLPATH" not in keys:
+            keys.append("WINEDLLPATH")
     if evshim_fast_read:
         stage_fast_read(p, overrides)
     desktop = apply_desktop_env(desktop, overrides, keys)
@@ -705,14 +725,17 @@ if test -f "$vr/stratos_xr.log"; then mv "$vr/stratos_xr.log" "$vr/direct/sample
             child = direct_cores.launch(p, entry, desktop, lambda: steam.request_session(p, "resume"),
                                         apply_desktop_env, mode=adb_cores)
         else:
-            p.put(entry, desktop.encode())
+            if diagnostic:
+                diagnostic.publish_shortcut(desktop.encode())
+            else:
+                p.put(entry, desktop.encode())
             steam.request_session(p, "resume")
         if webview:
             activate_webview()
         expected_dxgi = overrides.get("DXVK_CONFIG", "dxgi.maxDeviceMemory=4096;dxgi.maxSharedMemory=5120")
         wait_game(expected_dxgi=expected_dxgi, expected_fps=dxgi_fps_limit)
     finally:
-        if evshim_fast_read or fex_max_inst is not None or fex_fast_boot:
+        if evshim_fast_read or fex_max_inst is not None or fex_fast_boot or arm64ec_zlib_only:
             restore_experiment(p, entry, desktop, baseline)
     if evshim_fast_read:
         vr.device(r"""
@@ -745,6 +768,8 @@ tr '\000' '\n' < "/proc/$pid/environ" | grep -Fxq 'STRATOS_VFS_CACHE=1'
 """)
         print("Package cache mapped in MSFS.")
     wait_swapchain(quiet_logs=quiet_logs)
+    if diagnostic:
+        diagnostic.verify_live(pico_boot.read_identity(["adb"]).pid)
     if adb_cores == "prime":
         direct_cores.pin_main(p, pico_boot.read_identity)
     if fex_mode:
@@ -976,14 +1001,20 @@ def parse_args(argv=None):
                         help="Enable 4K boot video first-frame freeze (GStreamer + stratosmffreeze.dll)")
     parser.add_argument("--mf-pool", action="store_true",
                         help="Recycle 4K IMFMediaBuffer frames (stratosmfpool.dll) while keeping continuous hardware AVC")
-    parser.add_argument("--arm64ec-middleware", action="store_true",
-                        help="Enable native ARM64EC zlib + Aftermath/Tobii stubs via private WINEDLLPATH")
+    middleware = parser.add_mutually_exclusive_group()
+    middleware.add_argument("--arm64ec-middleware", action="store_true",
+                            help="Enable native ARM64EC zlib + Aftermath/Tobii stubs via private WINEDLLPATH")
+    middleware.add_argument("--arm64ec-zlib-only", action="store_true",
+                            help="Enable only the native ARM64EC zlib builtin via an isolated WINEDLLPATH")
     parser.add_argument("--quiet-logs", action="store_true",
                         help="Silence per-frame VKD3D/DXVK/Wine debug log disk writes during benchmarks")
     parser.add_argument("--sleep-2d-mirror", action="store_true",
                         help="Automatically shrink 2D desktop mirror window while VR session is active")
     parser.add_argument("--triple-ring", action="store_true",
                         help="Use 3-ring AHB swapchain buffering to decouple guest submit from host 72Hz phase")
+    jit_diagnostics = parser.add_mutually_exclusive_group()
+    jit_diagnostics.add_argument("--jit-origin", action="store_true", help="Use the staged JIT-origin diagnostic in xuser-4")
+    jit_diagnostics.add_argument("--jit-scope", action="store_true", help="Use the staged JIT-scope diagnostic in xuser-4")
     parser.add_argument("--10x", dest="preset_10x", action="store_true",
                         help="Enable 2D mirror sleep in VR and triple-ring AHB buffering. "
                              "Leaves startup experiments and UMA limits unchanged.")
@@ -991,6 +1022,14 @@ def parse_args(argv=None):
     if args.adb_cores and (args.boot_prime or args.game or args.network_probe or args.html_probe
                            or args.verify_video is not None or (args.adb_cores in ("prime", "turbo") and not args.game_webview)):
         parser.error("Use --adb-cores all for the sample, all/prime/turbo with --game-webview, without --boot-prime")
+    if (args.jit_origin or args.jit_scope) and (not args.game_webview or args.fex_mode or args.adb_cores or args.boot_prime
+                            or args.tso_mode != "strict" or args.fex_fast_boot or args.fex_disk_cache
+                            or args.fex_volatile_meta or args.fex_max_inst or args.dxgi_fps_limit is not None
+                            or args.mf_pool or args.boot_video_freeze or args.spirv_cache or args.vfs_cache
+                            or args.evshim_fast_read or args.arm64ec_middleware or args.arm64ec_zlib_only
+                            or args.uma_clamp is not None):
+        mode = "--jit-scope" if args.jit_scope else "--jit-origin"
+        parser.error(f"{mode} requires --game-webview with the normal startup configuration")
     if args.preset_10x:
         if not (args.game or args.game_webview):
             parser.error("--10x requires --game or --game-webview")
@@ -1013,7 +1052,7 @@ def parse_args(argv=None):
     game_only = (args.evshim_fast_read or args.vfs_cache or args.spirv_cache or args.tso_mode != "strict" or
                  args.jsc_baseline or args.jsc_regexp or args.uma_clamp is not None or args.boot_video_freeze or
                  args.mf_pool or args.fex_fast_boot or
-                 args.arm64ec_middleware or args.quiet_logs or args.sleep_2d_mirror or
+                 args.arm64ec_middleware or args.arm64ec_zlib_only or args.quiet_logs or args.sleep_2d_mirror or
                  args.dxgi_fps_limit is not None or args.boot_prime)
     if game_only and not (args.game or args.game_webview):
         parser.error("Game optimization flags require --game or --game-webview")
@@ -1046,10 +1085,11 @@ def main():
             mf_pool=args.mf_pool, fex_fast_boot=args.fex_fast_boot, fex_game_tso=args.fex_game_tso,
             fex_disk_cache=args.fex_disk_cache, fex_l2_cache=args.fex_l2_cache,
             fex_volatile_meta=args.fex_volatile_meta,
-            arm64ec_middleware=args.arm64ec_middleware,
+            arm64ec_middleware=args.arm64ec_middleware, arm64ec_zlib_only=args.arm64ec_zlib_only,
             quiet_logs=args.quiet_logs, sleep_mirror=args.sleep_2d_mirror,
             triple_ring=args.triple_ring, dxgi_fps_limit=args.dxgi_fps_limit, boot_prime=args.boot_prime, adb_cores=args.adb_cores,
             fex_max_inst=args.fex_max_inst, evshim_fast_read=args.evshim_fast_read,
+            **({"jit_origin": True} if args.jit_origin else {"jit_scope": True} if args.jit_scope else {}),
         )
         return
     stage(p)

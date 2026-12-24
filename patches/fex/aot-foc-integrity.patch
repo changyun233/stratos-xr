@@ -1,0 +1,314 @@
+--- a/FEXCore/Source/Interface/Core/CodeCache.cpp
++++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
+@@ -17,6 +17,7 @@
+ #include <Interface/Core/OpcodeDispatcher.h>
+ #include <Interface/IR/PassManager.h>
+
++#include <FEXCore/Core/SignalDelegator.h>
+ #include <FEXCore/Core/Thunks.h>
+ #include <FEXCore/HLE/SourcecodeResolver.h>
+ #include <FEXCore/HLE/SyscallHandler.h>
+@@ -318,6 +319,20 @@
+     PreviousEnd = Start + Width;
+   }
+
++  // A caller may publish the .new file only if every record and alignment
++  // boundary was written. A short write must leave the old cache in place.
++  const auto Write = [fd](const void* Data, size_t Bytes) {
++    return !Bytes || static_cast<size_t>(::write(fd, Data, Bytes)) == Bytes;
++  };
++  const auto Pad = [fd]() {
++    const auto Pos = lseek(fd, 0, SEEK_CUR);
++    if (Pos < 0) {
++      return false;
++    }
++    const auto End = AlignUp(Pos, Utils::FEX_PAGE_SIZE);
++    return ::ftruncate(fd, End) == 0 && lseek(fd, End, SEEK_SET) == End;
++  };
++
+   // Write file header
+   CodeCacheHeader header {};
+   static_assert(GIT_HASH.size() == sizeof(header.FEXVersion));
+@@ -327,7 +342,9 @@
+   header.CodeBufferSize = FEXCore::AlignUp(CodeBuffer->AllocatedSpaceUsed(), Utils::FEX_PAGE_SIZE);
+   header.NumRelocations = Relocations.size();
+   header.SerializedBaseAddress = SerializedBaseAddress;
+-  ::write(fd, &header, sizeof(header));
++  if (!Write(&header, sizeof(header))) {
++    return false;
++  }
+
+   // Dump guest<->host block mappings
+   {
+@@ -346,28 +363,36 @@
+       static_assert(sizeof(Host->CodePages[0]) == 8, "Breaking change in code cache data layout");
+
+       Guest -= SourceBinary.FileStartVA;
+-      ::write(fd, &Guest, sizeof(Guest));
++      if (!Write(&Guest, sizeof(Guest))) {
++        return false;
++      }
+       uint64_t HostCode = Host->HostCode - reinterpret_cast<uintptr_t>(CodeBuffer->GetBufferBase());
+-      ::write(fd, &HostCode, sizeof(HostCode));
++      if (!Write(&HostCode, sizeof(HostCode))) {
++        return false;
++      }
+       uint64_t NumCodePages = Host->CodePages.size();
+-      ::write(fd, &NumCodePages, sizeof(NumCodePages));
++      if (!Write(&NumCodePages, sizeof(NumCodePages))) {
++        return false;
++      }
+       LOGMAN_THROW_A_FMT(std::ranges::is_sorted(Host->CodePages), "Code pages aren't sorted");
+       for (auto CodePage : Host->CodePages) {
+         CodePage -= SourceBinary.FileStartVA;
+-        ::write(fd, &CodePage, sizeof(CodePage));
++        if (!Write(&CodePage, sizeof(CodePage))) {
++          return false;
++        }
+       }
+     }
+   }
+
+   // Dump relocations
+   static_assert(sizeof(Relocations[0]) == 48, "Breaking change in code cache data layout");
+-  ::write(fd, Relocations.data(), Relocations.size() * sizeof(Relocations[0]));
++  if (!Write(Relocations.data(), Relocations.size() * sizeof(Relocations[0]))) {
++    return false;
++  }
+
+   // Pad to next page in file so that the CodeBuffer can be mmap'ed into process on load
+-  {
+-    auto AlignedSize = AlignUp(lseek(fd, 0, SEEK_CUR), Utils::FEX_PAGE_SIZE);
+-    ::ftruncate(fd, AlignedSize);
+-    lseek(fd, AlignedSize, SEEK_SET);
++  if (!Pad()) {
++    return false;
+   }
+
+   // Dump the host code (relocated for position-independent serialization)
+@@ -377,24 +402,30 @@
+     LOGMAN_THROW_A_FMT(false, "Failed to apply code relocations");
+     return false;
+   }
+-  ::write(fd, CodeBufferData.data(), CodeBufferData.size());
++  if (!Write(CodeBufferData.data(), CodeBufferData.size())) {
++    return false;
++  }
+   // Pad to next page in file for mmap
+-  {
+-    auto PaddedSize = AlignUp(lseek(fd, 0, SEEK_CUR), Utils::FEX_PAGE_SIZE);
+-    ::ftruncate(fd, PaddedSize);
+-    lseek(fd, PaddedSize, SEEK_SET);
++  if (!Pad()) {
++    return false;
+   }
+
+   // Dump code pages
+   static_assert(OrderedContainer<decltype(LookupCache.CodePages)>, "Non-deterministic data source");
+   for (const auto& [PageIndex, Entrypoints] : LookupCache.CodePages) {
+     uint64_t PageAddr = (PageIndex << 12) - SourceBinary.FileStartVA;
+-    ::write(fd, &PageAddr, sizeof(PageAddr));
++    if (!Write(&PageAddr, sizeof(PageAddr))) {
++      return false;
++    }
+     uint64_t NumEntrypoints = Entrypoints.size();
+-    ::write(fd, &NumEntrypoints, sizeof(NumEntrypoints));
++    if (!Write(&NumEntrypoints, sizeof(NumEntrypoints))) {
++      return false;
++    }
+     for (uint64_t Entrypoint : Entrypoints) {
+       Entrypoint -= SourceBinary.FileStartVA;
+-      ::write(fd, &Entrypoint, sizeof(Entrypoint));
++      if (!Write(&Entrypoint, sizeof(Entrypoint))) {
++        return false;
++      }
+     }
+   }
+
+@@ -413,7 +444,12 @@
+     ValidationCTX->SetSignalDelegator(CTX.SignalDelegation);
+     ValidationCTX->SetSyscallHandler(CTX.SyscallHandler);
+     ValidationCTX->SetThunkHandler(CTX.ThunkHandler);
+-    if (!ValidationCTX->InitCore()) {
++    // InitCore publishes a different dispatcher to the same signal delegator.
++    // Keep the live runtime's entry points after the validator is initialized.
++    const auto LiveConfig = CTX.SignalDelegation->GetConfig();
++    const bool Ready = ValidationCTX->InitCore();
++    CTX.SignalDelegation->SetConfig(LiveConfig);
++    if (!Ready) {
+       ERROR_AND_DIE_FMT("Failed to create cache load validation context");
+     }
+
+@@ -687,7 +723,14 @@
+
+   // Read file header
+   CodeCacheHeader header {};
++  if (CacheFile.size_bytes() < sizeof(header)) {
++    return nullptr;
++  }
+   ::memcpy(&header, CacheFile.data(), sizeof(header));
++  if (header.FormatVersion != 2 || header.padding || !header.CodeBufferSize ||
++      header.CodeBufferSize % Utils::FEX_PAGE_SIZE || header.CodeBufferSize > CacheFile.size_bytes()) {
++    return nullptr;
++  }
+
+   if (!std::ranges::equal(header.Magic, header.ExpectedMagic)) {
+     LogMan::Msg::EFmt("Invalid cache file header");
+@@ -710,21 +753,106 @@
+   // TODO: Store direct offset to relocations in the header
+   auto* BlockListStart = CacheFile.data() + sizeof(header);
+   auto* Cursor = BlockListStart;
++  // Check variable record lengths before deriving pointers. On Windows the
++  // section is page-rounded, so the frontend passes the exact file length.
++  const auto End = CacheFile.data() + CacheFile.size_bytes();
++#ifdef _M_ARM64EC
++  // The Windows frontend supplies SizeOfImage for this cache lookup only.
++  const uint64_t ImageSize = FileInfo.MappedSize;
++  if (!ImageSize || ImageSize > UINT32_MAX || FileStartVA > UINT64_MAX - ImageSize) {
++    return nullptr;
++  }
++  uint64_t PreviousGuestRVA = 0;
++#endif
+   for (uint32_t i = 0; i < header.NumBlocks; ++i) {
+-    Cursor += sizeof(uint64_t); // guest address
+-    Cursor += sizeof(uint64_t); // host code address
+-    uint64_t NumGuestCodePages;
+-    ::memcpy(&NumGuestCodePages, Cursor, sizeof(NumGuestCodePages));
+-    Cursor += sizeof(NumGuestCodePages);
+-    Cursor += NumGuestCodePages * sizeof(uint64_t);
+-  }
+-
++    uint64_t Block[3];
++    if (static_cast<size_t>(End - Cursor) < sizeof(Block)) {
++      return nullptr;
++    }
++    ::memcpy(Block, Cursor, sizeof(Block));
++    Cursor += sizeof(Block);
++    if (Block[1] < 4 || Block[1] % 4 || Block[1] >= header.CodeBufferSize ||
++        Block[2] > header.NumCodePages || Block[2] > static_cast<size_t>(End - Cursor) / sizeof(uint64_t)) {
++      return nullptr;
++    }
++#ifdef _M_ARM64EC
++    if (Block[0] >= ImageSize || (i && Block[0] <= PreviousGuestRVA)) {
++      return nullptr;
++    }
++    PreviousGuestRVA = Block[0];
++
++    uint64_t PreviousBlockPage = 0;
++    for (uint64_t j = 0; j < Block[2]; ++j) {
++      uint64_t PageRVA;
++      ::memcpy(&PageRVA, Cursor + j * sizeof(PageRVA), sizeof(PageRVA));
++      if (PageRVA >= ImageSize || PageRVA % Utils::FEX_PAGE_SIZE || (j && PageRVA < PreviousBlockPage)) {
++        return nullptr;
++      }
++      PreviousBlockPage = PageRVA;
++    }
++#endif
++    Cursor += Block[2] * sizeof(uint64_t);
++  }
++
++  if (header.NumRelocations > static_cast<size_t>(End - Cursor) / sizeof(CPU::Relocation)) {
++    return nullptr;
++  }
+   auto Relocations = std::span {reinterpret_cast<const FEXCore::CPU::Relocation*>(Cursor), header.NumRelocations};
+   Cursor += Relocations.size_bytes();
+-
+-  // Pad to next page to get the code buffer data
+-  Cursor = reinterpret_cast<std::byte*>(AlignUp(reinterpret_cast<uintptr_t>(Cursor), Utils::FEX_PAGE_SIZE));
+-  auto CodeDataInFile = std::span {Cursor, header.CodeBufferSize};
++  uint64_t PreviousEnd = 0;
++  for (const auto& Reloc : Relocations) {
++    const auto Type = Reloc.Header.Type;
++    const uint64_t Width = Type == CPU::RelocationTypes::RELOC_GUEST_RIP_LITERAL ||
++                               Type == CPU::RelocationTypes::RELOC_NAMED_SYMBOL_LITERAL
++                             ? 8 : 16;
++    if (Type > CPU::RelocationTypes::RELOC_GUEST_RIP_MOVE || Reloc.Header.Offset % 4 ||
++        Reloc.Header.Offset < PreviousEnd || Reloc.Header.Offset > header.CodeBufferSize - Width) {
++      return nullptr;
++    }
++    PreviousEnd = Reloc.Header.Offset + Width;
++  }
++
++  const size_t CodeOffset = AlignUp(static_cast<size_t>(Cursor - CacheFile.data()), Utils::FEX_PAGE_SIZE);
++  if (CodeOffset > CacheFile.size_bytes() - header.CodeBufferSize) {
++    return nullptr;
++  }
++  auto CodeDataInFile = CacheFile.subspan(CodeOffset, header.CodeBufferSize);
++  Cursor = CodeDataInFile.data() + CodeDataInFile.size_bytes();
++#ifdef _M_ARM64EC
++  uint64_t PreviousPageRVA = 0;
++#endif
++  for (uint32_t i = 0; i < header.NumCodePages; ++i) {
++    uint64_t Page[2];
++    if (static_cast<size_t>(End - Cursor) < sizeof(Page)) {
++      return nullptr;
++    }
++    ::memcpy(Page, Cursor, sizeof(Page));
++    Cursor += sizeof(Page);
++    if (Page[0] % Utils::FEX_PAGE_SIZE || Page[1] > static_cast<size_t>(End - Cursor) / sizeof(uint64_t)) {
++      return nullptr;
++    }
++#ifdef _M_ARM64EC
++    if (Page[0] >= ImageSize || (i && Page[0] <= PreviousPageRVA)) {
++      return nullptr;
++    }
++    PreviousPageRVA = Page[0];
++
++    // The writer preserves discovery order for entry points within a page.
++    for (uint64_t j = 0; j < Page[1]; ++j) {
++      uint64_t EntryRVA;
++      ::memcpy(&EntryRVA, Cursor + j * sizeof(EntryRVA), sizeof(EntryRVA));
++      if (EntryRVA >= ImageSize) {
++        return nullptr;
++      }
++    }
++#endif
++    Cursor += Page[1] * sizeof(uint64_t);
++  }
++#ifdef _M_ARM64EC
++  if (Cursor != End) {
++    return nullptr;
++  }
++#endif
+
+ #ifndef _WIN32
+   // Allocate target memory for post-relocation code. This is PROT_NONE until
+--- a/Source/Windows/Common/ImageTracker.cpp
++++ b/Source/Windows/Common/ImageTracker.cpp
+@@ -333,6 +333,11 @@
+
+   ScopedHandle FileHandle;
+   if (NT_SUCCESS(NtOpenFile(&*FileHandle, GENERIC_READ | SYNCHRONIZE, &FileAttr, &IOSB, FILE_SHARE_READ, FILE_SYNCHRONOUS_IO_NONALERT))) {
++    FILE_STANDARD_INFORMATION SizeInfo {};
++    if (!NT_SUCCESS(NtQueryInformationFile(*FileHandle, &IOSB, &SizeInfo, sizeof(SizeInfo), FileStandardInformation)) ||
++        SizeInfo.EndOfFile.QuadPart <= 0 || SizeInfo.EndOfFile.QuadPart > UINT32_MAX) {
++      return;
++    }
+     ScopedHandle SectionHandle;
+     // CodeCache::LoadCache copies code bytes into an owned VirtualAlloc CodeBuffer, so READONLY mapping works on noexec Android data dirs.
+     if (NT_SUCCESS(NtCreateSection(&*SectionHandle, SECTION_MAP_READ, nullptr, nullptr, PAGE_READONLY, SEC_COMMIT,
+@@ -342,8 +347,23 @@
+       if (NT_SUCCESS(NtMapViewOfSection(*SectionHandle, NtCurrentProcess(), &LoadAddress, 0, 0, nullptr, &MappedSize, ViewUnmap,
+                                         MEM_RESERVE | MEM_TOP_DOWN, PAGE_READONLY))) {
+
+-        auto CacheSpan = std::span {static_cast<std::byte*>(LoadAddress), MappedSize};
++        const auto FileSize = static_cast<size_t>(SizeInfo.EndOfFile.QuadPart);
++        if (FileSize > MappedSize) {
++          NtUnmapViewOfSection(NtCurrentProcess(), LoadAddress);
++          return;
++        }
++        auto CacheSpan = std::span {static_cast<std::byte*>(LoadAddress), FileSize};
++#ifdef _M_ARM64EC
++        // Keep the ordinary DiskCache's image information unchanged.
++        const FEXCore::ExecutableFileInfo CacheInfo {
++          .FileId = ImageInfo.Info.FileId,
++          .Filename = ImageInfo.Info.Filename,
++          .MappedSize = ImageInfo.SectionInfo.EndVA - ImageInfo.SectionInfo.FileStartVA,
++        };
++        auto MappedCache = CTX.GetCodeCache().LoadCache(CacheSpan, CacheInfo, ImageInfo.SectionInfo.FileStartVA);
++#else
+         auto MappedCache = CTX.GetCodeCache().LoadCache(CacheSpan, ImageInfo.Info, ImageInfo.SectionInfo.FileStartVA);
++#endif
+         if (MappedCache) {
+           CTX.GetCodeCache().RegisterMappedCodeBuffer(*MappedCache);
+           AOTImages[ID] = {.CacheFile = std::move(MappedCache)};

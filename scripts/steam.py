@@ -197,7 +197,8 @@ def stage_fex_cache(p):
 
 
 def prepare_game(p, steamapps, debug_session=False, turnip_v41=None, *, spirv_cache=False, fex_cache=False,
-                 tso_relaxed=False, fex_oryon_10x=False, jsc_baseline=False, vfs_cache=False, boot_video_freeze=False):
+                 tso_relaxed=False, fex_oryon_10x=False, jsc_baseline=False, vfs_cache=False, boot_video_freeze=False,
+                 write_shortcut=True):
     if fex_oryon_10x:
         if __package__:
             from . import window_fex
@@ -234,7 +235,9 @@ def prepare_game(p, steamapps, debug_session=False, turnip_v41=None, *, spirv_ca
         p.private(f": > {p.base}/connectivity.txt")
     if turnip_v41:
         desktop = select_v41(p, desktop, turnip_v41)
-    p.put(f"{p.desktop}/StratosSteam.desktop", desktop)
+    if write_shortcut:
+        p.put(f"{p.desktop}/StratosSteam.desktop", desktop)
+    return desktop
 
 
 def prepare_redist(p, steamapps):

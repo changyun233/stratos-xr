@@ -3,19 +3,7 @@
  * (compress, compress2, compressBound, uncompress, uncompress2) so MSFS 2024
  * can load a complete native ARM64EC zlib.dll built with -O3 -mtune=oryon-1.
  */
-#include <stdlib.h>
 #include "zlib.h"
-
-#ifdef Z_SOLO
-voidpf zcalloc(voidpf opaque, unsigned items, unsigned size) {
-    (void)opaque;
-    return (voidpf)calloc(items, size);
-}
-void zcfree(voidpf opaque, voidpf ptr) {
-    (void)opaque;
-    free(ptr);
-}
-#endif
 
 uLong ZEXPORT compressBound(uLong sourceLen) {
     return sourceLen + (sourceLen >> 12) + (sourceLen >> 14) + (sourceLen >> 25) + 13;
@@ -23,7 +11,7 @@ uLong ZEXPORT compressBound(uLong sourceLen) {
 
 int ZEXPORT compress2(Bytef *dest, uLongf *destLen, const Bytef *source,
                       uLong sourceLen, int level) {
-    z_stream stream;
+    z_stream stream = {0};
     int err;
     const uInt max = (uInt)-1;
     uLong left;
@@ -32,10 +20,6 @@ int ZEXPORT compress2(Bytef *dest, uLongf *destLen, const Bytef *source,
         return Z_STREAM_ERROR;
     left = *destLen;
     *destLen = 0;
-
-    stream.zalloc = (alloc_func)zcalloc;
-    stream.zfree = (free_func)zcfree;
-    stream.opaque = (voidpf)0;
 
     err = deflateInit(&stream, level);
     if (err != Z_OK) return err;
@@ -67,7 +51,7 @@ int ZEXPORT compress(Bytef *dest, uLongf *destLen, const Bytef *source, uLong so
 }
 
 int ZEXPORT uncompress2(Bytef *dest, uLongf *destLen, const Bytef *source, uLong *sourceLen) {
-    z_stream stream;
+    z_stream stream = {0};
     int err;
     const uInt max = (uInt)-1;
     uLong len, left;
@@ -86,10 +70,6 @@ int ZEXPORT uncompress2(Bytef *dest, uLongf *destLen, const Bytef *source, uLong
     }
 
     stream.next_in = (z_const Bytef *)source;
-    stream.avail_in = 0;
-    stream.zalloc = (alloc_func)zcalloc;
-    stream.zfree = (free_func)zcfree;
-    stream.opaque = (voidpf)0;
 
     err = inflateInit(&stream);
     if (err != Z_OK) return err;

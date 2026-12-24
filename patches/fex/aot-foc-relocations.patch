@@ -1,0 +1,93 @@
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -1202,6 +1202,15 @@
+     CodeBegin += Delta;
+     CodeData.HostCodeOffset = CodeData.BlockBegin - CurrentCodeBuffer->GetBufferBase();
+
++    // FOC saves the entire CodeBuffer at once. Emitter offsets start at zero
++    // in each temporary buffer. Rebase only this successful unit, once its
++    // final position is known. DiskCache stores individual units unchanged.
++    if (CTX->CodeCache.IsGeneratingCache) {
++      for (size_t I = PrevNumAllocations; I < Relocations.size(); ++I) {
++        Relocations[I].Header.Offset += CodeData.HostCodeOffset;
++      }
++    }
++
+     // Copy over CodeBuffer contents
+     memcpy(AllocatedInfo.BufferAllocationOffset, TempCodeBuffer, CodeData.Size);
+   }
+--- a/FEXCore/Source/Interface/Core/CodeCache.cpp
++++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
+@@ -10,6 +10,7 @@
+ #include <Interface/Context/Context.h>
+ #include <Interface/Core/ArchHelpers/Arm64Emitter.h>
+ #include <Interface/Core/Dispatcher/Dispatcher.h>
++#include <Interface/Core/Frontend.h>
+ #include <Interface/Core/JIT/DebugData.h>
+ #include <Interface/Core/JIT/Relocations.h>
+ #include <Interface/Core/LookupCache.h>
+@@ -299,6 +300,24 @@
+   auto& LookupCache = *Thread.LookupCache->Shared;
+   auto Relocations = Thread.CPUBackend->TakeRelocations(SourceBinary.FileStartVA);
+
++  // Both serialization and per-page loading require increasing offsets.
++  // Never publish an empty or overlapping set if the code buffer reset.
++  if (LookupCache.BlockList.empty()) {
++    return false;
++  }
++  size_t PreviousEnd = 0;
++  for (const auto& Reloc : Relocations) {
++    const size_t Start = Reloc.Header.Offset;
++    const size_t Width = Reloc.Header.Type == CPU::RelocationTypes::RELOC_GUEST_RIP_LITERAL ||
++                             Reloc.Header.Type == CPU::RelocationTypes::RELOC_NAMED_SYMBOL_LITERAL
++                           ? 8 : 16;
++    if (Start < PreviousEnd || Start > CodeBuffer->AllocatedSpaceUsed() || Width > CodeBuffer->AllocatedSpaceUsed() - Start) {
++      LogMan::Msg::EFmt("Invalid offline relocation offset {:#x}", Start);
++      return false;
++    }
++    PreviousEnd = Start + Width;
++  }
++
+   // Write file header
+   CodeCacheHeader header {};
+   static_assert(GIT_HASH.size() == sizeof(header.FEXVersion));
+@@ -390,6 +409,7 @@
+
+   if (!ValidationCTX) {
+     ValidationCTX.reset(static_cast<ContextImpl*>(FEXCore::Context::Context::CreateNewContext(CTX.HostFeatures).release()));
++    ValidationCTX->GetCodeCache().InitiateCacheGeneration();
+     ValidationCTX->SetSignalDelegator(CTX.SignalDelegation);
+     ValidationCTX->SetSyscallHandler(CTX.SyscallHandler);
+     ValidationCTX->SetThunkHandler(CTX.ThunkHandler);
+@@ -426,7 +446,13 @@
+       .subspan(0, CachedCode.size_bytes());
+
+   while (!GuestBlocks.empty()) {
+-    auto [CompiledBlocks, _, _2, _3, _4] = ValidationCTX->CompileCode(ValidationThread.get(), *GuestBlocks.begin(), 0 /* TODO: Set MaxInst? */);
++    const auto RIP = *GuestBlocks.begin();
++    const auto MaxInst = FEXCore::Config::Get_MAXINST()();
++    ValidationThread->FrontendDecoder->SetupDecodeInstructionsAtEntry(ValidationThread.get(), RIP, MaxInst);
++    auto [CompiledBlocks, _, _2, _3, _4] = ValidationCTX->CompileCode(ValidationThread.get(), RIP, MaxInst);
++    if (!CompiledBlocks.EntryPoints.contains(RIP)) {
++      ERROR_AND_DIE_FMT("No validation entry for {:#x}", RIP);
++    }
+     for (auto& Entry : CompiledBlocks.EntryPoints) {
+       GuestBlocks.erase(Entry.first);
+     }
+@@ -436,7 +462,7 @@
+   auto NewRelocations = ValidationThread->CPUBackend->TakeRelocations(Section.FileStartVA);
+   NewRelocations.erase(std::remove_if(NewRelocations.begin(), NewRelocations.end(), [](const CPU::Relocation& Reloc) {
+     return Reloc.Header.Type != CPU::RelocationTypes::RELOC_NAMED_SYMBOL_LITERAL && Reloc.Header.Type != CPU::RelocationTypes::RELOC_NAMED_THUNK_MOVE;
+-  }));
++  }), NewRelocations.end());
+   (void)ApplyCodeRelocations(Section.FileStartVA, CodeBufferRangeRef, NewRelocations, false);
+
+   if (NewCodeBuffer->AllocatedSpaceUsed() <= CodeBufferRangeRef.size()) {
+@@ -467,6 +493,7 @@
+
+         if (i == 1) {
+           if (tail->RIP >= Section.BeginVA && tail->RIP < Section.EndVA) {
++            ValidationThread->FrontendDecoder->SetupDecodeInstructionsAtEntry(ValidationThread.get(), tail->RIP, FEXCore::Config::Get_MAXINST());
+             auto [IRView, TotalInstructions, TotalInstructionsLength, StartAddr, Length, _] =
+               ValidationCTX->GenerateIR(ValidationThread.get(), tail->RIP, false, FEXCore::Config::Get_MAXINST());
+             fextl::ostringstream ss;

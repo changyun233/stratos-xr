@@ -68,7 +68,7 @@ def read_snapshot(path, identity):
 
 
 # Range endpoints stay in the local subprocess pipe. Never emit them in reports.
-SQL = """
+LEAF_SQL = """
 WITH events AS (
   SELECT perf_session_id, min(name) AS event
   FROM perf_counter_track WHERE is_timebase=1
@@ -83,7 +83,8 @@ WITH events AS (
          CASE WHEN m.end>m.start AND f.rel_pc>=0 THEN
               CASE WHEN m.name='' THEN 'anonymous' ELSE 'named' END
               ELSE 'missing' END AS category,
-         m.start AS base, m.end-m.start AS bytes, f.rel_pc/64 AS bucket
+         m.start AS base, m.end-m.start AS bytes, f.rel_pc,
+         m.name AS module, m.build_id, f.name AS frame
   FROM perf_sample s JOIN events USING(perf_session_id)
   JOIN thread t USING(utid) JOIN process p USING(upid)
   LEFT JOIN stack_profile_callsite c ON c.id=s.callsite_id
@@ -91,7 +92,10 @@ WITH events AS (
   LEFT JOIN stack_profile_mapping m ON m.id=f.mapping
   WHERE p.pid=__PID__
 )
-SELECT event,role,category,base,bytes,bucket,count(*) AS n
+"""
+
+JIT_SQL = LEAF_SQL + """
+SELECT event,role,category,base,bytes,{offset} AS bucket,count(*) AS n
 FROM samples GROUP BY event,role,category,base,bytes,bucket ORDER BY event,role,category,base,bytes,bucket
 """
 
@@ -167,11 +171,10 @@ def analyze(processor, trace, record, watch, previous=None, operations=None):
     quality = profile.evaluate(profile.query(processor, trace, record["pid"]), run, marks, end, capture=bracket)
     if quality["quality"] != "profile_and_scheduler" or quality["issues"]:
         raise ValueError("Incomplete profile or uncertain timing")
-    query = SQL.replace("__PID__", str(record["pid"]))
+    query = JIT_SQL.format(offset="rel_pc" if operations else "rel_pc/64").replace("__PID__", str(record["pid"]))
     if operations:
         device.decode(operations.final, pid, "oryon-ir")
         stable(post, entries(operations.final))
-        query = query.replace("f.rel_pc/64", "f.rel_pc")
     result = subprocess.run([str(processor.resolve()), "query", "--no-agent", "--format", "csv",
                              str(trace.resolve()), query], capture_output=True, text=True, timeout=45, check=True)
     rows = summarize(csv.DictReader(io.StringIO(result.stdout)), tags, previous, operations)

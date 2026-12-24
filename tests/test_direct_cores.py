@@ -27,10 +27,17 @@ class DebugCoresTest(unittest.TestCase):
     @patch("scripts.direct_cores.subprocess.Popen")
     def test_turbo_mode_partitions_threads(self, popen):
         self.p.as_app.side_effect = lambda cmd: cmd
-        cores.launch(self.p, self.entry, self.data, lambda: None, xr.apply_desktop_env, mode="turbo")
+        with patch.object(cores.Path, "is_file", return_value=False), \
+                patch.object(cores.Path, "read_bytes", return_value=b"native"), \
+                patch.object(cores.subprocess, "run") as build:
+            _, token, _ = cores.launch(self.p, self.entry, self.data, lambda: None,
+                                       xr.apply_desktop_env, mode="turbo")
+        build.assert_called_once()
+        self.p.put.assert_any_call(f"files/imagefs/home/xuser-4/prime-{token}.scheduler", b"native")
         cmd = popen.call_args.args[0][-1]
-        self.assertIn("taskset -p 3f $$", cmd)
-        self.assertIn("main_busy=3f; work_mask=3f", cmd)
+        self.assertIn(f'"$d.scheduler" {token} /system/bin/env -i', cmd)
+        self.assertIn(f"STRATOS_ADB_RUN={token}", cmd)
+        self.assertNotIn("taskset", cmd)
         with self.assertRaises(ValueError):
             cores.launch(self.p, self.entry, self.data, lambda: None, xr.apply_desktop_env, sample=True, mode="turbo")
 

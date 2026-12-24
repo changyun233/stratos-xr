@@ -1,0 +1,193 @@
+--- a/Source/Tools/FEXOfflineCompiler/Main.cpp
++++ b/Source/Tools/FEXOfflineCompiler/Main.cpp
+@@ -315,7 +315,7 @@
+
+ // Returns the base address of the mapped image
+ static std::optional<uint64_t> TryMapImage(FEX::Windows::InvalidationTracker& InvalidationTracker, FEX::Windows::ImageTracker& ImageTracker,
+-                                           const FEXCore::CodeMapFileId& ID, FEXCore::ExecutableFileInfo& Info) {
++                                           const FEXCore::CodeMapFileId& ID, FEXCore::ExecutableFileInfo& Info, bool GuestX64Main) {
+   {
+     FEX::Windows::ScopedHandle File {FEX::Windows::OpenCodeMapImage(Info.Filename)};
+     if (!File) {
+@@ -343,6 +343,24 @@
+       LogMan::Msg::EFmt("Mapped PE does not match code map: {}", Info.Filename);
+       NtUnmapViewOfSection(NtCurrentProcess(), Mapping);
+       return std::nullopt;
++    }
++
++    if (GuestX64Main) {
++      ULONG ConfigSize = 0;
++      const auto* Config = reinterpret_cast<const FEX::Windows::ArchImageLoadConfigDirectory*>(
++        RtlImageDirectoryEntryToData(reinterpret_cast<HMODULE>(Mapping), true, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG, &ConfigSize));
++#ifdef ARCHITECTURE_arm64ec
++      const bool Hybrid = Config && ConfigSize >= offsetof(FEX::Windows::ArchImageLoadConfigDirectory, CHPEMetadataPointer) + sizeof(Config->CHPEMetadataPointer) &&
++                          Config->CHPEMetadataPointer != 0;
++#else
++      const bool Hybrid = true;
++#endif
++      if (Header->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 || Header->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
++          (Header->FileHeader.Characteristics & IMAGE_FILE_DLL) || Hybrid) {
++        fmt::println(stderr, "Expected a standalone guest x64 executable: {}", Info.Filename);
++        NtUnmapViewOfSection(NtCurrentProcess(), Mapping);
++        return std::nullopt;
++      }
+     }
+
+     if (!RelocateMappedImage(reinterpret_cast<HMODULE>(Mapping))) {
+@@ -408,7 +426,7 @@
+
+ // Returns filename of generated cache on success
+ static std::optional<std::string> GenerateSingleCache(FEXCore::ExecutableFileInfo& Binary, uint64_t CodeCacheConfigId,
+-                                                      fextl::set<uintptr_t> BlockList, std::string_view OutDir) {
++                                                      fextl::set<uintptr_t> BlockList, std::string_view OutDir, [[maybe_unused]] bool GuestX64Main) {
+ #ifndef _WIN32
+   ELFCodeLoader Loader(Binary.Filename.c_str(), -1, "", fextl::vector<fextl::string> {Binary.Filename.c_str()},
+                        fextl::vector<fextl::string> {}, nullptr, nullptr, true /* skip interpreter */);
+@@ -447,7 +465,7 @@
+   auto SyscallHandler = std::make_unique<AOTSyscallHandler>(*CTX);
+
+   SyscallHandler->VAFileStart =
+-    TryMapImage(SyscallHandler->InvalidationTracker, SyscallHandler->ImageTracker, Binary.FileId, Binary).value_or(0);
++    TryMapImage(SyscallHandler->InvalidationTracker, SyscallHandler->ImageTracker, Binary.FileId, Binary, GuestX64Main).value_or(0);
+   if (!SyscallHandler->VAFileStart) {
+     return std::nullopt;
+   }
+@@ -581,6 +599,7 @@
+   Parser.add_option("--fileid").help("Select binary to generate cache for");
+ #ifdef _WIN32
+   Parser.add_option("--app-config-name").set_default("").help("Main executable basename for per-application FEX configuration");
++  Parser.add_option("--guest-x64-main").action("store_true").help("Require a non-hybrid AMD64 main executable");
+ #endif
+
+   optparse::Values Options = Parser.parse_args(argc, argv);
+@@ -598,7 +617,10 @@
+
+   FEXCore::ExecutableFileInfo ProgramName;
+ #ifdef _WIN32
+-  fextl::string AppName(Options.get("app-config-name"));
++  fextl::string AppName(Options.get("app_config_name"));
++  const bool GuestX64Main = Options.is_set_by_user("guest_x64_main");
++#else
++  constexpr bool GuestX64Main = false;
+ #endif
+   std::map<FEXCore::ExecutableFileInfo, fextl::set<uintptr_t>> Data;
+   {
+@@ -627,6 +649,10 @@
+         ProgramName.FileId = FileId;
+         ProgramName.Filename = Contents.Filename;
+       }
++      if (GuestX64Main && ProgramName.FileId == FileId && Contents.ExecutableBitness != 64) {
++        fmt::println(stderr, "Selected code-map entry is not a 64-bit main executable: {}", Contents.Filename);
++        return 1;
++      }
+       Data.emplace(std::piecewise_construct, std::forward_as_tuple(nullptr, FileId, std::move(Contents.Filename)),
+                    std::forward_as_tuple(std::move(Contents.Blocks)));
+     }
+@@ -673,7 +699,7 @@
+     fmt::println(stderr, "Code map has no blocks for {}", ProgramName.Filename);
+     return 1;
+   }
+-  auto GeneratedCache = GenerateSingleCache(ProgramName, 0 /* TODO: Config id */, Data.at(ProgramName), OutDir);
++  auto GeneratedCache = GenerateSingleCache(ProgramName, 0 /* TODO: Config id */, Data.at(ProgramName), OutDir, GuestX64Main);
+   if (GeneratedCache) {
+     fmt::print("Successfully populated cache {} ({} blocks) via {}\n\n", GeneratedCache.value(), NumBlocks,
+                std::filesystem::path {CodeMapPath}.filename().string());
+@@ -813,12 +839,13 @@
+   }
+ }
+
+-static int ProcessAll() {
++static int ProcessAll(std::string_view MainOnly = {}) {
+   const auto CacheDirectory = FEX::Config::GetCacheDirectory();
+   const std::string NewCodeMapDirectory = fmt::format("{}codemap/new", CacheDirectory);
+   const std::string ReadyCodeMapDirectory = fmt::format("{}codemap/ready", CacheDirectory);
+
+   int Result = 0;
++  bool FoundMain = false;
+   std::filesystem::create_directories(NewCodeMapDirectory);
+
+   // Import new code maps and aggregate them into ready code maps
+@@ -857,6 +884,17 @@
+
+ #ifdef _WIN32
+     const auto AppName = std::string {FEX::Windows::BaseName(ExecutableIt->second.Filename)};
++    if (!MainOnly.empty()) {
++      if (_stricmp(AppName.c_str(), MainOnly.data()) != 0) {
++        continue;
++      }
++      FoundMain = true;
++      if (ExecutableIt->second.ExecutableBitness != 64 || ExecutableIt->second.Blocks.empty()) {
++        fmt::println(stderr, "Expected a 64-bit main executable with recorded blocks: {}", AppName);
++        Result = 1;
++        continue;
++      }
++    }
+     FEXCore::Config::Shutdown();
+     LoadWindowsConfig(AppName);
+     FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, Is64BitCompiler ? "1" : "0");
+@@ -869,8 +907,10 @@
+       return fmt::format("{}{}-{:016x}", OutDir, FEXCore::CodeMap::GetBaseFilename(File, false), CodeCacheConfigId);
+     };
+
+-    // Check the main binary and all of its dependencies
+     for (auto& [FileId, Contents] : Parsed) {
++      if (!MainOnly.empty() && ExecutableIt->first != FileId) {
++        continue;
++      }
+       const FEXCore::ExecutableFileInfo File {nullptr, FileId, Contents.Filename};
+       std::error_code ec;
+       const auto BinaryName = FEXCore::CodeMap::GetBaseFilename(File, false);
+@@ -915,6 +955,9 @@
+       const auto QuotedSelf = fmt::format("\"{}\"", SelfPath);
+       GenerateArgs = {QuotedSelf.c_str(), "generate", "--fileid", FileIdArg.c_str(), "--outdir", QuotedOutDir.c_str(),
+                       "--app-config-name", QuotedAppName.c_str(), QuotedMap.c_str()};
++      if (!MainOnly.empty()) {
++        GenerateArgs.insert(GenerateArgs.begin() + 2, "--guest-x64-main");
++      }
+       GenerateArgs.push_back(nullptr);
+       auto Status = _spawnv(_P_WAIT, SelfPath.c_str(), GenerateArgs.data());
+       if (Status) {
+@@ -925,6 +968,10 @@
+     }
+   }
+
++  if (!MainOnly.empty() && !FoundMain) {
++    fmt::println(stderr, "No captured main executable named {}", MainOnly);
++    return 1;
++  }
+   return Result;
+ }
+
+@@ -946,12 +993,30 @@
+   if (argc >= 2 && argv[1] == std::string_view {"generate"}) {
+     return GenerateCache(argc - 1, Args.data());
+   } else if (argc >= 2 && argv[1] == std::string_view {"process-all"}) {
+-    return ProcessAll();
++    if (argc == 2) {
++      return ProcessAll();
++    }
++#ifdef _WIN32
++    if (argc == 4 && std::string_view {argv[2]} == "--main-only") {
++      const std::string_view MainName {argv[3]};
++      if (MainName.size() > 4 && MainName.find_first_of("\\/:") == std::string_view::npos &&
++          _stricmp(argv[3] + MainName.size() - 4, ".exe") == 0) {
++        return ProcessAll(MainName);
++      }
++    }
++    fmt::println(stderr, "Usage: process-all [--main-only <guest-x64.exe>]");
++#else
++    fmt::println(stderr, "Usage: process-all");
++#endif
++    return EXIT_FAILURE;
+   } else {
+     fmt::print("Usage: {} <command>\n\n", basename(argv[0]));
+     fmt::print("Commands:\n");
+     fmt::print("  generate\tTrigger cache generation from combined code map\n");
+-    fmt::print("  process-all\tProcess all new code maps and update all caches\n");
++    fmt::print("  process-all\tProcess new code maps and update caches\n");
++#ifdef _WIN32
++    fmt::print("  process-all --main-only <guest-x64.exe>\tGenerate only the named guest x64 main executable\n");
++#endif
+     return EXIT_FAILURE;
+   }
+ }

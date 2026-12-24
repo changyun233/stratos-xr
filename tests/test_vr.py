@@ -1,5 +1,8 @@
+from contextlib import redirect_stdout
+import io
 import struct
 import unittest
+from unittest.mock import patch
 
 from scripts import vfs_times, vr, vr_profile
 
@@ -121,6 +124,10 @@ class VRTest(unittest.TestCase):
             vr_profile.low_profile(CONFIG, light_mirror=True)
 
     def test_quad_10x_profile(self):
+        blocks = (
+            b"    {VolumetricClouds\n        Enabled 1\n        Quality 2\n    }\n"
+            b"    {OffscreenTerrainPreCaching\n        Enabled 1\n        Quality 2\n    }\n"
+        )
         source = (
             CONFIG
             .replace(
@@ -128,12 +135,8 @@ class VRTest(unittest.TestCase):
                 b"{Video\n    TargetFrameRate 30\n    HDR10 1\n"
                 b"    FSRModeVR QUALITY\n    FoveatedRendering 0\n    FoveatedRenderingScale 0.700000",
             )
-            .replace(
-                b"{Other\n        Keep 45\n    }",
-                b"{VolumetricClouds\n        Enabled 1\n        Quality 2\n    }\n"
-                b"    {OffscreenTerrainPreCaching\n        Enabled 1\n        Quality 2\n    }\n"
-                b"    {Other\n        Keep 45\n    }",
-            )
+            .replace(b"}\n{GraphicsVR", blocks + b"}\n{GraphicsVR")
+            .replace(b"}\nInstalledPackagesPath", blocks + b"}\nInstalledPackagesPath")
         )
         out = vr_profile.low_profile(source, quad_10x=True, target_fps_vr=18)
         self.assertEqual(vr_profile.low_profile(out, quad_10x=True, target_fps_vr=18), out)
@@ -151,8 +154,42 @@ class VRTest(unittest.TestCase):
         ):
             self.assertIn(expected, out)
         self.assertNotIn(b"Quality 2", out)
+        self.assertEqual(len(vr_profile.quad_settings(out)), 4)
+        for settings in vr_profile.quad_settings(out).values():
+            self.assertEqual(settings, {b"Enabled": 1, b"Quality": 0})
+        check = io.StringIO()
+        with patch("sys.argv", ["vr_profile.py", "check", "--quad-10x"]), \
+                patch.object(vr_profile.subprocess, "check_output", return_value=source) as device, \
+                redirect_stdout(check):
+            vr_profile.main()
+        device.assert_called_once()
+        self.assertIn('cat "$cfg"', device.call_args.args[0][-1])
+        self.assertEqual(check.getvalue().splitlines(), [
+            f"{scope}/{block} Enabled 1 -> 1, Quality 2 -> 0"
+            for scope in ("Graphics", "GraphicsVR")
+            for block in ("VolumetricClouds", "OffscreenTerrainPreCaching")
+        ] + ["Profile compatible. No writes."])
         with self.assertRaises(ValueError):
             vr_profile.low_profile(source, quad_10x=True, target_fps_vr=10)
+
+        cloud_field = b"{VolumetricClouds\n        Enabled 1\n"
+        for modified, issue in (
+            (source.replace(cloud_field, cloud_field.replace(b"1", b"0"), 1),
+             "Graphics/VolumetricClouds Enabled is 0"),
+            (cloud_field.replace(b"1", b"0").join(source.rsplit(cloud_field, 1)),
+             "GraphicsVR/VolumetricClouds Enabled is 0"),
+            (source.replace(blocks, b"", 1), "Missing quad setting block Graphics/VolumetricClouds"),
+            (source.replace(blocks, blocks + blocks, 1), "Duplicate quad setting block Graphics/VolumetricClouds"),
+            (source.replace(cloud_field, b"{VolumetricClouds\n", 1),
+             "Missing quad setting Graphics/VolumetricClouds/Enabled"),
+            (source.replace(cloud_field, cloud_field + b"        Enabled 1\n", 1),
+             "Duplicate quad setting Graphics/VolumetricClouds/Enabled"),
+            (source.replace(cloud_field, cloud_field.replace(b"1", b"unknown"), 1),
+             "Expected integer for quad setting Graphics/VolumetricClouds/Enabled"),
+        ):
+            with self.subTest(issue=issue), self.assertRaisesRegex(ValueError, issue):
+                vr_profile.low_profile(modified, quad_10x=True)
+            vr_profile.low_profile(modified)
 
     def test_only_fixed_probes(self):
         for name in ("hello", "handshake"):

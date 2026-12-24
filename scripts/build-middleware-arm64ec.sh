@@ -21,7 +21,7 @@ zlib_srcs=(
     "$zlib_dir/trees.c" "$zlib_dir/zutil.c"
     "$root/tools/middleware/zlib_wrap.c"
 )
-"$cc" "${common_flags[@]}" -I"$zlib_dir" -DNO_GZIP -DZ_SOLO=0 \
+"$cc" "${common_flags[@]}" -I"$zlib_dir" -I"$root/tools/middleware" -DNO_GZIP \
     "${zlib_srcs[@]}" "$root/tools/middleware/zlib.def" \
     -o "$out/zlib.dll"
 printf 'Wine builtin DLL\000' | dd of="$out/zlib.dll" bs=1 seek=64 conv=notrunc status=none

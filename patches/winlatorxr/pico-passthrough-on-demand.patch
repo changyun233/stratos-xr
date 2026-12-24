@@ -1,0 +1,197 @@
+diff --git a/app/src/main/cpp/xr/main.cpp b/app/src/main/cpp/xr/main.cpp
+index 05721b5..9f34571 100644
+--- a/app/src/main/cpp/xr/main.cpp
++++ b/app/src/main/cpp/xr/main.cpp
+@@ -321,6 +321,8 @@ JNIEXPORT jint JNICALL Java_com_winlator_xr_XrActivity_getHeight(JNIEnv *env, jo
+ JNIEXPORT jboolean JNICALL
+ Java_com_winlator_xr_XrActivity_initFrame(JNIEnv *env, jobject obj, jboolean immersive,
+                                           jboolean sbs, jboolean sbsStretch, jboolean aer, jfloat distance) {
++    // In VR it only shows where a reduced field of view leaves the view uncovered
++    xr_module_renderer.ConfigInt[CONFIG_PASSTHROUGH] = xr_usePassthrough && (!xr_vr || xr_fovPassthrough || xr_colour_key);
+     if (XrRendererInitFrame(&xr_module_engine, &xr_module_renderer)) {
+         // Update controllers state
+         XrInputUpdate(&xr_module_engine, &xr_module_input);
+@@ -373,8 +375,6 @@ Java_com_winlator_xr_XrActivity_initFrame(JNIEnv *env, jobject obj, jboolean imm
+         xr_module_renderer.ConfigFloat[CONFIG_VIEWPORT_FOV_SCALE_Y] = 1.1f * xr_fov_scale_y / 100.0f;
+         if (xr_fovx > 1) xr_module_renderer.ConfigFloat[CONFIG_VIEWPORT_FOVX] = xr_fovx;
+         if (xr_fovy > 1) xr_module_renderer.ConfigFloat[CONFIG_VIEWPORT_FOVY] = xr_fovy;
+-        // In VR it only shows where a reduced field of view leaves the view uncovered
+-        xr_module_renderer.ConfigInt[CONFIG_PASSTHROUGH] = xr_usePassthrough && (!xr_vr || xr_fovPassthrough || xr_colour_key);
+         // The colour key only applies to the VR view, where passthrough sits under it
+         XrDirectKeyMode = xr_vr ? xr_colour_key : 0;
+         XrDirectKeyThreshold = xr_colour_key_threshold;
+diff --git a/app/src/main/cpp/xr/renderer.c b/app/src/main/cpp/xr/renderer.c
+index 8f3dea5..4085440 100644
+--- a/app/src/main/cpp/xr/renderer.c
++++ b/app/src/main/cpp/xr/renderer.c
+@@ -46,15 +46,6 @@ extern int XrDirectBuildQuadLayers(XrSession session, XrSpace space,
+ #define DECL_PFN(pfn) PFN_##pfn pfn = NULL
+ #define INIT_PFN(pfn) OXR(xrGetInstanceProcAddr(engine->Instance, #pfn, (PFN_xrVoidFunction*)(&pfn)))
+
+-DECL_PFN(xrCreatePassthroughFB);
+-DECL_PFN(xrDestroyPassthroughFB);
+-DECL_PFN(xrPassthroughStartFB);
+-DECL_PFN(xrPassthroughPauseFB);
+-DECL_PFN(xrCreatePassthroughLayerFB);
+-DECL_PFN(xrDestroyPassthroughLayerFB);
+-DECL_PFN(xrPassthroughLayerPauseFB);
+-DECL_PFN(xrPassthroughLayerResumeFB);
+-
+ PFN_xrGetDisplayRefreshRateFB pfnGetDisplayRefreshRate = NULL;
+ PFN_xrRequestDisplayRefreshRateFB pfnRequestDisplayRefreshRate = NULL;
+
+@@ -76,16 +67,7 @@ void XrRendererInit(struct XrEngine* engine, struct XrRenderer* renderer)
+     renderer->OverlayRendered = false;
+
+     if (engine->PlatformFlag[PLATFORM_EXTENSION_PASSTHROUGH])
+-    {
+-        INIT_PFN(xrCreatePassthroughFB);
+-        INIT_PFN(xrDestroyPassthroughFB);
+-        INIT_PFN(xrPassthroughStartFB);
+-        INIT_PFN(xrPassthroughPauseFB);
+-        INIT_PFN(xrCreatePassthroughLayerFB);
+-        INIT_PFN(xrDestroyPassthroughLayerFB);
+-        INIT_PFN(xrPassthroughLayerPauseFB);
+-        INIT_PFN(xrPassthroughLayerResumeFB);
+-    }
++        XrPassthroughInit(&renderer->Passthrough, engine->Instance, xrGetInstanceProcAddr);
+
+     uint32_t num_spaces = 0;
+     OXR(xrEnumerateReferenceSpaces(engine->Session, 0, &num_spaces, NULL));
+@@ -122,22 +104,6 @@ void XrRendererInit(struct XrEngine* engine, struct XrRenderer* renderer)
+         XrFramebufferCreate(&renderer->Framebuffer[i], engine->Session, width, height);
+     }
+
+-    if (engine->PlatformFlag[PLATFORM_EXTENSION_PASSTHROUGH])
+-    {
+-        XrPassthroughCreateInfoFB ptci = {XR_TYPE_PASSTHROUGH_CREATE_INFO_FB};
+-        XrResult result;
+-        OXR(result = xrCreatePassthroughFB(engine->Session, &ptci, &renderer->Passthrough));
+-
+-        if (XR_SUCCEEDED(result))
+-        {
+-            XrPassthroughLayerCreateInfoFB plci = {XR_TYPE_PASSTHROUGH_LAYER_CREATE_INFO_FB};
+-            plci.passthrough = renderer->Passthrough;
+-            plci.purpose = XR_PASSTHROUGH_LAYER_PURPOSE_RECONSTRUCTION_FB;
+-            OXR(xrCreatePassthroughLayerFB(engine->Session, &plci, &renderer->PassthroughLayer));
+-        }
+-
+-        OXR(xrPassthroughStartFB(renderer->Passthrough));
+-    }
+     for (int i = 0; i < XrMaxNumEyes; i++) {
+         renderer->InvertedViewPose[i][XrMaxFrameSync].orientation.x = 0;
+         renderer->InvertedViewPose[i][XrMaxFrameSync].orientation.y = 0;
+@@ -148,23 +114,13 @@ void XrRendererInit(struct XrEngine* engine, struct XrRenderer* renderer)
+         renderer->InvertedViewPose[i][XrMaxFrameSync].position.z = 0;
+     }
+     XrEdgeGlowCreate(&renderer->EdgeGlow, engine->Session);
+-    renderer->PassthroughRunning = false;
+     renderer->Initialized = true;
+     renderer->FrameSync = 0;
+ }
+
+ void XrRendererDestroy(struct XrEngine* engine, struct XrRenderer* renderer)
+ {
+-    if (engine->PlatformFlag[PLATFORM_EXTENSION_PASSTHROUGH])
+-    {
+-        if (renderer->PassthroughRunning)
+-        {
+-            OXR(xrPassthroughLayerPauseFB(renderer->PassthroughLayer));
+-        }
+-        OXR(xrPassthroughPauseFB(renderer->Passthrough));
+-        OXR(xrDestroyPassthroughFB(renderer->Passthrough));
+-        renderer->Passthrough = XR_NULL_HANDLE;
+-    }
++    XrPassthroughDestroy(&renderer->Passthrough);
+
+     for (int i = 0; i < XrMaxNumEyes; i++)
+     {
+@@ -193,20 +149,8 @@ bool XrRendererInitFrame(struct XrEngine* engine, struct XrRenderer* renderer)
+         return false;
+     }
+
+-    // Update passthrough
+-    if (engine->PlatformFlag[PLATFORM_EXTENSION_PASSTHROUGH] &&
+-        renderer->PassthroughRunning != renderer->ConfigInt[CONFIG_PASSTHROUGH])
+-    {
+-        if (renderer->ConfigInt[CONFIG_PASSTHROUGH])
+-        {
+-            OXR(xrPassthroughLayerResumeFB(renderer->PassthroughLayer));
+-        }
+-        else
+-        {
+-            OXR(xrPassthroughLayerPauseFB(renderer->PassthroughLayer));
+-        }
+-        renderer->PassthroughRunning = renderer->ConfigInt[CONFIG_PASSTHROUGH];
+-    }
++    renderer->PassthroughLayer = XrPassthroughUpdate(&renderer->Passthrough, engine->Session,
++                                                    renderer->ConfigInt[CONFIG_PASSTHROUGH]);
+
+     XrEngineWaitForFrame(engine);
+
+@@ -371,16 +315,14 @@ void XrRendererFinishFrame(struct XrEngine* engine, struct XrRenderer* renderer)
+     bool environment = renderer->EnvironmentReady &&
+                        renderer->ConfigInt[CONFIG_ENVIRONMENT] &&
+                        !renderer->ConfigInt[CONFIG_VR] &&
+-                       !renderer->ConfigInt[CONFIG_PASSTHROUGH];
+-
+-    if (engine->PlatformFlag[PLATFORM_EXTENSION_PASSTHROUGH] && renderer->ConfigInt[CONFIG_PASSTHROUGH]) {
+-        if (renderer->PassthroughLayer != XR_NULL_HANDLE) {
+-            XrCompositionLayerPassthroughFB passthrough_layer = {XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
+-            passthrough_layer.layerHandle = renderer->PassthroughLayer;
+-            passthrough_layer.flags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+-            passthrough_layer.space = XR_NULL_HANDLE;
+-            renderer->Layers[renderer->LayerCount++].passthrough = passthrough_layer;
+-        }
++                       renderer->PassthroughLayer == XR_NULL_HANDLE;
++
++    if (renderer->PassthroughLayer != XR_NULL_HANDLE) {
++        XrCompositionLayerPassthroughFB passthrough_layer = {XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
++        passthrough_layer.layerHandle = renderer->PassthroughLayer;
++        passthrough_layer.flags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
++        passthrough_layer.space = XR_NULL_HANDLE;
++        renderer->Layers[renderer->LayerCount++].passthrough = passthrough_layer;
+     }
+
+     XrFovf fov;
+@@ -577,7 +519,7 @@ void XrRendererFinishFrame(struct XrEngine* engine, struct XrRenderer* renderer)
+     int direct_quad_count = 0;
+     uint32_t quad_sr_mode = 0, quad_interp_mode = 0;
+     struct XrFramebuffer* framebuffer = &renderer->Framebuffer[0];
+-    XrDirectOpaqueEyes = renderer->ConfigInt[CONFIG_PASSTHROUGH];
++    XrDirectOpaqueEyes = renderer->PassthroughLayer != XR_NULL_HANDLE;
+     /* V3 uses the same CurrentSpace as the head pose in the gaze page. Its PE
+      * handles are private to the guest and never registered with legacy XrAPI. */
+     int quad_layer_count = XrDirectBuildQuadLayers(engine->Session, engine->CurrentSpace,
+@@ -1100,6 +1042,8 @@ void XrRendererHandleSessionStateChanges(struct XrEngine* engine, struct XrRende
+     {
+         assert(renderer->SessionActive);
+
++        renderer->PassthroughLayer = XR_NULL_HANDLE;
++        XrPassthroughSuspend(&renderer->Passthrough);
+         OXR(xrEndSession(engine->Session));
+         renderer->SessionActive = false;
+     }
+diff --git a/app/src/main/cpp/xr/renderer.h b/app/src/main/cpp/xr/renderer.h
+index faca7c3..532b171 100644
+--- a/app/src/main/cpp/xr/renderer.h
++++ b/app/src/main/cpp/xr/renderer.h
+@@ -22,6 +22,7 @@
+ #include "engine.h"
+ #include "edgeglow.h"
+ #include "framebuffer.h"
++#include "xr_passthrough.h"
+
+ enum XrConfigFloat
+ {
+@@ -102,9 +103,8 @@ struct XrRenderer {
+     bool RecenterEventPending;
+     XrTime RecenterChangeTime;
+     XrCompositorLayer Layers[XrMaxLayerCount];
+-    XrPassthroughFB Passthrough;
++    struct XrPassthroughState Passthrough;
+     XrPassthroughLayerFB PassthroughLayer;
+-    bool PassthroughRunning;
+
+     XrView* Projections;
+     XrPosef InvertedViewPose[2][XrMaxFrameSync + 1];

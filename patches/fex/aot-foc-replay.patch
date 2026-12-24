@@ -1,0 +1,70 @@
+--- a/Source/Windows/Common/ImageTracker.cpp
++++ b/Source/Windows/Common/ImageTracker.cpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+
++#include <algorithm>
+ #include <array>
+ #include <mutex>
+ #include <filesystem>
+@@ -201,6 +202,29 @@
+ FEXCore::ExecutableFileSectionInfo ImageTracker::HandleImageMap(std::string_view Path, uint64_t Address, bool MainImage) {
+   std::scoped_lock Lock(CTX.GetCodeInvalidationMutex());
+   const fextl::string ModuleName {BaseName(Path)};
++  const bool CacheEnabled = FEXCore::Config::Get_ENABLECODECACHINGWIP() && !IsGeneratingCache;
++#ifdef _M_ARM64EC
++  static const bool ReplayRequested = [] {
++    const char* Value = getenv("STRATOS_FEX_REPLAY_MAIN");
++    return Value && std::string_view {Value} == "1";
++  }();
++  const bool MainReplayOnly = CacheEnabled && ReplayRequested;
++#else
++  const bool MainReplayOnly = false;
++#endif
++  const bool CheckCache = CacheEnabled && (!MainReplayOnly || MainImage);
++
++  // Preserve existing TSO rules that select a DLL by its content-qualified ID.
++  bool HashForMetadata = false;
++  if (MainReplayOnly && !MainImage && !ExtendedMetaData.empty()) {
++    const auto Prefix = fmt::format("{}-", ToLower(ModuleName));
++    HashForMetadata = std::ranges::any_of(ExtendedMetaData, [&Prefix](const auto& Entry) {
++      const std::string_view Key {Entry.first};
++      return Key.size() == Prefix.size() + 16 && Key.starts_with(Prefix) &&
++             Key.substr(Prefix.size()).find_first_not_of("0123456789abcdef") == std::string_view::npos;
++    });
++  }
++
+   const auto Module = reinterpret_cast<HMODULE>(Address);
+   auto* Nt = reinterpret_cast<ArchImageNtHeaders*>(RtlImageNtHeader(Module));
+   MappedImageInfo* ImageInfo = nullptr;
+@@ -220,7 +244,7 @@
+     }
+
+     ImageInfo = &It->second;
+-    if (FEXCore::Config::Get_ENABLECODECACHINGWIP() && !IsGeneratingCache) {
++    if (CheckCache || HashForMetadata) {
+       const ScopedHandle File {OpenCodeMapImage(Path)};
+       const uint64_t ImageHash = File ? ComputeCodeMapImageHash(*File) : 0;
+       const uint64_t LegacyId = ImageInfo->Info.FileId;
+@@ -233,8 +257,11 @@
+
+   const auto ModuleBase = ToLower(ModuleName);
+   const bool IsFOC = ModuleBase.starts_with("fexofflinecompiler") && ModuleBase.ends_with(".exe");
+-  if (FEXCore::Config::Get_ENABLECODECACHINGWIP() && !IsGeneratingCache && !IsFOC && ImageInfo->Info.FileId != 0) {
+-    if (MainImage) {
++  if (MainReplayOnly && MainImage && !IsFOC) {
++    LogMan::Msg::IFmt("FEX main replay enabled");
++  }
++  if (CheckCache && !IsFOC && ImageInfo->Info.FileId != 0) {
++    if (MainImage && !MainReplayOnly) {
+       LARGE_INTEGER Time;
+       NtQuerySystemTime(&Time);
+       const auto CodeMapDir = fmt::format("{}codemap\\new\\", FEX::Config::GetCacheDirectory());
+@@ -254,6 +281,6 @@
+         CTX.SetCodeMapWriter(std::move(Writer));
+       }
+     }
+-    if (!ActiveCodeMapPath.empty()) {
++    if (MainReplayOnly || !ActiveCodeMapPath.empty()) {
+       LoadAOTImages(*ImageInfo);
+     }

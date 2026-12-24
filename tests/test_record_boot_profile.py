@@ -1,4 +1,5 @@
 import io
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -47,6 +48,67 @@ class ProfileTests(unittest.TestCase):
         self.assertIn("--memory requires --sched", err.getvalue())
         record.assert_not_called()
         self.assertFalse(list(self.out.parent.iterdir()))
+
+    def test_component_roles_require_sched_and_local_build_before_io(self):
+        with patch.object(capture, "verify") as verify:
+            for sched in (False, True):
+                with self.assertRaisesRegex(ValueError, "--component-roles requires"):
+                    capture.record([], self.run, self.out, sched, component_roles=True)
+        verify.assert_not_called()
+        self.assertFalse(list(self.out.parent.iterdir()))
+
+    def test_component_snapshot_only_accepts_public_names_and_numeric_identity(self):
+        with patch.object(capture.pico_boot, "shell", return_value=b"com.picoxr.systemui 51 72\n") as shell:
+            self.assertEqual(capture.component_snapshot([]), {"com.picoxr.systemui": (51, 72)})
+        command = shell.call_args.args[1]
+        self.assertIn('pidof "$name"', command)
+        self.assertNotIn("/cmdline", command)
+        self.assertNotIn("/environ", command)
+        self.assertNotIn("ps -A", command)
+        for data in (b"private.name 51 72\n", b"surfaceflinger 51 nope\n",
+                     b"surfaceflinger 51 72\nsurfaceflinger 52 73\n"):
+            with patch.object(capture.pico_boot, "shell", return_value=data):
+                self.assertEqual(capture.component_snapshot([]), {})
+
+    def test_stable_component_roles_drop_restarts_missing_names_and_aliases(self):
+        before = {
+            "com.picoxr.systemui": (51, 700), "com.picoxr.launcher": (52, 701),
+            "surfaceflinger": (53, 702), "media.codec": (54, 703),
+            "media.swcodec": (54, 703), "system_server": (55, 706), "winedevice.exe": (88, 709),
+        }
+        after = {
+            "com.picoxr.systemui": (51, 700), "com.picoxr.launcher": (52, 999),
+            "surfaceflinger": (53, 702), "media.codec": (54, 703),
+            "winedevice.exe": (88, 709),
+        }
+        self.assertEqual(capture.stable_component_roles(before, after, 88), [
+            {"pid": 51, "role": "external_pico_system"},
+            {"pid": 53, "role": "external_media_compositor"},
+        ])
+
+    def test_opt_in_collects_only_local_roles_and_leaves_perfetto_config_unchanged(self):
+        observations = [{"surfaceflinger": (51, 700)}] * 2
+        args = ["record_boot_profile.py", "boot.json", str(self.out), "--serial", "test",
+                "--sched", "--component-roles"]
+        trace = b"x" * 8192
+        with patch.object(capture, "LOCAL_BUILD", self.out.parent), \
+             patch.object(capture.sys, "argv", args), \
+             patch.object(capture.sys, "stdout", io.StringIO()) as stdout, \
+             patch.object(capture.sys, "stderr", io.StringIO()), \
+             patch.object(capture.boot_compare, "load_json", return_value=self.run), \
+             patch.object(capture, "verify", side_effect=[vars(self.now), vars(self.after)]), \
+             patch.object(capture, "component_snapshot", side_effect=observations) as snapshot, \
+             patch.object(capture.subprocess, "run") as run:
+            run.return_value.stdout = trace
+            capture.main()
+        self.assertEqual(snapshot.call_count, 2)
+        self.assertEqual(run.call_args.kwargs["input"], capture.config(88, True).encode())
+        sidecar = json.loads(self.out.with_suffix(".capture.json").read_text())
+        self.assertEqual(sidecar["public_component_roles"], {
+            "version": 1, "trace_sha256": hashlib.sha256(trace).hexdigest(),
+            "roles": [{"pid": 51, "role": "external_media_compositor"}],
+        })
+        self.assertNotIn("public_component_roles", stdout.getvalue())
 
     def test_memory_sources_isolated_from_pmu(self):
         pmu = capture.config(99, False)
@@ -108,7 +170,9 @@ class ProfileTests(unittest.TestCase):
             run.return_value.stdout = b"x" * 8192
             self.assertEqual(capture.record(["adb"], self.run, self.out, True)["bytes"], 8192)
             self.assertTrue(self.out.with_suffix(".capture.json").is_file())
-            self.assertNotIn("memory", json.loads(self.out.with_suffix(".capture.json").read_text()))
+            metadata = json.loads(self.out.with_suffix(".capture.json").read_text())
+            self.assertNotIn("memory", metadata)
+            self.assertNotIn("public_component_roles", metadata)
             with self.assertRaises(FileExistsError):
                 capture.record(["adb"], self.run, self.out, True)
             run.assert_called_once()

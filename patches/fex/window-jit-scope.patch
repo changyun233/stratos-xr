@@ -1,0 +1,425 @@
+--- a/FEXCore/include/FEXCore/Debug/InternalThreadState.h
++++ b/FEXCore/include/FEXCore/Debug/InternalThreadState.h
+@@ -122,6 +122,9 @@
+   uint64_t JITGuardOverflowArgument {};
+   FEXCore::UncheckedLongJump::JumpBuf RestartJump;
+
++  // Process-local JIT scope sampling state. No guest address is retained.
++  uint32_t JITScopeSampleState {};
++
+   // BaseFrameState should always be at the end, directly before the interrupt fault page
+   FEXCore::Core::CpuStateFrame BaseFrameState {};
+
+--- /dev/null
++++ b/FEXCore/include/FEXCore/Utils/JitScope.h
+@@ -0,0 +1,161 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include <FEXCore/Utils/SpinWaitLock.h>
++#include <array>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <new>
++
++namespace FEXCore::JitScope {
++inline constexpr uint64_t Magic = 0x3150435358465453ULL; // STFXSCP1
++inline constexpr uint64_t Closed = uint64_t {1} << 63;
++inline constexpr size_t SectionBytes = 4096;
++
++enum class Bucket : size_t { PreCompile, InvalidationLock, Lookup, CompileKept, CompileDiscarded, Protect, Register, Other, Count };
++enum class Result : size_t { MemoryHit, DiskHit, Compiled, Raced, Failed, Count };
++
++struct Layout {
++  std::atomic<uint64_t> Ready {};
++  uint32_t Version {1};
++  uint32_t Bytes {264};
++  uint64_t WinePID {};
++  uint64_t Frequency {};
++  std::atomic<uint64_t> Finalized {};
++  std::atomic<uint64_t> Gate {};
++  std::atomic<uint64_t> Calls {};
++  std::atomic<uint64_t> Ticks;
++  std::atomic<uint64_t> Attempts {};
++  std::atomic<uint64_t> Retries {};
++  uint64_t SamplePeriod {};
++  std::atomic<uint64_t> SquareOverflow {};
++  std::array<std::atomic<uint64_t>, static_cast<size_t>(Bucket::Count)> Buckets {};
++  std::array<std::atomic<uint64_t>, static_cast<size_t>(Result::Count)> Results {};
++  std::array<std::atomic<uint64_t>, static_cast<size_t>(Bucket::Count)> Squares {};
++};
++static_assert(std::atomic<uint64_t>::is_always_lock_free && std::atomic<Layout*>::is_always_lock_free);
++static_assert(sizeof(Layout) == 264 && offsetof(Layout, Buckets) == 96 && offsetof(Layout, Results) == 160 &&
++              offsetof(Layout, Squares) == 200);
++
++inline constinit std::atomic<Layout*> Destination {};
++
++inline void Attach(void* View, uint64_t PID, uint64_t Frequency, uint64_t Period) {
++  auto* Stats = ::new (View) Layout {};
++  Stats->WinePID = PID;
++  Stats->Frequency = Frequency;
++  Stats->SamplePeriod = Period;
++  Stats->Ready.store(Magic, std::memory_order_release);
++  Destination.store(Stats, std::memory_order_release);
++}
++
++inline void Finish() {
++  if (auto* Stats = Destination.load(std::memory_order_acquire)) {
++    if (Stats->Gate.fetch_or(Closed, std::memory_order_acq_rel) == 0) {
++      Stats->Finalized.store(1, std::memory_order_release);
++    }
++  }
++}
++
++inline Layout* Sample(uint32_t& State) {
++  auto* Stats = Destination.load(std::memory_order_acquire);
++  if (!Stats || Stats->SamplePeriod == 1) {
++    return Stats;
++  }
++  // Per-thread sampling keeps the hot rejection path free of shared writes.
++  if (!State) {
++    State = static_cast<uint32_t>(Utils::SpinWaitLock::GetCycleCounter());
++  }
++  State = State * 1664525u + 1013904223u;
++  return ((State >> 16) & (Stats->SamplePeriod - 1)) == 0 ? Stats : nullptr;
++}
++
++class Measure final {
++public:
++  explicit Measure(uint32_t& SampleState)
++    : Stats {Sample(SampleState)}
++    , Last {Stats ? Utils::SpinWaitLock::GetCycleCounter() : 0} {
++    if (Stats) {
++      Ticks.fill(0);
++    }
++  }
++
++  ~Measure() {
++    if (!Stats) {
++      return;
++    }
++    Mark(Bucket::Other);
++    auto State = Stats->Gate.load(std::memory_order_relaxed);
++    do {
++      if (State & Closed) {
++        return;
++      }
++    } while (!Stats->Gate.compare_exchange_weak(State, State + 1, std::memory_order_acquire, std::memory_order_relaxed));
++
++    uint64_t Total {};
++    for (size_t Index = 0; Index != Ticks.size(); ++Index) {
++      if (Ticks[Index]) {
++        const auto Value = Ticks[Index];
++        Stats->Buckets[Index].fetch_add(Value, std::memory_order_relaxed);
++        Total += Value;
++        constexpr uint64_t Limit = ~uint64_t {};
++        if (Value > Limit / Value) {
++          Stats->SquareOverflow.fetch_or(uint64_t {1} << Index, std::memory_order_relaxed);
++        } else {
++          const auto Square = Value * Value;
++          if (Stats->Squares[Index].fetch_add(Square, std::memory_order_relaxed) > Limit - Square) {
++            Stats->SquareOverflow.fetch_or(uint64_t {1} << Index, std::memory_order_relaxed);
++          }
++        }
++      }
++    }
++    Stats->Calls.fetch_add(1, std::memory_order_relaxed);
++    Stats->Ticks.fetch_add(Total, std::memory_order_relaxed);
++    if (Attempts) {
++      Stats->Attempts.fetch_add(Attempts, std::memory_order_relaxed);
++    }
++    if (Retries) {
++      Stats->Retries.fetch_add(Retries, std::memory_order_relaxed);
++    }
++    Stats->Results[static_cast<size_t>(Outcome)].fetch_add(1, std::memory_order_relaxed);
++    if (Stats->Gate.fetch_sub(1, std::memory_order_acq_rel) == Closed + 1) {
++      Stats->Finalized.store(1, std::memory_order_release);
++    }
++  }
++
++  Measure(const Measure&) = delete;
++  Measure& operator=(const Measure&) = delete;
++
++  uint64_t Lap() {
++    if (!Stats) {
++      return 0;
++    }
++    const auto Now = Utils::SpinWaitLock::GetCycleCounter();
++    const auto Elapsed = Now - Last;
++    Last = Now;
++    return Elapsed;
++  }
++
++  void Add(Bucket Kind, uint64_t Elapsed) {
++    if (Stats) {
++      Ticks[static_cast<size_t>(Kind)] += Elapsed;
++    }
++  }
++
++  void Mark(Bucket Kind) {
++    Add(Kind, Lap());
++  }
++
++  void Attempt() { ++Attempts; }
++  void Retry() { ++Retries; }
++  void SetResult(Result Value) { Outcome = Value; }
++
++private:
++  Layout* Stats;
++  uint64_t Last;
++  std::array<uint64_t, static_cast<size_t>(Bucket::Count)> Ticks;
++  uint64_t Attempts {};
++  uint64_t Retries {};
++  Result Outcome {Result::Failed};
++};
++} // namespace FEXCore::JitScope
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -53,6 +53,7 @@
+ #include <FEXCore/Utils/SHMStats.h>
+ #include <FEXCore/Utils/WindowProfileCauses.h>
+ #include <FEXCore/Utils/JitOrigin.h>
++#include <FEXCore/Utils/JitScope.h>
+ #include <FEXCore/fextl/fmt.h>
+ #include <FEXCore/fextl/memory.h>
+ #include <FEXCore/fextl/set.h>
+@@ -1040,6 +1041,9 @@
+   auto Thread = Frame->Thread;
+   FEXCORE_PROFILE_SCOPED("CompileBlock");
+   FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedJITTime);
++  using JitScope::Bucket;
++  using JitScope::Result;
++  JitScope::Measure Scope {Thread->JITScopeSampleState};
+
+   // A thread with data breakpoints runs one instruction per block: the check at every block start raises the trap of
+   // an access right after the instruction that made it, with the guest state exact (as for the trap flag)
+@@ -1047,14 +1051,19 @@
+     MaxInst = 1;
+   }
+
++  Scope.Mark(Bucket::Other);
+   static_cast<ContextImpl*>(Thread->CTX)->SyscallHandler->PreCompile();
++  Scope.Mark(Bucket::PreCompile);
+
+   // Invalidate might take a unique lock on this, to guarantee that during invalidation no code gets compiled
+   auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
++  Scope.Mark(Bucket::InvalidationLock);
+
+   // Is the code in the cache?
+   // The backends only check L1 and L2, not L3
+   if (auto HostCode = Thread->LookupCache->FindBlock(Thread, GuestRIP)) {
++    Scope.Mark(Bucket::Lookup);
++    Scope.SetResult(Result::MemoryHit);
+     return HostCode;
+   }
+
+@@ -1100,28 +1109,38 @@
+
+         Thread->FrontendDecoder->ValidateDisownedOrFree();
+         Thread->OpDispatcher->ValidateDisownedOrFree();
++        Scope.Mark(Bucket::Lookup);
++        Scope.SetResult(Result::DiskHit);
+         return CachedHostCode;
+       }
+     }
+     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedDiskCacheMissCount, 1);
+   }
++
++  Scope.Mark(Bucket::Lookup);
+
+   // See the SMC check below
+   bool SMCRecompiled = false;
+
+ RecompileForSMC:
++  Scope.Attempt();
+   // Accumulate a JIT count now, as even if another thread raced us, it should count as a compile.
+   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITCount, 1);
+
+   auto* OriginStats = JitOrigin::Current();
+   const auto OriginStart = OriginStats ? Utils::SpinWaitLock::GetCycleCounter() : 0;
++  Scope.Mark(Bucket::Other);
+   auto [CompiledCode, DebugData, StartAddr, Length, NeedsAddGuestCodeRanges] = CompileCode(Thread, GuestRIP, MaxInst);
++  const auto ScopeCompile = Scope.Lap();
+   const auto OriginTicks = OriginStats ? Utils::SpinWaitLock::GetCycleCounter() - OriginStart : 0;
+   auto CodePtr = CompiledCode.EntryPoints[GuestRIP];
+   if (CodePtr == nullptr) {
++    Scope.Add(Bucket::CompileDiscarded, ScopeCompile);
+     return 0;
+   } else if (!DebugData) {
+     // DebugData wasn't populated, indicating another thread raced us for compiling this block
++    Scope.Add(Bucket::CompileDiscarded, ScopeCompile);
++    Scope.SetResult(Result::Raced);
+     return reinterpret_cast<uintptr_t>(CodePtr);
+   }
+
+@@ -1171,6 +1190,7 @@
+     }
+   }
+
++  Scope.Mark(Bucket::Other);
+   fextl::vector<uint64_t> CodePages;
+
+   if (NeedsAddGuestCodeRanges) {
+@@ -1196,9 +1216,16 @@
+       SMCRecompiled = true;
+       Thread->CPUBackend->ClearRelocations();
+       Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst);
++      Scope.Add(Bucket::CompileDiscarded, ScopeCompile);
++      Scope.Retry();
++      Scope.Mark(Bucket::Protect);
+       goto RecompileForSMC;
+     }
+   }
++
++  Scope.Mark(Bucket::Protect);
++  Scope.Add(Bucket::CompileKept, ScopeCompile);
++  Scope.SetResult(Result::Compiled);
+
+   // Disk Cache
+   if (!CodeCache.IsGeneratingCache && !Thread->DebugBreakpoints.Active()) {
+@@ -1222,6 +1249,8 @@
+   for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
+     Thread->LookupCache->AddBlockMapping(Thread, GuestAddr, CodePages, HostAddr);
+   }
++
++  Scope.Mark(Bucket::Register);
+
+   if (OriginStats) {
+     auto Reason = JitOrigin::Guard::None;
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -30,6 +30,7 @@
+ #include <FEXCore/Utils/SignalScopeGuards.h>
+ #include <FEXCore/Utils/SpinWaitLock.h>
+ #include <FEXCore/Utils/JitOrigin.h>
++#include <FEXCore/Utils/JitScope.h>
+
+ #include "Windows/Common/Allocator.h"
+ #include "Windows/Common/EnvironmentVariablesHandling.h"
+@@ -774,35 +775,9 @@
+   Exception::LoadStateFromECContext(Thread, *Context);
+ }
+
+-static void OpenJitOrigin(uint64_t MainBase) {
+-  const char* Flag = std::getenv("STRATOS_FEX_JIT_ORIGIN");
+-  if (!Flag || std::string_view {Flag} != "1" || !MainBase) {
+-    return;
+-  }
+-
+-  const auto Matches = [](std::string_view Name) {
+-    return std::ranges::equal(AppConfigName, Name, [](char Actual, char Expected) {
+-      return (Actual >= 'A' && Actual <= 'Z' ? Actual + ('a' - 'A') : Actual) == Expected;
+-    });
+-  };
+-  if (!Matches("flightsimulator2024.exe") && !Matches("focprobe.exe") && !Matches("stratosfexprofileprobe.exe")) {
+-    return;
+-  }
+-
+-  using namespace FEXCore::Config;
+-  if (!Get_TSOENABLED() || !Get_VECTORTSOENABLED() || !Get_MEMCPYSETTSOENABLED() || Get_HALFBARRIERTSOENABLED() ||
+-      Get_ENABLECODECACHINGWIP() || Get_DISKCACHE()) {
+-    return;
+-  }
+-
+-  const uint64_t Frequency = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency;
+-  const uint64_t PID = GetCurrentProcessId();
+-  if (!Frequency || !PID) {
+-    return;
+-  }
+-
++static void* OpenJitStatsSection(const wchar_t* Filename, SIZE_T SectionBytes) {
+   UNICODE_STRING Path;
+-  RtlInitUnicodeString(&Path, L"\\??\\C:\\stratos-xr\\window-jit-origin-v1.bin");
++  RtlInitUnicodeString(&Path, Filename);
+   OBJECT_ATTRIBUTES Attributes;
+   InitializeObjectAttributes(&Attributes, &Path, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+   IO_STATUS_BLOCK IO {};
+@@ -810,22 +785,21 @@
+   if (!NT_SUCCESS(NtCreateFile(&File, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE | DELETE, &Attributes, &IO, nullptr,
+                                FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_CREATE,
+                                FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT, nullptr, 0))) {
+-    return;
++    return nullptr;
+   }
+
+   LARGE_INTEGER Length {};
+-  Length.QuadPart = FEXCore::JitOrigin::SectionBytes;
++  Length.QuadPart = SectionBytes;
+   HANDLE Section {};
+   if (NT_SUCCESS(NtCreateSection(&Section, SECTION_MAP_READ | SECTION_MAP_WRITE, nullptr, &Length, PAGE_READWRITE, SEC_COMMIT, File))) {
+     void* View {};
+-    SIZE_T Bytes = FEXCore::JitOrigin::SectionBytes;
++    SIZE_T Bytes = SectionBytes;
+     const auto Status = NtMapViewOfSection(Section, NtCurrentProcess(), &View, 0, 0, nullptr, &Bytes, ViewUnmap, 0, PAGE_READWRITE);
+     NtClose(Section);
+     if (NT_SUCCESS(Status) && View) {
+-      if (Bytes >= FEXCore::JitOrigin::SectionBytes) {
+-        FEXCore::JitOrigin::Attach(View, PID, Frequency, MainBase);
++      if (Bytes >= SectionBytes) {
+         NtClose(File);
+-        return;
++        return View;
+       }
+       NtUnmapViewOfSection(NtCurrentProcess(), View);
+     }
+@@ -834,6 +808,52 @@
+   FILE_DISPOSITION_INFORMATION Disposition {TRUE};
+   NtSetInformationFile(File, &IO, &Disposition, sizeof(Disposition), FileDispositionInformation);
+   NtClose(File);
++  return nullptr;
++}
++
++static void OpenJitOrigin(uint64_t MainBase) {
++  const auto Enabled = [](const char* Flag) {
++    const char* Value = std::getenv(Flag);
++    return Value && std::string_view {Value} == "1";
++  };
++  const bool Origin = Enabled("STRATOS_FEX_JIT_ORIGIN");
++  const bool Scope = Enabled("STRATOS_FEX_JIT_SCOPE");
++  if ((!Origin && !Scope) || !MainBase) {
++    return;
++  }
++
++  const auto Matches = [](std::string_view Name) {
++    return std::ranges::equal(AppConfigName, Name, [](char Actual, char Expected) {
++      return (Actual >= 'A' && Actual <= 'Z' ? Actual + ('a' - 'A') : Actual) == Expected;
++    });
++  };
++  if (!Matches("flightsimulator2024.exe") && !Matches("focprobe.exe") && !Matches("stratosfexprofileprobe.exe")) {
++    return;
++  }
++
++  using namespace FEXCore::Config;
++  if (!Get_TSOENABLED() || !Get_VECTORTSOENABLED() || !Get_MEMCPYSETTSOENABLED() || Get_HALFBARRIERTSOENABLED() ||
++      Get_ENABLECODECACHINGWIP() || Get_DISKCACHE()) {
++    return;
++  }
++
++  const uint64_t Frequency = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency;
++  const uint64_t PID = GetCurrentProcessId();
++  if (!Frequency || !PID) {
++    return;
++  }
++
++  if (Origin) {
++    if (void* View = OpenJitStatsSection(L"\\??\\C:\\stratos-xr\\window-jit-origin-v1.bin", FEXCore::JitOrigin::SectionBytes)) {
++      FEXCore::JitOrigin::Attach(View, PID, Frequency, MainBase);
++    }
++  }
++  if (Scope) {
++    if (void* View = OpenJitStatsSection(L"\\??\\C:\\stratos-xr\\window-jit-scope-v1.bin", FEXCore::JitScope::SectionBytes)) {
++      const char* Period = std::getenv("STRATOS_FEX_JIT_SCOPE_SAMPLE");
++      FEXCore::JitScope::Attach(View, PID, Frequency, Period && std::string_view {Period} == "1" ? 1 : 64);
++    }
++  }
+ }
+
+ static void OpenPrivateProfileStats() {
+@@ -999,5 +1019,6 @@
+ void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {
+   if (!After) {
+     FEXCore::JitOrigin::Finish();
++    FEXCore::JitScope::Finish();
+   }
+ }

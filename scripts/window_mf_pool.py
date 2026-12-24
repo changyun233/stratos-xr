@@ -2,6 +2,7 @@
 """Reversible Wine media-source PE comparison in the idle test prefix only."""
 import argparse
 import os
+from pathlib import Path
 import subprocess
 
 if __package__:
@@ -33,7 +34,9 @@ before=$(digest "$t")
 
 
 def artifact():
-    data = (fex.ROOT / "build/mf-pool-current" / (MODULE + ".dll")).read_bytes()
+    selected = os.environ.get("STRATOS_MF_POOL_ARTIFACT")
+    path = Path(selected) if selected else fex.ROOT / "build/mf-pool-current" / (MODULE + ".dll")
+    data = path.read_bytes()
     if (fex.sha(data) != EXPECTED or data[:2] != b"MZ" or
             data[64:81] != b"Wine builtin DLL\0" or
             (FLAG.decode() + "\0").encode("utf-16-le") not in data or

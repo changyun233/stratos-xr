@@ -26,12 +26,61 @@ if ps -A -o NAME | grep -qi 'FlightSimulator2024[.]exe'; then
     exit 1
 fi
 '''
+QUAD_BLOCKS = (b"VolumetricClouds", b"OffscreenTerrainPreCaching")
+QUAD_SCOPES = (b"Graphics", b"GraphicsVR")
+QUAD_FIELDS = (b"Enabled", b"Quality")
+
+
+def quad_settings(raw):
+    """Return four block values. Report only expected names and parsed integers."""
+    paths = {(scope, block): None for scope in QUAD_SCOPES for block in QUAD_BLOCKS}
+    stack = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith(b"{"):
+            stack.append(line[1:])
+            path = tuple(stack)
+            if path in paths:
+                if paths[path] is not None:
+                    raise ValueError(f"Duplicate quad setting block {'/'.join(x.decode() for x in path)}")
+                paths[path] = {}
+        elif line == b"}":
+            if not stack:
+                raise ValueError("Unexpected closing brace")
+            stack.pop()
+        elif tuple(stack) in paths:
+            field, *value = line.split()
+            if field not in QUAD_FIELDS:
+                continue
+            path = tuple(stack)
+            values = paths[path]
+            label = "/".join(x.decode() for x in (*path, field))
+            if field in values:
+                raise ValueError(f"Duplicate quad setting {label}")
+            if len(value) != 1 or not re.fullmatch(rb"[+-]?[0-9]{1,10}", value[0]):
+                raise ValueError(f"Expected integer for quad setting {label}")
+            values[field] = int(value[0])
+    for path, values in paths.items():
+        label = "/".join(x.decode() for x in path)
+        if values is None:
+            raise ValueError(f"Missing quad setting block {label}")
+        for field in QUAD_FIELDS:
+            if field not in values:
+                raise ValueError(f"Missing quad setting {label}/{field.decode()}")
+    return paths
 
 
 def low_profile(raw, *, light_mirror=False, quad_10x=False, target_fps_vr=None):
     """Use version 66's actual low defaults. Leave desktop and package paths intact."""
     if not raw.startswith(b"Version 66\n") and not raw.startswith(b"Version 66\r\n"):
         raise ValueError("Unrecognized UserCfg version")
+    if quad_10x:
+        for path, values in quad_settings(raw).items():
+            if values[b"Enabled"] != 1:
+                label = "/".join(x.decode() for x in path)
+                raise ValueError(f"{label} Enabled is {values[b'Enabled']}; --quad-10x requires Enabled 1")
     if target_fps_vr is not None and not (18 <= int(target_fps_vr) <= 120):
         raise ValueError("Invalid TargetFrameRateVR")
     output = []
@@ -72,10 +121,7 @@ def low_profile(raw, *, light_mirror=False, quad_10x=False, target_fps_vr=None):
                 if stack == [b"Video"] and field in video:
                     new = video[field]
                 elif stack[0] == b"Graphics":
-                    if quad_10x and path == (b"OffscreenTerrainPreCaching", b"Quality"):
-                        new = b"0"
-                        low[path] = new
-                    elif quad_10x and path == (b"VolumetricClouds", b"Quality"):
+                    if quad_10x and len(path) == 2 and path[0] in QUAD_BLOCKS and field == b"Quality":
                         new = b"0"
                         low[path] = new
                     else:
@@ -83,8 +129,7 @@ def low_profile(raw, *, light_mirror=False, quad_10x=False, target_fps_vr=None):
                 elif stack[0] == b"GraphicsVR":
                     if path == (b"Preset",):
                         new = b"VRLow"
-                    elif quad_10x and path in ((b"OffscreenTerrainPreCaching", b"Quality"),
-                                               (b"VolumetricClouds", b"Quality")):
+                    elif quad_10x and len(path) == 2 and path[0] in QUAD_BLOCKS and field == b"Quality":
                         new = b"0"
                     elif path in low and len(path) > 1:
                         new = low[path]
@@ -101,7 +146,11 @@ def low_profile(raw, *, light_mirror=False, quad_10x=False, target_fps_vr=None):
     if (stack or not expected <= changed or low.get((b"Preset",)) != b"Low"
             or low.get((b"Texture", b"Quality")) != b"3"):
         raise ValueError("Expected complete version 66 with a Low desktop preset")
-    return b"".join(output)
+    profile = b"".join(output)
+    if quad_10x and any(values != {b"Enabled": 1, b"Quality": 0}
+                        for values in quad_settings(profile).values()):
+        raise ValueError("Generated quad settings must have Enabled 1 and Quality 0")
+    return profile
 
 
 def main():
@@ -132,11 +181,20 @@ cmp "$cfg" "$backup"
     raw = device('cat "$cfg"')
     profile = low_profile(raw, light_mirror=args.light_mirror,
                           quad_10x=args.quad_10x, target_fps_vr=args.target_fps_vr)
-    for line in raw.splitlines():
-        if line.strip().split(maxsplit=1)[:1] in ([b"Preset"], [b"PrimaryScalingVR"], [b"TargetFrameRateVR"],
-                                                  [b"PrimaryScaling"], [b"HDR10"], [b"TargetFrameRate"],
-                                                  [b"FoveatedRendering"], [b"AntiAliasingVR"], [b"FSRModeVR"]):
-            print(line.strip().decode("ascii"))
+    if args.quad_10x:
+        actual = quad_settings(raw)
+        planned = quad_settings(profile)
+        for path, values in actual.items():
+            label = "/".join(x.decode() for x in path)
+            target = planned[path]
+            print(f"{label} Enabled {values[b'Enabled']} -> {target[b'Enabled']}, "
+                  f"Quality {values[b'Quality']} -> {target[b'Quality']}")
+    else:
+        for line in raw.splitlines():
+            if line.strip().split(maxsplit=1)[:1] in ([b"Preset"], [b"PrimaryScalingVR"], [b"TargetFrameRateVR"],
+                                                      [b"PrimaryScaling"], [b"HDR10"], [b"TargetFrameRate"],
+                                                      [b"FoveatedRendering"], [b"AntiAliasingVR"], [b"FSRModeVR"]):
+                print(line.strip().decode("ascii"))
     if raw == profile:
         print("Low-load VR profile already active on disk")
     elif args.action == "apply":

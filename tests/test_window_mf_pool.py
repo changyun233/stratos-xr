@@ -1,3 +1,6 @@
+import os
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -28,6 +31,19 @@ class PoolTest(unittest.TestCase):
             self.assertIn('cat "$b" > "$tmp"', script)
             self.assertIn(pool.STOCK, script)
             self.assertIn("pidof wineserver", script)
+
+    def test_explicit_candidate_path_still_requires_pinned_pe(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "candidate.dll"
+            path.write_bytes(b"MZ" + b"\0" * 62 + b"Wine builtin DLL\0"
+                             + (pool.FLAG.decode() + "\0").encode("utf-16-le")
+                             + (pool.MODULE.encode() + b".dll\0") * 2
+                             + b"stratos-mf-pool v=1 ")
+            with patch.dict(os.environ, {"STRATOS_MF_POOL_ARTIFACT": str(path)}):
+                with self.assertRaises(ValueError):
+                    pool.artifact()
+                with patch.object(pool, "EXPECTED", pool.fex.sha(path.read_bytes())):
+                    self.assertEqual(pool.artifact(), path.read_bytes())
 
     def test_requires_hardware_color_path(self):
         with self.assertRaises(ValueError):
