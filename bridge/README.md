@@ -53,7 +53,7 @@ Turnip Gen8 V37 VkDevice (per-process, zero foreign FD leak)   @winlatorxr.direc
 * **`tools/android/turnip_ahb_enabler.c`**：Bionic `LD_PRELOAD` 拦截层（`STRATOS_XR_AHB=1`），绕过 shipped `winevulkan.so` 对 Android/FD 扩展的过滤，向 Turnip `VkDeviceCreateInfo` 自动补齐 `VK_ANDROID_external_memory_android_hardware_buffer`、`VK_EXT_queue_family_foreign`、`VK_KHR_external_semaphore_fd` 与 `VK_KHR_external_memory_fd`。
 * **`tools/xr_host/stratos_quad_sgsr1.{h,c}`**：Stage A 单通 GLES 3.0 融合着色器（Qualcomm SGSR v1 12-tap + 2.5° 余弦边缘羽化）与 `EGL_SYNC_NATIVE_FENCE_ANDROID` 双向栅栏，以及互斥规则化的 `XrCompositionLayerSettingsFB` 构建器（`SUPER_SAMPLING` **XOR** `SHARPENING`）。
 * **`tools/xr_host/qcom_blockmatch_mv.comp` / `qcom_spacewarp_mv.{h,c}`**：Stage B 可选 `VK_QCOM_image_processing2`（`textureBlockMatch2`）运动矢量合成器，带航电高对比/深度边缘零 MV 置信回退。
-* **`tools/android/xr_prime_pin.{h,c}`**：在 `XR_SESSION_STATE_READY` 通过 `XR_KHR_android_thread_settings` 注册 MSFS `ACE: WinMain` / `ACE: Render Thr` 并通过 `sched_setaffinity` + `sched_getaffinity` 校验绑定到 Oryon Gen3 超大核 `CPU 6-7`（`/dev/cpuset/vrforeground/cpus=6-7`，4.61 GHz）。
+* **`tools/android/xr_prime_pin.{h,c}`**：在 `XR_SESSION_STATE_READY` 通过 `XR_KHR_android_thread_settings` 注册 MSFS `ACE: WinMain` / `ACE: Render Thr` 并通过 `sched_setaffinity` + `sched_getaffinity` 核验亲和性。目标为 CPU 6–7，启动期[真机复测](../docs/DIRECT_BOOT_PROFILE.md#超大核和同步后端实测)仍在 CPU 0–5，未证实获得超大核。
 * **`tools/android/Stratos{Browser,LoginUri,SessionStore,SteamActivity}.java`**：无 CEF Xbox Live OAuth 本机回环回调通道（`STRATOS_XBOX_OAUTH_CALLBACK_PORT`）与 AndroidKeyStore AES-256-GCM 独立加密槽（`saveXboxGrant` / `loadXboxGrant` / `clearXboxGrant`）。
 
 ## 构建命令（全部支持离线执行）

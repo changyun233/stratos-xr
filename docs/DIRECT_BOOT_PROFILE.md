@@ -76,3 +76,44 @@ sed "s/__PID__/$pid/g" tools/xr/boot-roles.sql >"$run/roles.sql"
 在上述命令中将 `boot-roles.sql` 改为 [boot-wakers.sql](../tools/xr/boot-wakers.sql)，可按主线程连续的 S → R 区间统计唤醒方。约第 146–151 秒，基线由普通工作线程唤醒的休眠累计 1,762.8 ms，渲染线程对应 2.1 ms。限帧轮渲染线程对应 712.4 ms，约第 302–307 秒达到 1,777.5 ms。提示限帧可能阻塞主线程推进。唤醒方只表示休眠结束时的关联，无法证明整个休眠都由该线程导致。
 
 12 FPS 轮约第 375–376 秒确认 Start，第 380–383 秒首次输入，仍在 Start，第 398–400 秒重试。地球和完整菜单可见，消息泵 7 ms 响应。含人工操作的菜单确认区间为 **404.15–406.87 秒**，基线为 349.33–351.87 秒。未进入 VR 或飞行。两轮均需第二次操作，且在输入前限帧轮已经落后。12 FPS 不进入默认路径。
+
+## 超大核和同步后端实测
+
+2026-12-24，保持完整内容、硬件 AVC、GPU 转色、严格 TSO、72 FPS、`--10x --fex-mode oryon-10x`。本批测试只验证启动期和挂载，未计入菜单成绩。详见 [FEX 执行](FEX_STARTUP_RESEARCH.md) 和 [Wine 同步](WINE_SYNC_RESEARCH.md)。
+
+对照轮宿主 xrBeginSession 在游戏创建前约 12 秒发生。首次观测到 VFS3 和 VFS4 分别为第 94、213 秒。主线程在两次轮询之间运行 66.791 秒，排队 23.231 秒。第四组游戏内部计时 116.4298 秒，含主执行 97.3093 秒、系统更新 1.7372 秒、广播 17.3832 秒。完成后正常退出。八个约 5 秒的 Perfetto 窗口从约第 12、39、75、101、122、146、173、199 秒开始。游戏所有线程合计运行 135.28 秒，其中主线程 23.29 秒。CPU 6–7 合计 0 个运行片段。后五个窗口位于第四组。短窗以外没有连续调度记录。
+
+### 复现启动期注册
+
+以 `bash scripts/build-pico.sh --quad-xr --boot-prime-probe --offline` 单独构建诊断 APK，普通构建不包含轮询逻辑，按 [Direct](DIRECT_PICO.md) 先验证 hello_xr。此次新构建四视图通过，2,100 帧，2,098 次释放，正常销毁。等待 Wine 退出后在上述游戏命令末尾加 `--boot-prime`。启动器核对 xuser-4、游戏身份、PID 和创建时钟，将一次性请求交给宿主。宿主仅把进程首线程声明为 APPLICATION_MAIN，不强制收窄可由后续工作线程继承的亲和性。常规启动不发送请求。原有四视图绑定和回退逻辑独立保留。
+
+```sh
+adb logcat -d -s StratosPrimePin:I | grep 'boot probe'
+adb shell 'cat /dev/cpuset/top-app/effective_cpus /dev/cpuset/vrforeground/effective_cpus'
+# run 和 TP 沿用上面的测量流程，PID 用此轮 Android 游戏 PID
+for query in cores anonymous wakers; do
+    sed "s/__PID__/$pid/g" tools/xr/boot-$query.sql >"$run/$query.sql"
+    "$TP" query "$run/a145.pftrace" -f "$run/$query.sql"
+done
+```
+
+两次启动期调用均返回 XR_SUCCESS，立即读取的前后 CPU 掩码均为 63（0x3f），后续仍属 /top-app，允许 0–5。/vrforeground 允许 6–7。宿主还请求了 CPU 和 GPU 的 75 级性能模式。[Khronos 的接口定义](https://registry.khronos.org/OpenXR/specs/1.1/man/html/xrSetAndroidApplicationThreadKHR.html)只声明线程类别。验收应以 [实际 CPU 驻留](../tools/xr/boot-cores.sql) 为准。不能由线程注册成功推断系统已改变 cpuset，回退到 5、4 也不能视为获得超大核或独占核心。
+
+### 交换链前停滞与启动速度分别处理
+
+诊断 APK 首次开探针时游戏在交换链前退出。第二次开探针和随后不开探针的同 APK 对照均停在交换链之前。两次停滞均保留严格 TSO，翻译尝试数停在 4,189，只有两个线程，无可见游戏窗口或对话框。超时后核对 PID 和创建时间，SIGTERM 无效后仅结束测试游戏，确认轻量客户端完成同步，归档计数并恢复配置。随后恢复了校验过的原始 APK。上一次不同 TSO 配置在旧 APK 也有同型样本，无法单独归因于 TSO、线程注册或 APK。
+
+[boot-vprot.sql](../tools/xr/boot-vprot.sql) **仅适用于** [该版 ntdll.so](WINE_BIONIC_RUNTIME.md) 的 SHA-256。对照 ELF 内的调用指令、mprotect 导入和 Wine 的 virtual.c，推定热区为 set_vprot 调用的 mprotect_range。库已剥离内部符号，函数名为推断。下表只比较主线程的独立 CPU 周期事件，分子要求叶样本落在热区且上层对应同一调用点。
+
+| 轮次 | 窗口编号 | 命中 / 样本 |
+|---|---|---:|
+| 旧 APK 放宽向量与复制 TSO，停滞 | 96、145 | 481 / 511 |
+| 旧 APK 严格 TSO，正常挂载 | 70、95、120、145 | 0 / 405 |
+| 诊断 APK 严格 TSO，开探针，停滞 | 70、95、120、145 | 782 / 848 |
+| 诊断 APK 严格 TSO，关探针，停滞 | 70、95、120 | 565 / 634 |
+
+设备页大小 4096。运行 `bash tests/test-wine-vprot-uniform.sh` 通过 49,159 项原版与候选差分，64 页合成用例保持一次实际 mprotect，逐页读取从 64 次降到 0。现有[候选补丁](../patches/wine/virtual-set-vprot-uniform.patch)只覆盖对齐、统一权限且不涉及写入追踪的分支。尚不清楚停滞时是单次大范围扫描还是大量重复调用，且未证明候选命中。下一步在同源诊断构建内计数调用次数、范围大小分布、权限变化和返回状态。不得将异常轮的热点占比套用到正常启动。
+
+恢复原 APK 后核验 SHA-256 与测试前一致。四视图样例再次通过，2,100 帧、2,098 次释放、正常销毁。游戏创建交换链，第 89 秒首次轮询到第三组挂载完成。第 105 秒附近检查确认高通 AVC 输出 2,465 帧、Adreno 转色及严格注册表核验通过。第四组加载期间请求正常退出，确认同步完成、Wine 空闲，归档计数并恢复 UserCfg。没有重测完整菜单。诊断 APK 与原包还存在 libSDL2.so 文件校验差异，未做配平，不能归因于某一个改动。诊断开关不进入默认构建。
+
+下一步按正常轮与异常轮分开评估。正常轮先核实 FEX 代码缓存代际，再查普通工作线程在哪些翻译块或等待上消耗时间。异常轮先量化 Wine 页面保护调用，再决定是否构建同源补丁。若要测试超大核，需先有能让游戏线程实际进入包含 6–7 的调度组的受支持机制。未改写系统 cpuset、频率或温控。

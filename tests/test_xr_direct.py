@@ -274,3 +274,25 @@ class DirectTest(unittest.TestCase):
             device.reset_mock()
             xr.wait_game()
             self.assertNotIn("VKD3D_FRAME_RATE", device.call_args_list[0].args[0])
+
+    def test_prime_probe_is_game_only_and_opt_in(self):
+        self.assertFalse(xr.parse_args(["--game-webview", "--10x"]).boot_prime)
+        self.assertTrue(xr.parse_args(["--game-webview", "--boot-prime"]).boot_prime)
+        with patch("sys.stderr"), self.assertRaises(SystemExit):
+            xr.parse_args(["--boot-prime"])
+
+    def test_prime_probe_requires_consumption_and_same_game(self):
+        game = xr.pico_boot.Identity(123, 5000, 100, "27379955")
+        other = xr.pico_boot.Identity(123, 5500, 100, "27379955")
+        with patch.object(xr.pico_boot, "read_identity", return_value=game) as read, \
+             patch.object(xr.vr, "device", return_value="consumed\n") as device:
+            xr.probe_boot_prime()
+            self.assertIn('echo 123 > "$f.$$"', device.call_args.args[0])
+            self.assertNotIn("taskset", device.call_args.args[0])
+            device.return_value = "timeout"
+            with self.assertRaises(SystemExit):
+                xr.probe_boot_prime()
+            device.return_value = "consumed"
+            read.side_effect = [game, other]
+            with self.assertRaises(SystemExit):
+                xr.probe_boot_prime()

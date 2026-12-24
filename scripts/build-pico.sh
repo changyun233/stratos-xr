@@ -6,6 +6,7 @@ root=$PWD
 src=external/WinlatorXR
 work=build/wxr
 native_only=0
+boot_prime_probe=0
 args=()
 for arg in "$@"; do
     case $arg in
@@ -13,11 +14,16 @@ for arg in "$@"; do
         --window-observe) work=build/wxr-observe ;;
         --exclusive-prime) work=build/wxr-exclusive ;;
         --quad-xr) work=build/wxr-quad-xr ;;
+        --boot-prime-probe) boot_prime_probe=1 ;;
         --native-only) native_only=1 ;;
         *) args+=("$arg") ;;
     esac
 done
 set -- "${args[@]}"
+if (( boot_prime_probe )) && [[ $work != build/wxr-quad-xr ]]; then
+    echo '--boot-prime-probe requires --quad-xr' >&2
+    exit 2
+fi
 release=build/WinlatorXR-dawn-42.apk
 sha=94416eafc629a3a6a8937d0098c577b6020f7a5f9e25f47e3338d5accdf7eedb
 
@@ -91,6 +97,9 @@ elif [[ $work == build/wxr-quad-xr ]]; then
     cp tools/xr_host/qcom_blockmatch_mv_spv.h "$work/app/src/main/cpp/xr/"
     patch --batch --forward --fuzz=0 -d "$work" -p1 <patches/winlatorxr/pico-exclusive-prime.patch
     patch --batch --forward --fuzz=0 -d "$work" -p1 <patches/winlatorxr/pico-quad-sr-depth.patch
+    if (( boot_prime_probe )); then
+        patch --batch --forward --fuzz=0 -d "$work" -p1 <patches/winlatorxr/pico-boot-prime.patch
+    fi
     cp tools/android/StratosBlankWebView.java "$work/app/src/main/java/com/winlator/xr/"
     patch --batch --forward --fuzz=0 -d "$work" -p1 <patches/winlatorxr/pico-blank-webview.patch
     printf '\ntarget_compile_definitions(xr PRIVATE STRATOS_EXCLUSIVE_PRIME=1)\n' >>"$work/app/src/main/cpp/CMakeLists.txt"

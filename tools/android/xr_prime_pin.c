@@ -254,3 +254,43 @@ int stratos_prime_pin_apply(XrInstance instance,
                    XR_SUCCEEDED(res.render_xr_result));
     return (ok_main && ok_rend) ? 0 : -1;
 }
+
+#ifdef __ANDROID__
+#include <unistd.h>
+
+/* Probe only the verified game leader. Never narrow its affinity manually:
+ * workers created during startup inherit their parent's CPU mask. */
+void stratos_boot_prime_probe(XrInstance instance, XrSession session) {
+    const char *request = "/data/data/com.winlator.cmod/files/stratos-boot-prime";
+    FILE *f = fopen(request, "r");
+    if (!f) return;
+    unsigned int pid = 0;
+    int parsed = fscanf(f, "%u", &pid);
+    fclose(f);
+    if (parsed != 1 || pid == 0 || pid > INT32_MAX) return;
+
+    char path[64], exe[512];
+    snprintf(path, sizeof(path), "/proc/%u/cmdline", pid);
+    f = fopen(path, "rb");
+    if (!f) return;
+    size_t n = fread(exe, 1, sizeof(exe), f);
+    fclose(f);
+    if (!memchr(exe, 0, n)) return;
+    const char *base = strrchr(exe, '\\');
+    if (!base || strcmp(base + 1, "FlightSimulator2024.exe") != 0) return;
+    if (unlink(request) != 0) return;
+
+    PFN_xrSetAndroidApplicationThreadKHR set_thread = NULL;
+    XrResult result = xrGetInstanceProcAddr(instance, "xrSetAndroidApplicationThreadKHR",
+                                           (PFN_xrVoidFunction *)&set_thread);
+    if (XR_FAILED(result) || !set_thread) {
+        LOGW("boot probe unavailable result=%d", (int)result);
+        return;
+    }
+    cpu_set_t mask;
+    int before = sched_getaffinity((pid_t)pid, sizeof(mask), &mask) ? -1 : (int)cpuset_to_mask32(&mask);
+    result = set_thread(session, XR_ANDROID_THREAD_TYPE_APPLICATION_MAIN_KHR, pid);
+    int after = sched_getaffinity((pid_t)pid, sizeof(mask), &mask) ? -1 : (int)cpuset_to_mask32(&mask);
+    LOGI("boot probe pid=%u xr=%d before=%d after=%d", pid, (int)result, before, after);
+}
+#endif

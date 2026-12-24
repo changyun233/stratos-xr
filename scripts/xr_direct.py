@@ -10,10 +10,10 @@ import subprocess
 import time
 
 if __package__:
-    from . import phase1, steam, vr, window_fex, fex_profile_device, window_hwvideo, window_mf_freeze
+    from . import pico_boot, phase1, steam, vr, window_fex, fex_profile_device, window_hwvideo, window_mf_freeze
     from .window_codec_evidence import collect_codec_evidence
 else:
-    import phase1, steam, vr, window_fex, fex_profile_device, window_hwvideo, window_mf_freeze
+    import pico_boot, phase1, steam, vr, window_fex, fex_profile_device, window_hwvideo, window_mf_freeze
     from window_codec_evidence import collect_codec_evidence
 
 TSO_MODES = ("strict", "no-vec-tso", "relaxed")
@@ -395,7 +395,7 @@ def game(p, *, webview=False, vfs_cache=False, fex_mode=None, sr_mode="sgsr1",
          interp_mode="ptw-depth", spirv_cache=False, tso_mode="strict",
          jsc_baseline=False, uma_clamp=None, boot_video_freeze=False,
          arm64ec_middleware=False, quiet_logs=False, sleep_mirror=False,
-         triple_ring=False, dxgi_fps_limit=None):
+         triple_ring=False, dxgi_fps_limit=None, boot_prime=False):
     if jsc_baseline and not fex_mode:
         raise ValueError("--jsc-baseline requires --fex-mode (e.g. oryon-10x)")
     if fex_mode:
@@ -516,6 +516,8 @@ if test -f "$vr/stratos_xr.log"; then mv "$vr/stratos_xr.log" "$vr/direct/sample
         activate_webview()
     expected_dxgi = overrides.get("DXVK_CONFIG", "dxgi.maxDeviceMemory=4096;dxgi.maxSharedMemory=5120")
     wait_game(expected_dxgi=expected_dxgi, expected_fps=dxgi_fps_limit)
+    if boot_prime:
+        probe_boot_prime()
     if vfs_cache:
         vr.device(r"""
 pid=$(ps -A -o PID,NAME | awk '/MSFS2024.*FlightSimulator2024[.]exe$/ {print $1}')
@@ -526,6 +528,29 @@ tr '\000' '\n' < "/proc/$pid/environ" | grep -Fxq 'STRATOS_VFS_CACHE=1'
     wait_swapchain(quiet_logs=quiet_logs)
     if fex_mode:
         verify_fex_profile(fex_mode)
+
+
+def probe_boot_prime():
+    """Request XR classification only. A consumed request does not prove CPU residency."""
+    identity = pico_boot.read_identity(["adb"])
+    request = '"$image/../stratos-boot-prime"'
+    # Publish atomically and remove requests ignored by an older host APK.
+    state = vr.device(f"""
+set -C
+f={request}
+test ! -e "$f"
+echo {identity.pid} > "$f.$$"
+mv "$f.$$" "$f"
+for i in $(seq 1 60); do
+    if ! test -e "$f"; then echo consumed; exit 0; fi
+    sleep .1
+done
+rm -f "$f"
+echo timeout
+""").strip()
+    if state != "consumed" or pico_boot.read_identity(["adb"]) != identity:
+        raise SystemExit("Boot Prime probe unconfirmed. Check the quad XR APK and current session.")
+    print(f"Boot Prime probe consumed for PID {identity.pid}. Verify StratosPrimePin and scheduler traces.")
 
 
 def activate_webview():
@@ -696,6 +721,8 @@ def parse_args(argv=None):
                         help="Enable persistent serialized SPIR-V disk cache (disable shader_module_identifier)")
     parser.add_argument("--tso-mode", choices=TSO_MODES, default="strict",
                         help="FEX memory ordering mode. Non-strict modes are experimental.")
+    parser.add_argument("--boot-prime", action="store_true",
+                        help="Probe XR application-main classification at game creation (requires --quad-xr --boot-prime-probe APK)")
     parser.add_argument("--dxgi-fps-limit", type=int, choices=DXGI_LIMITS,
                         help="Limit vkd3d DXGI presentation for the entire game process, including after loading")
     parser.add_argument("--jsc-baseline", action="store_true",
@@ -728,7 +755,7 @@ def parse_args(argv=None):
     game_only = (args.vfs_cache or args.spirv_cache or args.tso_mode != "strict" or
                  args.jsc_baseline or args.uma_clamp is not None or args.boot_video_freeze or
                  args.arm64ec_middleware or args.quiet_logs or args.sleep_2d_mirror or
-                 args.dxgi_fps_limit is not None)
+                 args.dxgi_fps_limit is not None or args.boot_prime)
     if game_only and not (args.game or args.game_webview):
         parser.error("Game optimization flags require --game or --game-webview")
     return args
@@ -758,7 +785,7 @@ def main():
             tso_mode=args.tso_mode, jsc_baseline=args.jsc_baseline, uma_clamp=args.uma_clamp,
             boot_video_freeze=args.boot_video_freeze, arm64ec_middleware=args.arm64ec_middleware,
             quiet_logs=args.quiet_logs, sleep_mirror=args.sleep_2d_mirror,
-            triple_ring=args.triple_ring, dxgi_fps_limit=args.dxgi_fps_limit,
+            triple_ring=args.triple_ring, dxgi_fps_limit=args.dxgi_fps_limit, boot_prime=args.boot_prime,
         )
         return
     stage(p)

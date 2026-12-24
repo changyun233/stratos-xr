@@ -40,6 +40,11 @@ typedef struct StratosPrimePinResult {
     uint32_t reserved;
 } StratosPrimePinResult;
 
+#ifdef __ANDROID__
+/* Consume one optional startup request from the Direct launcher. */
+void stratos_boot_prime_probe(XrInstance instance, XrSession session);
+#endif
+
 /*
  * Scan /proc/<pid>/cmdline for a process running FlightSimulator2024.exe.
  * Returns the Linux PID on success, or 0 if not found.

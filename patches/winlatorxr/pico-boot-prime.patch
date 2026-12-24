@@ -1,0 +1,36 @@
+--- a/app/src/main/cpp/xr/renderer.c
++++ b/app/src/main/cpp/xr/renderer.c
+@@ -192,6 +192,15 @@
+     {
+         return false;
+     }
++
++#if defined(ANDROID) && defined(STRATOS_EXCLUSIVE_PRIME)
++    // READY can precede Wine by seconds. An optional one-shot request
++    // identifies the new game before any Direct projection is submitted.
++    if (renderer->BootPrimeTicks < 14400 && renderer->BootPrimeTicks++ % 72 == 0 &&
++        engine->PlatformFlag[PLATFORM_CONTROLLER_PICO] &&
++        engine->PlatformFlag[PLATFORM_EXTENSION_PERFORMANCE])
++        stratos_boot_prime_probe(engine->Instance, engine->Session);
++#endif
+
+     // Update passthrough
+     if (engine->PlatformFlag[PLATFORM_EXTENSION_PASSTHROUGH] &&
+@@ -1023,6 +1032,7 @@
+
+         XrResult result;
+         OXR(result = xrBeginSession(engine->Session, &session_begin_info));
++        renderer->BootPrimeTicks = 0;
+         renderer->SessionActive = (result == XR_SUCCESS);
+         __android_log_print(ANDROID_LOG_INFO, "StratosXR", "xrBeginSession result=%d", (int)result);
+
+--- a/app/src/main/cpp/xr/renderer.h
++++ b/app/src/main/cpp/xr/renderer.h
+@@ -74,6 +74,7 @@
+
+ struct XrRenderer {
+     bool SessionActive;
++    unsigned int BootPrimeTicks;
+     bool SessionFocused;
+     bool Initialized;
+     bool StageSupported;
